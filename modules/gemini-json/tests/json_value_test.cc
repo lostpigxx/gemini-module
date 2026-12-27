@@ -336,6 +336,62 @@ TEST(JsonValueTest, DeepEqualLargeIntPrecision) {
   JsonValue::Destroy(min_d);
 }
 
+TEST(JsonValueTest, MergeEqualityPreservesNumericArrayStorageInBothDirections) {
+  const int64_t ints[] = {1, 2, -1};
+  const double numbers[] = {1.0, 2.0, -0.0};
+  for (bool integers : {true, false}) {
+    auto* packed = integers ? JsonValue::CreateIntArrayFrom(ints, 3) : JsonValue::CreateDoubleArrayFrom(numbers, 3);
+    ASSERT_NE(packed, nullptr);
+    const auto bytes = packed->MemoryUsage();
+    for (bool use_inline : {false, true}) {
+      auto* other = packed->CloneBoxedNumbers();
+      ASSERT_NE(other, nullptr);
+      if (use_inline) other->ArrayShrinkToFit();
+      ASSERT_EQ(other->IsInlineArray(), use_inline);
+      auto check = [&](bool same) {
+        EXPECT_EQ(SameTypedJsonValue(packed, other), same);
+        EXPECT_EQ(SameTypedJsonValue(other, packed), same);
+        EXPECT_TRUE(packed->IsTypedArray());
+        EXPECT_EQ(packed->MemoryUsage(), bytes);
+        EXPECT_EQ(other->IsInlineArray(), use_inline);
+      };
+
+      check(true);
+      // Same magnitude at the first element, different JSON number type.
+      ASSERT_TRUE(other->ArrayReplace(0, integers ? JsonValue::CreateNumber(1.0) : JsonValue::CreateInteger(1)));
+      EXPECT_TRUE(packed->DeepEqual(other));
+      check(false);
+      ASSERT_TRUE(other->ArrayReplace(0, integers ? JsonValue::CreateInteger(1) : JsonValue::CreateNumber(1.0)));
+      // Same integer bits with a different sign flag, or opposite signed zeros.
+      ASSERT_TRUE(
+          other->ArrayReplace(2, integers ? JsonValue::CreateUnsigned(UINT64_MAX) : JsonValue::CreateNumber(0.0)));
+      check(false);
+      JsonValue::Destroy(other);
+    }
+    JsonValue::Destroy(packed);
+  }
+}
+
+TEST(JsonValueTest, MergeEqualityStopsAtTheDepthLimit) {
+  auto wrap = [](JsonValue* child) {
+    auto* array = JsonValue::CreateArray();
+    EXPECT_TRUE(array->ArrayAppend(child));
+    return array;
+  };
+  auto* a = JsonValue::CreateNull();
+  auto* b = JsonValue::CreateNull();
+  for (int depth = 0; depth < kMaxJsonDepth; ++depth) {
+    a = wrap(a);
+    b = wrap(b);
+  }
+  EXPECT_TRUE(SameTypedJsonValue(a, b));
+  a = wrap(a);
+  b = wrap(b);
+  EXPECT_FALSE(SameTypedJsonValue(a, b));
+  JsonValue::Destroy(a);
+  JsonValue::Destroy(b);
+}
+
 TEST(JsonValueTest, EmptyStringObjectKey) {
   auto* obj = JsonValue::CreateObject();
   ASSERT_TRUE(obj->ObjectSet("", 0, JsonValue::CreateInteger(7)));

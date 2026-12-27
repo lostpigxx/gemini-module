@@ -1,6 +1,7 @@
 #include "json_value.h"
 #include "gemini_alloc.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -1591,6 +1592,79 @@ size_t JsonValue::MemoryUsage() const {
     }
   }
   return total;
+}
+
+static bool SameDoubleValue(double a, double b) {
+  return a == b && std::signbit(a) == std::signbit(b);
+}
+
+// Both arrays have the same nonzero length and packed stores only numbers.
+// ArrayGet would box a typed array, so use it only on the ordinary side.
+static bool SameNumericArray(const JsonValue* packed, const JsonValue* other, uint32_t n) {
+  const bool integers = packed->IsIntArray();
+  if (other->IsTypedArray()) {
+    if (integers != other->IsIntArray()) return false;
+    if (integers) {
+      return std::memcmp(packed->IntArrayData(), other->IntArrayData(), static_cast<size_t>(n) * sizeof(int64_t)) == 0;
+    }
+    const double* values = packed->DoubleArrayData();
+    return std::equal(values, values + n, other->DoubleArrayData(), SameDoubleValue);
+  }
+
+  for (uint32_t i = 0; i < n; ++i) {
+    const auto* value = other->ArrayGet(i);
+    if (!value) return false;
+    if (integers) {
+      if (!value->IsInteger() || value->IsUnsigned() || packed->IntArrayData()[i] != value->GetInteger()) return false;
+    } else if (value->Type() != JsonType::kNumber ||
+               !SameDoubleValue(packed->DoubleArrayData()[i], value->GetNumber())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool SameTypedAtDepth(const JsonValue* a, const JsonValue* b, int depth) {
+  if (a == b) return true;
+  if (!a || !b || depth > kMaxJsonDepth || a->Type() != b->Type()) return false;
+  switch (a->Type()) {
+    case JsonType::kNull:
+      return true;
+    case JsonType::kBool:
+      return a->GetBool() == b->GetBool();
+    case JsonType::kInteger:
+      if (a->IsUnsigned() != b->IsUnsigned()) return false;
+      return a->IsUnsigned() ? a->GetUnsigned() == b->GetUnsigned() : a->GetInteger() == b->GetInteger();
+    case JsonType::kNumber:
+      return SameDoubleValue(a->GetNumber(), b->GetNumber());
+    case JsonType::kString:
+      return a->GetString() == b->GetString();
+    case JsonType::kArray: {
+      const uint32_t n = a->ArrayLen();
+      if (n != b->ArrayLen()) return false;
+      if (n == 0) return true;
+      if (a->IsTypedArray()) return SameNumericArray(a, b, n);
+      if (b->IsTypedArray()) return SameNumericArray(b, a, n);
+      for (uint32_t i = 0; i < n; ++i) {
+        if (!SameTypedAtDepth(a->ArrayGet(i), b->ArrayGet(i), depth + 1)) return false;
+      }
+      return true;
+    }
+    case JsonType::kObject: {
+      const uint32_t n = a->ObjectLen();
+      if (n != b->ObjectLen()) return false;
+      for (uint32_t i = 0; i < n; ++i) {
+        if (a->ObjectKeyAt(i) != b->ObjectKeyAt(i)) return false;
+        if (!SameTypedAtDepth(a->ObjectValueAt(i), b->ObjectValueAt(i), depth + 1)) return false;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+bool SameTypedJsonValue(const JsonValue* a, const JsonValue* b) {
+  return SameTypedAtDepth(a, b, 0);
 }
 
 static bool NumbersEqual(double a, double b) {
