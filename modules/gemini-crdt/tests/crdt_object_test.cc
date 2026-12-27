@@ -1150,27 +1150,31 @@ TEST(CrdtObjectTest, InvariantsDistinguishMissingAndMisnamedStoreEntries) {
     CrdtObject state(type);
     const Dot d{state.tables.InternWriter("s", 0, 1), 1};
     state.ctx.AddDot(d);
-    if (state.Set()) {
-      state.Set()->members.emplace(RmString("x"), DotList{});
+    auto check_index = [&](auto& index, const char* mismatch, const char* wrong_size) {
+      index[d] = RmString("other");
+      ExpectViolation(state, mismatch);
+      index.erase(d);
+      ExpectViolation(state, mismatch);
+      state.RebuildIndexes();
+      ASSERT_TRUE(state.CheckInvariants(nullptr));
+      const Dot extra{d.writer, 2};
+      state.ctx.AddDot(extra);
+      index[extra] = RmString("x");
+      ExpectViolation(state, wrong_size);
+    };
+    if (auto* set = state.Set()) {
+      set->members.emplace(RmString("x"), DotList{});
       ExpectViolation(state, "empty member");
       state.AddSetDot("x", d);
+      check_index(set->by_dot, "set index mismatch", "set index size mismatch");
     } else {
-      state.Map()->fields.emplace(RmString("x"), FieldState{});
+      auto* map = state.Map();
+      ASSERT_NE(map, nullptr);
+      map->fields.emplace(RmString("x"), FieldState{});
       ExpectViolation(state, "empty field");
       state.AddMapRegEntry("x", d, "v");
+      check_index(map->by_dot, "map index mismatch", "map index size mismatch");
     }
-    auto& index = state.Set() ? state.Set()->by_dot : state.Map()->by_dot;
-    const char* mismatch = state.Set() ? "set index mismatch" : "map index mismatch";
-    index[d] = RmString("other");
-    ExpectViolation(state, mismatch);
-    index.erase(d);
-    ExpectViolation(state, mismatch);
-    state.RebuildIndexes();
-    ASSERT_TRUE(state.CheckInvariants(nullptr));
-    const Dot extra{d.writer, 2};
-    state.ctx.AddDot(extra);
-    index[extra] = RmString("x");
-    ExpectViolation(state, state.Set() ? "set index size mismatch" : "map index size mismatch");
   }
 }
 
