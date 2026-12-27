@@ -2,6 +2,7 @@
 #include "cluster_coordinator.h"
 #include "cluster_merger.h"
 #include "cluster_topology.h"
+#include "search_arguments.h"
 #include "search_internal.h"
 #include "search_shard_read.h"
 #include "hybrid_fusion.h"
@@ -725,44 +726,14 @@ const char* SetScorer(SearchOptions& opts, std::string_view sname) {
   return nullptr;
 }
 
-// Borrow argv on the command thread only. The caller consumes the keyword,
-// then the reader consumes its values. Discard the request on the first error.
-struct SearchArguments {
-  ValkeyModuleString** argv;
-  int argc;
-  int pos;
-
-  bool Has(int count = 1) const { return argc - pos >= count; }
-  std::string_view Next() { return ArgView(argv[pos++]); }
-  bool Take(const char* keyword) {
-    if (!Has() || !MatchArg(ArgView(argv[pos]), keyword)) return false;
-    ++pos;
-    return true;
-  }
-  bool Integer(long long& value) {
-    return Has() && ValkeyModule_StringToLongLong(argv[pos++], &value) == VALKEYMODULE_OK;
-  }
-  bool Number(double& value) {
-    return Has() && ValkeyModule_StringToDouble(argv[pos++], &value) == VALKEYMODULE_OK && std::isfinite(value);
-  }
-
-  const char* Params(SearchParams& params) {
-    if (!Has()) return "ERR PARAMS requires count";
-    long long count = 0;
-    if (!Integer(count) || count < 0 || count % 2) return "ERR PARAMS count must be a non-negative even integer";
-    if (count > argc - pos) return "ERR not enough PARAMS values";
-    for (; count > 0; count -= 2) {
-      std::string name(Next());
-      params[std::move(name)] = ArgStr(argv[pos++]);
-    }
-    return nullptr;
-  }
+struct SearchArguments : gemini_search::CommandArguments {
+  using CommandArguments::CommandArguments;
 
   const char* ReturnFields(SearchOptions& opts) {
     if (!Has()) return "ERR RETURN requires count";
     long long count = 0;
     if (!Integer(count) || count < 0) return "ERR RETURN count must be a non-negative integer";
-    if (count > argc - pos) return "ERR not enough RETURN fields";
+    if (!Has(count)) return "ERR not enough RETURN fields";
     opts.has_return = true;
     while (count > 0) {
       std::string name(Next());
@@ -777,24 +748,17 @@ struct SearchArguments {
   }
 
   const char* Limit(SearchOptions& opts) {
-    if (!Has(2)) return "ERR LIMIT requires offset and count";
-    if (!Integer(opts.limit_offset) || !Integer(opts.limit_count) || opts.limit_offset < 0 || opts.limit_count < 0)
-      return "ERR LIMIT offset and count must be non-negative integers";
+    if (const char* error =
+            ReadLimit(opts.limit_offset, opts.limit_count, "ERR LIMIT offset and count must be non-negative integers"))
+      return error;
     opts.has_limit = true;
     return nullptr;
   }
 
-  const char* Timeout(SearchOptions& opts) {
-    if (!Has()) return "ERR TIMEOUT requires value";
-    if (!Integer(opts.timeout_ms) || opts.timeout_ms < 0) return "ERR TIMEOUT must be a non-negative integer";
-    return nullptr;
-  }
+  const char* Timeout(SearchOptions& opts) { return ReadTimeout(opts.timeout_ms, "ERR TIMEOUT requires value"); }
 
   const char* Dialect(SearchOptions& opts, const char* invalid) {
-    if (!Has()) return "ERR DIALECT requires value";
-    long long value = 0;
-    if (!Integer(value) || value < 1 || value > 4) return invalid;
-    opts.dialect = static_cast<int>(value);
+    if (const char* error = BoundedInteger(opts.dialect, 1, 4, "ERR DIALECT requires value", invalid)) return error;
     opts.has_dialect = true;
     return nullptr;
   }
@@ -804,20 +768,12 @@ struct SearchArguments {
     return SetScorer(opts, Next());
   }
 
-  const char* BoundedInteger(int& out, int min, int max, const char* missing, const char* invalid) {
-    if (!Has()) return missing;
-    long long value = 0;
-    if (!Integer(value) || value < min || value > max) return invalid;
-    out = static_cast<int>(value);
-    return nullptr;
-  }
-
   // Append repeated lists. Check the full count before allocating or reading any name.
   const char* Names(std::vector<std::string>& names, const char* missing, const char* invalid, const char* truncated) {
     if (!Has()) return missing;
     long long count = 0;
     if (!Integer(count) || count < 0) return invalid;
-    if (count > argc - pos) return truncated;
+    if (!Has(count)) return truncated;
     for (; count > 0; --count) names.emplace_back(Next());
     return nullptr;
   }

@@ -1,6 +1,7 @@
 #include "cluster_agg_reduce.h"
 #include "cluster_coordinator.h"
 #include "cluster_topology.h"
+#include "search_arguments.h"
 #include "search_internal.h"
 #include "search_shard_read.h"
 #include "expr_engine.h"
@@ -12,6 +13,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -37,10 +39,6 @@ bool ParseAggU64(ValkeyModuleString* arg, uint64_t& out) {
   if (s.empty()) return false;
   auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), out);
   return ec == std::errc{} && end == s.data() + s.size();
-}
-
-bool ParseAggDouble(ValkeyModuleString* arg, double& out) {
-  return ValkeyModule_StringToDouble(arg, &out) == VALKEYMODULE_OK && std::isfinite(out);
 }
 
 constexpr const char* kInternalDocIdKey = "\x01__doc_id";
@@ -790,342 +788,216 @@ struct ParsedAggOptions {
   int64_t cursor_max_idle_ms = 300000;
 };
 
-// Single structured pass parser for FT.AGGREGATE options & pipeline stages.
-// Consumes option values properly so PARAMS/APPLY/FILTER/LOAD/SORTBY values are never
-// misparsed as top-level keywords (TIMEOUT, DIALECT, WITHCURSOR, COUNT, MAXIDLE).
-bool ParseAggPipelineAndOptions(ValkeyModuleString** argv, int start_arg, int argc,
-                                ParsedAggOptions& out, std::string& err_out) {
-  PipelineStage* pending_groupby = nullptr;
-  int arg_i = start_arg;
-  while (arg_i < argc) {
-    auto kw = ArgView(argv[arg_i]);
+using gemini_search::CommandArguments;
 
-    if (MatchArg(kw, "LOAD")) {
-      pending_groupby = nullptr;
-      arg_i++;
-      if (arg_i >= argc) { err_out = "ERR LOAD requires count or *"; return false; }
-      if (ArgView(argv[arg_i]) == "*") {
-        arg_i++;
-        PipelineStage st;
-        st.type = PipelineStageType::kLoad;
-        out.stages.push_back(std::move(st));
-        continue;
-      }
-      long long ld_count = 0;
-      if (!ParseAggLong(argv[arg_i++], ld_count) || ld_count < 0) {
-        err_out = "ERR LOAD count must be non-negative";
-        return false;
-      }
-      PipelineStage st;
-      st.type = PipelineStageType::kLoad;
-      for (long long li = 0; li < ld_count; li++) {
-        if (arg_i >= argc) { err_out = "ERR not enough LOAD fields"; return false; }
-        auto fv = ArgView(argv[arg_i]);
-        arg_i++;
-        if (fv.empty() || fv[0] != '@') {
-          err_out = "ERR LOAD field must start with @";
-          return false;
-        }
-        st.load_fields.emplace_back(fv.substr(1));
-      }
-      out.stages.push_back(std::move(st));
-    } else if (MatchArg(kw, "APPLY")) {
-      pending_groupby = nullptr;
-      arg_i++;
-      if (arg_i >= argc) { err_out = "ERR APPLY requires expression"; return false; }
-      std::string expr(ArgView(argv[arg_i]));
-      arg_i++;
-      if (arg_i >= argc || !MatchArg(ArgView(argv[arg_i]), "AS")) {
-        err_out = "ERR APPLY requires AS alias";
-        return false;
-      }
-      arg_i++;
-      if (arg_i >= argc) { err_out = "ERR APPLY AS requires alias name"; return false; }
-      std::string alias(ArgView(argv[arg_i]));
-      arg_i++;
-      PipelineStage st;
-      st.type = PipelineStageType::kApply;
-      st.apply_expr = std::move(expr);
-      st.apply_alias = std::move(alias);
-      out.stages.push_back(std::move(st));
-    } else if (MatchArg(kw, "FILTER")) {
-      pending_groupby = nullptr;
-      arg_i++;
-      if (arg_i >= argc) { err_out = "ERR FILTER requires expression"; return false; }
-      PipelineStage st;
-      st.type = PipelineStageType::kFilter;
-      st.filter_expr = std::string(ArgView(argv[arg_i]));
-      arg_i++;
-      out.stages.push_back(std::move(st));
-    } else if (MatchArg(kw, "GROUPBY")) {
-      arg_i++;
-      if (arg_i >= argc) { err_out = "ERR GROUPBY requires count"; return false; }
-      long long gb_count = 0;
-      if (!ParseAggLong(argv[arg_i++], gb_count) || gb_count < 0) {
-        err_out = "ERR GROUPBY count must be non-negative";
-        return false;
-      }
-      PipelineStage st;
-      st.type = PipelineStageType::kGroupby;
-      for (long long g = 0; g < gb_count; g++) {
-        if (arg_i >= argc) { err_out = "ERR not enough GROUPBY fields"; return false; }
-        auto fv = ArgView(argv[arg_i]);
-        arg_i++;
-        if (fv.empty() || fv[0] != '@') {
-          err_out = "ERR GROUPBY field must start with @";
-          return false;
-        }
-        st.groupby_fields.emplace_back(fv.substr(1));
-      }
-      out.stages.push_back(std::move(st));
-      pending_groupby = &out.stages.back();
-    } else if (MatchArg(kw, "REDUCE")) {
-      arg_i++;
-      if (arg_i >= argc) { err_out = "ERR REDUCE requires function name"; return false; }
-      auto func_str = ArgView(argv[arg_i]);
-      arg_i++;
+std::optional<ReduceFunc> FindReducer(std::string_view name) {
+  static constexpr std::pair<const char*, ReduceFunc> reducers[] = {
+      {"COUNT", ReduceFunc::kCount},
+      {"SUM", ReduceFunc::kSum},
+      {"AVG", ReduceFunc::kAvg},
+      {"MIN", ReduceFunc::kMin},
+      {"MAX", ReduceFunc::kMax},
+      {"COUNT_DISTINCT", ReduceFunc::kCountDistinct},
+      {"STDDEV", ReduceFunc::kStddev},
+      {"QUANTILE", ReduceFunc::kQuantile},
+      {"TOLIST", ReduceFunc::kTolist},
+      {"FIRST_VALUE", ReduceFunc::kFirstValue},
+      {"RANDOM_SAMPLE", ReduceFunc::kRandomSample},
+      {"COUNT_DISTINCTISH", ReduceFunc::kCountDistinctish},
+  };
+  for (const auto& [keyword, func] : reducers) {
+    if (MatchArg(name, keyword)) return func;
+  }
+  return std::nullopt;
+}
 
-      ReduceOp rop;
-      bool needs_field = true;
-      if (MatchArg(func_str, "COUNT")) {
-        rop.func = ReduceFunc::kCount; needs_field = false;
-      } else if (MatchArg(func_str, "SUM")) {
-        rop.func = ReduceFunc::kSum;
-      } else if (MatchArg(func_str, "AVG")) {
-        rop.func = ReduceFunc::kAvg;
-      } else if (MatchArg(func_str, "MIN")) {
-        rop.func = ReduceFunc::kMin;
-      } else if (MatchArg(func_str, "MAX")) {
-        rop.func = ReduceFunc::kMax;
-      } else if (MatchArg(func_str, "COUNT_DISTINCT")) {
-        rop.func = ReduceFunc::kCountDistinct;
-      } else if (MatchArg(func_str, "STDDEV")) {
-        rop.func = ReduceFunc::kStddev;
-      } else if (MatchArg(func_str, "QUANTILE")) {
-        rop.func = ReduceFunc::kQuantile;
-      } else if (MatchArg(func_str, "TOLIST")) {
-        rop.func = ReduceFunc::kTolist;
-      } else if (MatchArg(func_str, "FIRST_VALUE")) {
-        rop.func = ReduceFunc::kFirstValue;
-      } else if (MatchArg(func_str, "RANDOM_SAMPLE")) {
-        rop.func = ReduceFunc::kRandomSample;
-      } else if (MatchArg(func_str, "COUNT_DISTINCTISH")) {
-        rop.func = ReduceFunc::kCountDistinctish; needs_field = true;
-      } else {
-        err_out = "ERR unknown REDUCE function";
-        return false;
-      }
+// The reader covers exactly nargs. Preserve the existing optional BY field,
+// ignored trailing arguments and zero-argument reducers without reading AS.
+const char* ParseReducerValues(CommandArguments values, ReduceOp& op) {
+  if (op.func == ReduceFunc::kCount) return nullptr;
+  if ((op.func == ReduceFunc::kQuantile || op.func == ReduceFunc::kRandomSample) && values.Remaining() != 2)
+    return "ERR reducer requires a field and a numeric argument";
+  if (!values.Has()) return nullptr;
+  auto field = values.Next();
+  if (!field.starts_with('@')) return "ERR REDUCE field must start with @";
+  op.field = field.substr(1);
 
-      if (arg_i >= argc) { err_out = "ERR REDUCE requires nargs"; return false; }
-      long long nargs = 0;
-      if (!ParseAggLong(argv[arg_i++], nargs) || nargs < 0) {
-        err_out = "ERR REDUCE nargs must be non-negative";
-        return false;
-      }
+  if (op.func == ReduceFunc::kQuantile) {
+    if (!values.Number(op.quantile_pct) || op.quantile_pct < 0 || op.quantile_pct > 1)
+      return "ERR QUANTILE percentile must be in [0, 1]";
+  } else if (op.func == ReduceFunc::kRandomSample) {
+    long long count = 0;
+    if (!values.Integer(count) || count <= 0 || count > 1000000)
+      return "ERR RANDOM_SAMPLE count must be in [1, 1000000]";
+    op.random_sample_count = static_cast<long>(count);
+  } else if (op.func == ReduceFunc::kFirstValue && values.Take("BY") && values.Has()) {
+    auto by = values.Next();
+    if (by.starts_with('@')) op.first_value_by = by.substr(1);
+    op.first_value_desc = values.Take("DESC");
+  }
+  return nullptr;
+}
 
-      if (nargs > argc - arg_i) {
-        err_out = "ERR REDUCE nargs exceeds remaining arguments";
-        return false;
-      }
-      if ((rop.func == ReduceFunc::kQuantile || rop.func == ReduceFunc::kRandomSample) && nargs != 2) {
-        err_out = "ERR reducer requires a field and a numeric argument";
-        return false;
-      }
-      const int args_end = arg_i + static_cast<int>(nargs);
-      long long consumed = 0;
-      if (needs_field && nargs >= 1) {
-        if (arg_i >= argc) { err_out = "ERR REDUCE missing field argument"; return false; }
-        auto rf = ArgView(argv[arg_i]);
-        arg_i++; consumed++;
-        if (rf.empty() || rf[0] != '@') {
-          err_out = "ERR REDUCE field must start with @";
-          return false;
-        }
-        rop.field = std::string(rf.substr(1));
-      }
+// Each handler consumes only the values belonging to its keyword. The
+// resulting plan owns its strings, including binary parameters. Both callers
+// discard the entire plan on the first error.
+struct AggOptionParser {
+  CommandArguments args;
+  ParsedAggOptions& out;
 
-      if (rop.func == ReduceFunc::kQuantile && consumed < nargs) {
-        if (arg_i >= argc) { err_out = "ERR QUANTILE requires percentile"; return false; }
-        if (!ParseAggDouble(argv[arg_i++], rop.quantile_pct) || rop.quantile_pct < 0 || rop.quantile_pct > 1) {
-          err_out = "ERR QUANTILE percentile must be in [0, 1]";
-          return false;
-        }
-        consumed++;
-      }
-      if (rop.func == ReduceFunc::kFirstValue && consumed < nargs) {
-        if (arg_i < argc && MatchArg(ArgView(argv[arg_i]), "BY")) {
-          arg_i++; consumed++;
-          if (arg_i < argc && consumed < nargs) {
-            auto by_f = ArgView(argv[arg_i]);
-            if (!by_f.empty() && by_f[0] == '@')
-              rop.first_value_by = std::string(by_f.substr(1));
-            arg_i++; consumed++;
-          }
-          if (arg_i < argc && consumed < nargs) {
-            auto dir = ArgView(argv[arg_i]);
-            if (MatchArg(dir, "DESC")) { rop.first_value_desc = true; arg_i++; consumed++; }
-            else if (MatchArg(dir, "ASC")) { arg_i++; consumed++; }
-          }
-        }
-      }
-      if (rop.func == ReduceFunc::kRandomSample && consumed < nargs) {
-        if (arg_i >= argc) { err_out = "ERR RANDOM_SAMPLE requires count"; return false; }
-        long long rsc = 0;
-        if (!ParseAggLong(argv[arg_i++], rsc) || rsc <= 0 || rsc > 1000000) {
-          err_out = "ERR RANDOM_SAMPLE count must be in [1, 1000000]";
-          return false;
-        }
-        rop.random_sample_count = static_cast<long>(rsc);
-        consumed++;
-      }
+  PipelineStage& AddStage(PipelineStageType type) {
+    auto& stage = out.stages.emplace_back();
+    stage.type = type;
+    return stage;
+  }
 
-      arg_i = args_end;
+  const char* Fields(PipelineStage& stage) {
+    const bool load = stage.type == PipelineStageType::kLoad;
+    auto& fields = load ? stage.load_fields : stage.groupby_fields;
+    if (!args.Has()) return load ? "ERR LOAD requires count or *" : "ERR GROUPBY requires count";
+    if (load && args.Take("*")) return nullptr;
+    long long count = 0;
+    if (!args.Integer(count) || count < 0)
+      return load ? "ERR LOAD count must be non-negative" : "ERR GROUPBY count must be non-negative";
+    // Report an invalid field before a later missing field, even for very large counts.
+    for (; count > 0; --count) {
+      if (!args.Has()) return load ? "ERR not enough LOAD fields" : "ERR not enough GROUPBY fields";
+      auto field = args.Next();
+      if (!field.starts_with('@'))
+        return load ? "ERR LOAD field must start with @" : "ERR GROUPBY field must start with @";
+      fields.emplace_back(field.substr(1));
+    }
+    return nullptr;
+  }
 
-      if (arg_i >= argc || !MatchArg(ArgView(argv[arg_i]), "AS")) {
-        err_out = "ERR REDUCE requires AS alias";
-        return false;
-      }
-      arg_i++;
-      if (arg_i >= argc) { err_out = "ERR REDUCE AS requires alias name"; return false; }
-      rop.alias = std::string(ArgView(argv[arg_i]));
-      arg_i++;
+  const char* Alias(std::string& alias, const char* missing_as, const char* missing_name) {
+    if (!args.Take("AS")) return missing_as;
+    if (!args.Has()) return missing_name;
+    alias = args.Next();
+    return nullptr;
+  }
 
-      if (pending_groupby) {
-        pending_groupby->reducers.push_back(std::move(rop));
-      } else {
-        PipelineStage st;
-        st.type = PipelineStageType::kGroupby;
-        st.reducers.push_back(std::move(rop));
-        out.stages.push_back(std::move(st));
-        pending_groupby = &out.stages.back();
-      }
-    } else if (MatchArg(kw, "SORTBY")) {
-      pending_groupby = nullptr;
-      arg_i++;
-      if (arg_i >= argc) { err_out = "ERR SORTBY requires count"; return false; }
-      long long sb_count = 0;
-      if (!ParseAggLong(argv[arg_i++], sb_count) || sb_count < 1 || sb_count > argc - arg_i) {
-        err_out = "ERR SORTBY count invalid";
-        return false;
-      }
-      PipelineStage st;
-      st.type = PipelineStageType::kSortby;
-      int sb_end = arg_i + static_cast<int>(sb_count);
-      while (arg_i < sb_end) {
-        auto sf = ArgView(argv[arg_i++]);
-        if (sf.empty() || sf[0] != '@') {
-          err_out = "ERR SORTBY field must start with @";
-          return false;
-        }
-        bool desc = false;
-        if (arg_i < sb_end) {
-          auto dir = ArgView(argv[arg_i]);
-          if (MatchArg(dir, "ASC")) { desc = false; arg_i++; }
-          else if (MatchArg(dir, "DESC")) { desc = true; arg_i++; }
-        }
-        st.sortby_keys.emplace_back(std::string(sf.substr(1)), desc);
-      }
-      if (arg_i + 1 < argc && MatchArg(ArgView(argv[arg_i]), "MAX")) {
-        long long m = 0;
-        if (!ParseAggLong(argv[arg_i + 1], m) || m < 0) {
-          err_out = "ERR SORTBY MAX must be a non-negative integer";
-          return false;
-        }
-        st.sortby_max = m;
-        arg_i += 2;
-      }
-      out.stages.push_back(std::move(st));
-    } else if (MatchArg(kw, "PARAMS")) {
-      pending_groupby = nullptr;
-      arg_i++;
-      if (arg_i >= argc) { err_out = "ERR PARAMS requires count"; return false; }
-      long long pcount = 0;
-      if (!ParseAggLong(argv[arg_i++], pcount) || pcount < 0 || pcount % 2 != 0 ||
-          pcount > argc - arg_i) {
-        err_out = "ERR invalid PARAMS specification";
-        return false;
-      }
-      for (long long p = 0; p < pcount; p += 2) {
-        std::string pname(ArgView(argv[arg_i + p]));
-        std::string pval = ArgStr(argv[arg_i + p + 1]);
-        out.params[std::move(pname)] = std::move(pval);
-      }
-      arg_i += static_cast<int>(pcount);
-    } else if (MatchArg(kw, "LIMIT")) {
-      pending_groupby = nullptr;
-      arg_i++;
-      if (arg_i + 1 >= argc) { err_out = "ERR LIMIT requires offset and count"; return false; }
-      long long off = 0, cnt = 0;
-      if (!ParseAggLong(argv[arg_i], off) || !ParseAggLong(argv[arg_i + 1], cnt) ||
-          off < 0 || cnt < 0) {
-        err_out = "ERR LIMIT offset and count must be non-negative";
-        return false;
-      }
-      PipelineStage st;
-      st.type = PipelineStageType::kLimit;
-      st.limit_offset = off;
-      st.limit_count = cnt;
-      out.stages.push_back(std::move(st));
-      arg_i += 2;
-    } else if (MatchArg(kw, "WITHCURSOR")) {
-      pending_groupby = nullptr;
+  const char* Apply() {
+    if (!args.Has()) return "ERR APPLY requires expression";
+    auto& stage = AddStage(PipelineStageType::kApply);
+    stage.apply_expr = args.Next();
+    return Alias(stage.apply_alias, "ERR APPLY requires AS alias", "ERR APPLY AS requires alias name");
+  }
+
+  const char* Reduce(ReduceOp& op) {
+    if (!args.Has()) return "ERR REDUCE requires function name";
+    auto func = FindReducer(args.Next());
+    if (!func) return "ERR unknown REDUCE function";
+    op.func = *func;
+    if (!args.Has()) return "ERR REDUCE requires nargs";
+    long long count = 0;
+    if (!args.Integer(count) || count < 0) return "ERR REDUCE nargs must be non-negative";
+    auto values = args.TakeBlock(count);
+    if (!values) return "ERR REDUCE nargs exceeds remaining arguments";
+    if (const char* error = ParseReducerValues(*values, op)) return error;
+    return Alias(op.alias, "ERR REDUCE requires AS alias", "ERR REDUCE AS requires alias name");
+  }
+
+  // The first REDUCE keyword was consumed by the caller. A group ends
+  // at the next non-REDUCE keyword, including options that add no stage.
+  const char* Reducers(PipelineStage& group) {
+    do {
+      if (const char* error = Reduce(group.reducers.emplace_back())) return error;
+    } while (args.Take("REDUCE"));
+    return nullptr;
+  }
+
+  const char* GroupBy() {
+    auto& group = AddStage(PipelineStageType::kGroupby);
+    if (const char* error = Fields(group)) return error;
+    return args.Take("REDUCE") ? Reducers(group) : nullptr;
+  }
+
+  const char* SortBy() {
+    if (!args.Has()) return "ERR SORTBY requires count";
+    long long count = 0;
+    if (!args.Integer(count) || count < 1) return "ERR SORTBY count invalid";
+    auto keys = args.TakeBlock(count);
+    if (!keys) return "ERR SORTBY count invalid";
+    auto& stage = AddStage(PipelineStageType::kSortby);
+    while (keys->Has()) {
+      auto field = keys->Next();
+      if (!field.starts_with('@')) return "ERR SORTBY field must start with @";
+      const bool desc = keys->Take("DESC");
+      if (!desc) keys->Take("ASC");
+      stage.sortby_keys.emplace_back(field.substr(1), desc);
+    }
+    if (args.Has(2) && args.Take("MAX")) {
+      if (!args.Integer(stage.sortby_max) || stage.sortby_max < 0)
+        return "ERR SORTBY MAX must be a non-negative integer";
+    }
+    return nullptr;
+  }
+
+  template <typename T>
+  const char* CursorSetting(T& setting, const char* missing, const char* invalid) {
+    if (!args.Has()) return missing;
+    long long value = 0;
+    if (!args.Integer(value) || value <= 0) return invalid;
+    setting = static_cast<T>(value);
+    return nullptr;
+  }
+
+  const char* Option(std::string_view keyword) {
+    if (MatchArg(keyword, "PARAMS")) {
+      constexpr auto invalid = "ERR invalid PARAMS specification";
+      return args.Params(out.params, invalid, invalid);
+    }
+    if (MatchArg(keyword, "DIALECT"))
+      return args.BoundedInteger(out.dialect, 1, 4, "ERR option requires a value",
+                                 "ERR DIALECT must be an integer in [1, 4]");
+    if (MatchArg(keyword, "TIMEOUT")) return args.ReadTimeout(out.timeout_ms, "ERR option requires a value");
+    if (MatchArg(keyword, "COUNT"))
+      return CursorSetting(out.cursor_count, "ERR COUNT requires a value", "ERR COUNT must be a positive integer");
+    if (MatchArg(keyword, "MAXIDLE"))
+      return CursorSetting(out.cursor_max_idle_ms, "ERR MAXIDLE requires a value",
+                           "ERR MAXIDLE must be a positive integer");
+    if (MatchArg(keyword, "WITHCURSOR")) {
       out.with_cursor = true;
-      arg_i++;
-    } else if (MatchArg(kw, "COUNT")) {
-      pending_groupby = nullptr;
-      arg_i++;
-      if (arg_i >= argc) { err_out = "ERR COUNT requires a value"; return false; }
-      long long cv = 0;
-      if (!ParseAggLong(argv[arg_i], cv) || cv <= 0) {
-        err_out = "ERR COUNT must be a positive integer";
-        return false;
-      }
-      out.cursor_count = static_cast<size_t>(cv);
-      arg_i++;
-    } else if (MatchArg(kw, "MAXIDLE")) {
-      pending_groupby = nullptr;
-      arg_i++;
-      if (arg_i >= argc) { err_out = "ERR MAXIDLE requires a value"; return false; }
-      long long mv = 0;
-      if (!ParseAggLong(argv[arg_i], mv) || mv <= 0) {
-        err_out = "ERR MAXIDLE must be a positive integer";
-        return false;
-      }
-      out.cursor_max_idle_ms = static_cast<int64_t>(mv);
-      arg_i++;
-    } else if (MatchArg(kw, "DIALECT")) {
-      pending_groupby = nullptr;
-      arg_i++;
-      if (arg_i >= argc) { err_out = "ERR option requires a value"; return false; }
-      long long d = 0;
-      if (!ParseAggLong(argv[arg_i], d) || d < 1 || d > 4) {
-        err_out = "ERR DIALECT must be an integer in [1, 4]";
-        return false;
-      }
-      out.dialect = static_cast<int>(d);
-      arg_i++;
-    } else if (MatchArg(kw, "TIMEOUT")) {
-      pending_groupby = nullptr;
-      arg_i++;
-      if (arg_i >= argc) { err_out = "ERR option requires a value"; return false; }
-      long long tms = 0;
-      if (!ParseAggLong(argv[arg_i], tms) || tms < 0) {
-        err_out = "ERR TIMEOUT must be a non-negative integer";
-        return false;
-      }
-      out.timeout_ms = tms;
-      arg_i++;
-    } else if (MatchArg(kw, "SCORER")) {
-      pending_groupby = nullptr;
-      arg_i++;
-      if (arg_i >= argc) { err_out = "ERR option requires a value"; return false; }
-      arg_i++;
-    } else if (MatchArg(kw, "VERBATIM") || MatchArg(kw, "ADDSCORES")) {
-      if (MatchArg(kw, "VERBATIM")) out.verbatim = true;
-      pending_groupby = nullptr;
-      arg_i++;
-    } else {
-      err_out = "ERR unknown AGGREGATE option";
+    } else if (MatchArg(keyword, "VERBATIM")) {
+      out.verbatim = true;
+    } else if (MatchArg(keyword, "SCORER")) {
+      // SCORER consumes a name and ADDSCORES is a flag. Neither changes the pipeline.
+      if (!args.Has()) return "ERR option requires a value";
+      args.Next();
+    } else if (!MatchArg(keyword, "ADDSCORES")) {
+      return "ERR unknown AGGREGATE option";
+    }
+    return nullptr;
+  }
+
+  const char* Next() {
+    auto keyword = args.Next();
+    if (MatchArg(keyword, "LOAD")) return Fields(AddStage(PipelineStageType::kLoad));
+    if (MatchArg(keyword, "APPLY")) return Apply();
+    if (MatchArg(keyword, "FILTER")) {
+      if (!args.Has()) return "ERR FILTER requires expression";
+      AddStage(PipelineStageType::kFilter).filter_expr = args.Next();
+      return nullptr;
+    }
+    if (MatchArg(keyword, "GROUPBY")) return GroupBy();
+    // A standalone REDUCE starts an implicit global group.
+    if (MatchArg(keyword, "REDUCE")) return Reducers(AddStage(PipelineStageType::kGroupby));
+    if (MatchArg(keyword, "SORTBY")) return SortBy();
+    if (MatchArg(keyword, "LIMIT")) {
+      auto& stage = AddStage(PipelineStageType::kLimit);
+      return args.ReadLimit(stage.limit_offset, stage.limit_count, "ERR LIMIT offset and count must be non-negative");
+    }
+    return Option(keyword);
+  }
+};
+
+bool ParseAggPipelineAndOptions(ValkeyModuleString** argv, int start_arg, int argc, ParsedAggOptions& out,
+                                std::string& err_out) {
+  AggOptionParser parser{{argv, argc, start_arg}, out};
+  while (parser.args.Has()) {
+    if (const char* error = parser.Next()) {
+      err_out = error;
       return false;
     }
   }
