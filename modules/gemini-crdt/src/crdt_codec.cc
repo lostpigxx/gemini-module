@@ -243,8 +243,10 @@ class Canon {
 
  private:
   const WriterTable& t_;
-  std::vector<bool> wused_;
-  std::vector<bool> sused_;
+  // Payload, tombstone and context visits can mark the same writer and site many times.
+  // Byte flags avoid repeated bit updates and use at most 64 KiB + 1 KiB per encoding.
+  std::vector<uint8_t> wused_;
+  std::vector<uint8_t> sused_;
   std::vector<uint32_t> site_map_, site_order_, writer_map_, writer_order_;
 };
 
