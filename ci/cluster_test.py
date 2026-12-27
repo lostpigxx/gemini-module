@@ -1039,15 +1039,23 @@ def test_search_cluster_phase68_golden_parity(
         )
         q_idx += 9
 
-        # 4. Verify CLUSTER_MAX_SCATTER_LIMIT protection
-        assert nodes[0].execute_command("FT.CONFIG", "SET", "CLUSTER_MAX_SCATTER_LIMIT", "50") == "OK"
+        # Both first-phase planners must accept the boundary and reject an oversized prefix.
+        limit_key = "CLUSTER_MAX_SCATTER_LIMIT"
+        saved_limit = nodes[0].execute_command("FT.CONFIG", "GET", limit_key)[0][1]
+        assert nodes[0].execute_command("FT.CONFIG", "SET", limit_key, "50") == "OK"
         try:
-            nodes[0].execute_command("FT.SEARCH", "p68_hash", "*", "LIMIT", "40", "20")
-            raise AssertionError("Expected CLUSTER_MAX_SCATTER_LIMIT rejection")
-        except ResponseError as e:
-            assert "CLUSTER_MAX_SCATTER_LIMIT" in str(e)
+            for prefix in (("FT.SEARCH", "p68_hash"), ("FT.PROFILE", "p68_hash", "SEARCH", "QUERY")):
+                page = nodes[0].execute_command(*prefix, "*", "NOCONTENT", "LIMIT", 40, 10)
+                ids = page[1:] if prefix[0] == "FT.SEARCH" else page[0]
+                assert len(ids) == 10, (prefix, ids)
+                try:
+                    nodes[0].execute_command(*prefix, "*", "LIMIT", 40, 11)
+                except ResponseError as exc:
+                    assert limit_key in str(exc), (prefix, exc)
+                else:
+                    raise AssertionError(f"{prefix} accepted a 51-hit prefix under a limit of 50")
         finally:
-            nodes[0].execute_command("FT.CONFIG", "SET", "CLUSTER_MAX_SCATTER_LIMIT", "10000")
+            nodes[0].execute_command("FT.CONFIG", "SET", limit_key, saved_limit)
 
         # WAND returns the full count independently of each shard's candidate cap.
         for size in (0, 1, 5):

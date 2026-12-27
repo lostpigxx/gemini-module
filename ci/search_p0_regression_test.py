@@ -14,7 +14,7 @@ Verifies:
      used_memory via RedisModule_Alloc, and FT.SYNUPDATE / FT.ALIASADD /
      FT.ALIASUPDATE / FT.AGGREGATE WITHCURSOR honor maxmemory noeviction OOM.
   4. Async INKEYS pipelines drain every queued reply, including a request split across reads.
-  5. Async FT.SEARCH and KNN replies preserve RESP2 and RESP3 field and score formats.
+  5. Sync and async FT.SEARCH and KNN replies preserve RESP2 and RESP3 field and score formats.
 """
 
 import os
@@ -164,8 +164,12 @@ def check_search_replies(client, admin, protocol, vector, payload, asynchronous)
     for args in (plain, nearest):
         expect((*args, "LIMIT", 0, 0), [2], [])
         expect((*args, "WITHPAYLOADS", "LIMIT", 0, 0), [2], [])
-    if not asynchronous:
-        return
+    # The synchronous scored count is a legacy one-element array even on RESP3.
+    scored_count = (*plain, "WITHSCORES", "LIMIT", 0, 0)
+    if asynchronous:
+        expect(scored_count, [2], [])
+    else:
+        assert search(*scored_count) == [2]
 
     for args in (plain, nearest):
         expect((*args, "WITHPAYLOADS", "RETURN", 3, "title", "AS", "t"),
@@ -177,14 +181,14 @@ def check_search_replies(client, admin, protocol, vector, payload, asynchronous)
 
     for query in (("@rank:[7 9]",), knn("@rank:[7 9]")):
         expect(query, [0], [])
-    # A numeric predicate on a TEXT field fails during worker evaluation.
+    # A numeric predicate on a TEXT field fails during evaluation.
     for query in (("@title:[1 2]",), knn("@title:[1 2]")):
         try:
             search(*query)
         except redis.ResponseError as exc:
             assert str(exc) == "field is not a NUMERIC field", (protocol, query, exc)
         else:
-            raise AssertionError(f"Missing worker error for {query}")
+            raise AssertionError(f"Missing query error for {query}")
 
     expect((*plain, "WITHSORTKEYS", "WITHPAYLOADS", "NOCONTENT", "LIMIT", 0, 1),
            [2, b"d1", b"1", payload], [{b"id": b"d1", b"sortkey": b"1", b"payload": payload}])
@@ -198,20 +202,57 @@ def check_search_replies(client, admin, protocol, vector, payload, asynchronous)
            [2, b"d1", [b"dist", b"0.000000", b"__score_explanation", explanation]],
            [{b"id": b"d1", b"extra_attributes": {b"dist": b"0.000000", b"__score_explanation": explanation}}])
 
+    # Slice and sorted-prefix paths have different pagination ownership.
+    for args in (("@note:shared", "VERBATIM"), ("*", "SORTBY", "rank", "ASC")):
+        expect((*args, "LIMIT", 1, 1, "NOCONTENT"), [2, b"d2"], [{b"id": b"d2"}])
+        expect((*args, "LIMIT", 2, 1, "NOCONTENT"), [2], [])
+    # A top-1 WAND prefix still counts both hits. Scores depend on corpus statistics.
+    wand = search("@note:shared", "VERBATIM", "WITHSCORES", "NOCONTENT", "LIMIT", 0, 1)
+    if protocol == 2:
+        assert len(wand) == 3 and wand[:2] == [2, b"d1"] and float(wand[2]) > 0, wand
+    else:
+        assert wand[b"total_results"] == 2 and len(wand[b"results"]) == 1, wand
+        hit = wand[b"results"][0]
+        assert hit[b"id"] == b"d1" and hit[b"score"] > 0, hit
+    expect(("@v:[VECTOR_RANGE 0.5 $q]=>{$YIELD_DISTANCE_AS: dist}", "PARAMS", 2, "q", vector,
+            "RETURN", 4, "title", "dist", "AS", "distance"),
+           [1, b"d1", [b"distance", b"0.000000", b"title", b"one"]],
+           [{b"id": b"d1", b"extra_attributes": {b"distance": b"0.000000", b"title": b"one"}}])
+    for field in ("rank", "title"):
+        expect(("*", "WITHSCORES", "SCORER", "DOCSCORE", "SORTBY", field, "DESC",
+                "WITHSORTKEYS", "LIMIT", 0, 1, "RETURN", 1, "title"),
+               [2, b"d2", b"1.000000", [b"title", b"two"]],
+               [{b"id": b"d2", b"score": 1.0, b"extra_attributes": {b"title": b"two"}}])
+    expect(("shared", "WITHSCORES", "SCORER", "DOCSCORE", "NOCONTENT", "LIMIT", 1, 1),
+           [2, b"d2", b"1.000000"], [{b"id": b"d2", b"score": 1.0}])
+    expect(("shared", "HIGHLIGHT", "FIELDS", 1, "note", "RETURN", 3, "note", "AS", "text", "LIMIT", 0, 1),
+           [2, b"d1", [b"text", b"<b>shared</b>"]], [{b"id": b"d1", b"extra_attributes": {b"text": b"<b>shared</b>"}}])
+    # KNN has historically highlighted only the synchronous RESP2 path.
+    text = b"<b>shared</b>" if protocol == 2 and not asynchronous else b"shared"
+    expect((*knn("@note:shared"), "HIGHLIGHT", "RETURN", 1, "note", "LIMIT", 0, 1),
+           [2, b"d1", [b"note", text]], [{b"id": b"d1", b"extra_attributes": {b"note": text}}])
+    for flags in ((), ("WITHSCORES",)):
+        try:
+            search("*", "SORTBY", "absent", *flags)
+        except redis.ResponseError as exc:
+            assert str(exc) == "SORTBY field not in schema", (protocol, flags, exc)
+        else:
+            raise AssertionError(f"Expected unknown sort field error for {flags}")
 
-def test_async_search_replies(search_so: str, workdir: str) -> None:
+
+def test_search_replies(search_so: str, workdir: str) -> None:
     port = find_free_port()
     proc = start_redis(port, search_so, os.path.join(workdir, "replies"), ["--save", ""])
     try:
         with node_client(host="127.0.0.1", port=port, decode_responses=True, socket_timeout=5) as admin:
             vector = struct.pack("<2f", 0, 0)
             payload = b"x\x00\xff"
-            admin.execute_command("FT.CREATE", "idx", "SCHEMA", "title", "TEXT", "rank", "NUMERIC",
+            admin.execute_command("FT.CREATE", "idx", "SCHEMA", "title", "TEXT", "note", "TEXT", "rank", "NUMERIC", "SORTABLE",
                                   "v", "VECTOR", "FLAT", "DIM", 2, "DISTANCE_METRIC", "L2")
             admin.execute_command("FT.ADD", "idx", "d1", "PAYLOAD", payload, "FIELDS",
-                                  "title", "one", "rank", 1, "v", vector)
+                                  "title", "one", "note", "shared", "rank", 1, "v", vector)
             admin.execute_command("FT.ADD", "idx", "d2", "FIELDS",
-                                  "title", "two", "rank", 2, "v", struct.pack("<2f", 1, 0))
+                                  "title", "two", "note", "shared", "rank", 2, "v", struct.pack("<2f", 1, 0))
             saved = admin.execute_command("FT.CONFIG", "GET", "ASYNC_MIN_DOCS")[0][1]
             try:
                 for asynchronous in (False, True):
@@ -221,7 +262,7 @@ def test_async_search_replies(search_so: str, workdir: str) -> None:
                             check_search_replies(client, admin, protocol, vector, payload, asynchronous)
             finally:
                 admin.execute_command("FT.CONFIG", "SET", "ASYNC_MIN_DOCS", saved)
-        print("  PASS: async FT.SEARCH and KNN replies (RESP2 and RESP3)")
+        print("  PASS: sync and async FT.SEARCH and KNN replies (RESP2 and RESP3)")
     finally:
         stop_node(proc)
 
@@ -582,7 +623,7 @@ def main() -> int:
     workdir = tempfile.mkdtemp(prefix="gemini_p0_reg_")
     try:
         test_async_inkeys_pipeline(search_so, workdir)
-        test_async_search_replies(search_so, workdir)
+        test_search_replies(search_so, workdir)
         test_p0_1_fork_deadlock(search_so, workdir)
         test_p0_2_aof_rewrite_preamble(search_so, workdir)
         test_p0_3_memory_tracking_and_oom(search_so, workdir)

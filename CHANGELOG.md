@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### FT.SEARCH execution and replies (Phase 91)
+
+- Share local query evaluation, result ordering, pagination and reply layout between synchronous and asynchronous searches. Preserve the total hit count for sliced, sorted and WAND results and the existing protocol-specific score and KNN behavior.
+- Use the same shard request and scatter limit checks for FT.SEARCH and FT.PROFILE SEARCH.
+
 ### `gemini-search` Product Quantization (`QUANTIZATION PQ`, Phase 90)
 
 - Add `QUANTIZATION PQ` to FLAT and HNSW. Each shard trains its own codebook in the background. Use `PQ_NBITS 4|8`, `PQ_M`, `PQ_TRAIN_SIZE` and `PQ_ROTATE ON|OFF` to configure encoding. Inspect `pq_state` in `FT.INFO` to follow training.
