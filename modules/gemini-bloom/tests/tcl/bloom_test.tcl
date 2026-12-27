@@ -396,6 +396,70 @@ test_assert "Creation and header loads respect remaining maxmemory" {
   if {$rc3} {error $failure3}
 }
 
+test_assert "Sketch creation and single LOADCHUNK preserve an existing sketch" {
+  foreach {kind create payload} [list \
+      CMS {CMS.INITBYDIM sketch_dst 4 2} [binary format iiwi 1 1 7 7] \
+      CMS {CMS.INITBYPROB sketch_dst 0.2 0.1} [binary format iiwi 1 1 7 7] \
+      TOPK {TOPK.RESERVE sketch_dst 3} [binary format iiidiwii 1 1 1 0.9 0 7 9 2] \
+      TDIGEST {TDIGEST.CREATE sketch_dst} [binary format dddddwiidd 100 1 0 42 42 1 1 0 42 1]] {
+    r DEL sketch_dst
+    if {[r {*}$create] ne "OK"} { error "$create failed" }
+    set type [r TYPE sketch_dst]
+    set original [r DUMP sketch_dst]
+    if {![catch {r {*}$create} msg] || $msg ne "ERR key already exists"} {
+      error "$create on existing key yielded $msg"
+    }
+    if {![catch {r $kind.LOADCHUNK sketch_dst $payload} msg] ||
+        ![string match "WRONGTYPE*" $msg] || [r DUMP sketch_dst] ne $original} {
+      error "$kind.LOADCHUNK failed to protect the existing sketch: $msg"
+    }
+    r DEL sketch_dst
+    if {![catch {r $kind.LOADCHUNK sketch_dst [string range $payload 0 end-1]} msg] ||
+        $msg ne "ERR corrupted payload" || [r EXISTS sketch_dst]} {
+      error "$kind.LOADCHUNK left a key or reported the wrong error: $msg"
+    }
+    if {[r $kind.LOADCHUNK sketch_dst $payload] ne "OK" ||
+        [r TYPE sketch_dst] ne $type || [r DUMP sketch_dst] eq $original} {
+      error "$kind.LOADCHUNK failed to install the valid retry"
+    }
+    r DEL sketch_dst
+  }
+}
+
+test_error "TDIGEST.LOADCHUNK rejects the segmented form" {
+  r TDIGEST.LOADCHUNK sketch_dst 0 bad
+} {ERR wrong number of arguments*}
+
+test_assert "CMS and TOPK byte slices restore the same sketch as a single LOADCHUNK" {
+  foreach {kind header bytes label field} [list \
+      CMS [binary format iiw 1 1 123456789] [binary format i 123456789] header counter \
+      TOPK [binary format iiidiw 1 1 1 0.9 0 7] [binary format ii 9 123456789] meta cell] {
+    r DEL sketch_dst
+    r $kind.LOADCHUNK sketch_dst $header$bytes
+    set expected [r DUMP sketch_dst]
+    if {![catch {r $kind.LOADCHUNK sketch_dst -1 bad} msg] || $msg ne "ERR invalid offset" ||
+        [r DUMP sketch_dst] ne $expected} {
+      error "$kind.LOADCHUNK must validate the offset before checking the key: $msg"
+    }
+    r DEL sketch_dst
+    if {![catch {r $kind.LOADCHUNK sketch_dst 0 bad} msg] ||
+        $msg ne "ERR corrupted $label payload" || [r EXISTS sketch_dst]} {
+      error "$kind.LOADCHUNK malformed $label: $msg"
+    }
+    r $kind.LOADCHUNK sketch_dst 0 $header
+    r $kind.LOADCHUNK sketch_dst 1 [string range $bytes 0 end-1]
+    set partial [r DUMP sketch_dst]
+    set last [string length $bytes]
+    if {![catch {r $kind.LOADCHUNK sketch_dst $last "xx"} msg] ||
+        $msg ne "ERR $field slice out of bounds" || [r DUMP sketch_dst] ne $partial} {
+      error "$kind.LOADCHUNK invalid slice changed the partial sketch or reported $msg"
+    }
+    r $kind.LOADCHUNK sketch_dst $last [string index $bytes end]
+    if {[r DUMP sketch_dst] ne $expected} { error "$kind.LOADCHUNK slice replay mismatch" }
+    r DEL sketch_dst
+  }
+}
+
 puts "=== BF.RESERVE ==="
 
 test "BF.RESERVE creates a new filter" {

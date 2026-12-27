@@ -1,30 +1,9 @@
 #pragma once
 
-#include "bloom_mem_guard.h"
 #include "membership_commands.h"
-
-#include <memory>
+#include "value_install.h"
 
 namespace gemini_bloom {
-
-// The factory returns an RM-allocated filter. Transfer ownership only on
-// successful installation. All failure paths send exactly one reply.
-template <class Factory>
-auto InstallFilter(ValkeyModuleCtx* ctx, ValkeyModuleKey* key, ValkeyModuleType* type, Factory create,
-                   const char* error = "ERR allocation failure") -> decltype(create()) {
-  CreationBudget budget(ctx);
-  auto* filter = budget.Create(create);
-  if (budget.Rejected()) return nullptr;
-  if (!filter) {
-    ValkeyModule_ReplyWithError(ctx, error);
-    return nullptr;
-  }
-  if (ValkeyModule_ModuleTypeSetValue(key, type, filter) == VALKEYMODULE_OK) return filter;
-  std::destroy_at(filter);
-  RMFree(filter);
-  ValkeyModule_ReplyWithError(ctx, "ERR failed to set key value");
-  return nullptr;
-}
 
 enum class FilterWrite { kReserve, kCreateIfMissing, kExistingOnly };
 
@@ -47,7 +26,7 @@ OpenFilterResult<Filter> OpenFilter(ValkeyModuleCtx* ctx, ValkeyModuleString* na
       ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
       return {};
     }
-    auto* filter = InstallFilter(ctx, key, type, create);
+    auto* filter = CreateAndInstallValue(ctx, key, type, create);
     return {key, filter, filter != nullptr};
   }
 

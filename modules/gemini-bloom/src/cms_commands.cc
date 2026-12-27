@@ -3,7 +3,7 @@
 #include "cms_rdb.h"
 #include "cms_sketch.h"
 #include "bloom_filter.h"
-#include "gemini_alloc.h"
+#include "sketch_install.h"
 #include "sketch_merge.h"
 
 #include <algorithm>
@@ -25,26 +25,6 @@ static CmsSketch* GetSketch(ValkeyModuleKey* key) {
 static bool MatchArg(std::string_view arg, std::string_view target) {
   if (arg.size() != target.size()) return false;
   return strncasecmp(arg.data(), target.data(), arg.size()) == 0;
-}
-
-static CmsSketch* SetKeyValue(ValkeyModuleCtx* ctx, ValkeyModuleKey* key, std::optional<CmsSketch>&& maybeSketch) {
-  if (!maybeSketch) {
-    ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
-    return nullptr;
-  }
-  auto* sketch = static_cast<CmsSketch*>(RMAlloc(sizeof(CmsSketch)));
-  if (!sketch) {
-    ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
-    return nullptr;
-  }
-  new (sketch) CmsSketch(std::move(*maybeSketch));
-  if (ValkeyModule_ModuleTypeSetValue(key, CmsType, sketch) != VALKEYMODULE_OK) {
-    sketch->~CmsSketch();
-    RMFree(sketch);
-    ValkeyModule_ReplyWithError(ctx, "ERR failed to set key value");
-    return nullptr;
-  }
-  return sketch;
 }
 
 // --- CMS.INITBYDIM ---
@@ -73,7 +53,7 @@ static int CmdInitbydim(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int arg
     return CmsSketch::Create(static_cast<uint32_t>(width), static_cast<uint32_t>(depth));
   });
   if (budget.Rejected()) return VALKEYMODULE_OK;
-  if (!SetKeyValue(ctx, key, std::move(maybeSketch))) return VALKEYMODULE_OK;
+  if (!gemini_bloom::InstallSketch(ctx, key, CmsType, std::move(maybeSketch))) return VALKEYMODULE_OK;
 
   ValkeyModule_ReplicateVerbatim(ctx);
   return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
@@ -106,7 +86,7 @@ static int CmdInitbyprob(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int ar
   if (!maybeSketch) {
     return ValkeyModule_ReplyWithError(ctx, "ERR invalid error/probability values");
   }
-  if (!SetKeyValue(ctx, key, std::move(maybeSketch))) return VALKEYMODULE_OK;
+  if (!gemini_bloom::InstallSketch(ctx, key, CmsType, std::move(maybeSketch))) return VALKEYMODULE_OK;
 
   ValkeyModule_ReplicateVerbatim(ctx);
   return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
@@ -273,77 +253,15 @@ static int CmdInfo(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 }
 
 // --- CMS.LOADCHUNK (private, AOF-only) ---
-// Single-shot form: CMS.LOADCHUNK key payload
-// Chunked form (for large sketches > 32 MiB):
-//   CMS.LOADCHUNK key 0 <header>
-//   CMS.LOADCHUNK key <byteOffset+1> <counterSlice>
 static int CmdLoadchunk(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  if (argc != 3 && argc != 4) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  auto* key = static_cast<ValkeyModuleKey*>(
-    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
-
-  if (argc == 3) {
-    size_t dataLen;
-    const char* data = ValkeyModule_StringPtrLen(argv[2], &dataLen);
-    if (ValkeyModule_KeyType(key) != VALKEYMODULE_KEYTYPE_EMPTY) {
-      return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-    }
-    CreationBudget budget(ctx);
-    auto* sketch = budget.Create([&] {
-      return CmsDeserializeChunk(data, dataLen);
-    });
-    if (budget.Rejected()) return VALKEYMODULE_OK;
-    if (!sketch) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR corrupted payload");
-    }
-    if (ValkeyModule_ModuleTypeSetValue(key, CmsType, sketch) != VALKEYMODULE_OK) {
-      sketch->~CmsSketch();
-      RMFree(sketch);
-      return ValkeyModule_ReplyWithError(ctx, "ERR failed to set key value");
-    }
-    ValkeyModule_ReplicateVerbatim(ctx);
-    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
-  }
-
-  long long cursor;
-  if (ValkeyModule_StringToLongLong(argv[2], &cursor) != VALKEYMODULE_OK || cursor < 0) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR invalid offset");
-  }
-  size_t dataLen;
-  const char* data = ValkeyModule_StringPtrLen(argv[3], &dataLen);
-
-  if (cursor == 0) {
-    if (ValkeyModule_KeyType(key) != VALKEYMODULE_KEYTYPE_EMPTY) {
-      return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-    }
-    CreationBudget budget(ctx);
-    auto* sketch = budget.Create([&] {
-      return CmsDeserializeHeaderOnly(data, dataLen);
-    });
-    if (budget.Rejected()) return VALKEYMODULE_OK;
-    if (!sketch) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR corrupted header payload");
-    }
-    if (ValkeyModule_ModuleTypeSetValue(key, CmsType, sketch) != VALKEYMODULE_OK) {
-      sketch->~CmsSketch();
-      RMFree(sketch);
-      return ValkeyModule_ReplyWithError(ctx, "ERR failed to set key value");
-    }
-  } else {
-    if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
-    }
-    auto* sketch = GetSketch(key);
-    if (!sketch) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-    if (!CmsApplyCounterSlice(*sketch, static_cast<size_t>(cursor - 1), data, dataLen)) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR counter slice out of bounds");
-    }
-  }
-
-  ValkeyModule_ReplicateVerbatim(ctx);
-  return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+  static constexpr gemini_bloom::SketchSlices<CmsSketch> slices{
+      .lookup = GetSketch,
+      .decodeHeader = CmsDeserializeHeaderOnly,
+      .apply = CmsApplyCounterSlice,
+      .headerError = "ERR corrupted header payload",
+      .sliceError = "ERR counter slice out of bounds",
+  };
+  return gemini_bloom::LoadSketch(ctx, argv, argc, CmsType, CmsDeserializeChunk, &slices);
 }
 
 // --- Command Registration ---

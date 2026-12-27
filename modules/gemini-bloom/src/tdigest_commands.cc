@@ -1,7 +1,7 @@
 #include "tdigest_commands.h"
 #include "tdigest_rdb.h"
 #include "tdigest_sketch.h"
-#include "gemini_alloc.h"
+#include "sketch_install.h"
 #include "sketch_merge.h"
 #include "bloom_mem_guard.h"
 
@@ -24,27 +24,6 @@ static TdigestSketch* GetSketch(ValkeyModuleKey* key) {
 static bool MatchArg(std::string_view arg, std::string_view target) {
   if (arg.size() != target.size()) return false;
   return strncasecmp(arg.data(), target.data(), arg.size()) == 0;
-}
-
-static TdigestSketch* SetKeyValue(ValkeyModuleCtx* ctx, ValkeyModuleKey* key,
-                                   std::optional<TdigestSketch>&& maybeSketch) {
-  if (!maybeSketch) {
-    ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
-    return nullptr;
-  }
-  auto* sketch = static_cast<TdigestSketch*>(RMAlloc(sizeof(TdigestSketch)));
-  if (!sketch) {
-    ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
-    return nullptr;
-  }
-  new (sketch) TdigestSketch(std::move(*maybeSketch));
-  if (ValkeyModule_ModuleTypeSetValue(key, TdigestType, sketch) != VALKEYMODULE_OK) {
-    sketch->~TdigestSketch();
-    RMFree(sketch);
-    ValkeyModule_ReplyWithError(ctx, "ERR failed to set key value");
-    return nullptr;
-  }
-  return sketch;
 }
 
 // --- TDIGEST.CREATE ---
@@ -74,7 +53,7 @@ static int CmdCreate(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) 
   if (!maybeSketch) {
     return ValkeyModule_ReplyWithError(ctx, "ERR invalid compression");
   }
-  if (!SetKeyValue(ctx, key, std::move(maybeSketch))) return VALKEYMODULE_OK;
+  if (!gemini_bloom::InstallSketch(ctx, key, TdigestType, std::move(maybeSketch))) return VALKEYMODULE_OK;
 
   ValkeyModule_ReplicateVerbatim(ctx);
   return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
@@ -296,7 +275,7 @@ static bool ReplaceDigest(ValkeyModuleCtx* ctx, ValkeyModuleKey* key, TdigestSke
     return sketch;
   });
   if (budget.Rejected()) return false;
-  if (!dest) return SetKeyValue(ctx, key, std::move(fresh)) != nullptr;
+  if (!dest) return gemini_bloom::InstallSketch(ctx, key, TdigestType, std::move(fresh));
   if (!fresh) {
     ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
     return false;
@@ -382,32 +361,7 @@ static int CmdInfo(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 
 // --- TDIGEST.LOADCHUNK (private, AOF-only) ---
 static int CmdLoadchunk(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  if (argc != 3) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  size_t dataLen;
-  const char* data = ValkeyModule_StringPtrLen(argv[2], &dataLen);
-
-  auto* key = static_cast<ValkeyModuleKey*>(
-    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
-  if (ValkeyModule_KeyType(key) != VALKEYMODULE_KEYTYPE_EMPTY) {
-    return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-  }
-
-  CreationBudget budget(ctx);
-  auto* sketch = budget.Create([&] { return TdigestDeserializeChunk(data, dataLen); });
-  if (budget.Rejected()) return VALKEYMODULE_OK;
-  if (!sketch) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR corrupted payload");
-  }
-  if (ValkeyModule_ModuleTypeSetValue(key, TdigestType, sketch) != VALKEYMODULE_OK) {
-    sketch->~TdigestSketch();
-    RMFree(sketch);
-    return ValkeyModule_ReplyWithError(ctx, "ERR failed to set key value");
-  }
-
-  ValkeyModule_ReplicateVerbatim(ctx);
-  return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+  return gemini_bloom::LoadSketch(ctx, argv, argc, TdigestType, TdigestDeserializeChunk);
 }
 
 // --- Command Registration ---
