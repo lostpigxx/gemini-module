@@ -6,6 +6,12 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### CRDT soak startup
+
+- Reserve the four Valkey ports and the syncer's HTTP port until each child is launched. Keep the same
+  endpoints across restarts and failover, and continue to reject an unexpected Valkey PID. Reject a fixed
+  port range that cannot fit four valid server ports.
+
 ### Search failover checks during slot migration
 
 - Require all three nodes to agree on slot ownership and Search roles before the migration test issues FT.DROPINDEX DD.

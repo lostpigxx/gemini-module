@@ -17,7 +17,7 @@ Usage:
 Environment: REDIS_SERVER_BIN (server binary), GEMINI_TEST_PORT_BASE (sequential server ports).
 """
 
-from contextlib import closing
+from contextlib import ExitStack, closing
 import os
 import random
 import shutil
@@ -40,18 +40,37 @@ import crdt_syncer as cs  # noqa: E402
 RespClient, RespError = cs.RespClient, cs.RespError
 DURATION = float(os.environ.get("SOAK_DURATION_SEC", "30"))
 NKEYS = 40
-_next_port = [0]
 
 
-def free_port(host_only=False):
-    base = os.environ.get("GEMINI_TEST_PORT_BASE")
-    if base and not host_only:
-        p = int(base) + _next_port[0]
-        _next_port[0] += 1
-        return p
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+def server_port_base():
+    raw = os.environ.get("GEMINI_TEST_PORT_BASE")
+    if not raw:
+        return None
+    base = int(raw)
+    if not 1 <= base <= 65532:
+        raise ValueError("GEMINI_TEST_PORT_BASE must be in 1..65532 for four consecutive ports")
+    return base
+
+
+def reserve_port(stack, port=0):
+    reservation = stack.enter_context(socket.socket())
+    if port:
+        # Like Valkey, allow a fixed address still in TIME_WAIT after a previous run.
+        reservation.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    reservation.bind(("127.0.0.1", port))
+    if port:
+        # A second SO_REUSEADDR socket can share a bind, but not an active listener.
+        reservation.listen()
+    return reservation
+
+
+def launch(cmd, log_path, reservation=None):
+    with open(log_path, "ab") as log:
+        # Neither executable accepts a bound socket. Release only this child's
+        # reservation at handoff; close() is a no-op on subsequent restarts.
+        if reservation is not None:
+            reservation.close()
+        return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
 
 
 def find_server_bin():
@@ -75,21 +94,21 @@ def _parse_info(raw):
 
 
 class Server:
-    def __init__(self, name, bin_path, mod_path, workdir, args):
+    def __init__(self, name, bin_path, mod_path, workdir, reservation, args):
         self.name, self.bin, self.mod = name, bin_path, os.path.abspath(mod_path)
-        self.port = free_port()
+        self.reservation = reservation
+        self.port = reservation.getsockname()[1]
         self.dir = os.path.join(workdir, name)
         os.makedirs(self.dir, exist_ok=True)
         self.args = args
         self.proc = None
-        self.log = open(os.path.join(self.dir, "server.log"), "ab")
         self.exits = []
         self.generation = 0
 
     def start(self):
         cmd = [self.bin, "--bind", "127.0.0.1", "--port", str(self.port), "--dir", self.dir, "--save", "",
                "--enable-debug-command", "yes", "--notify-keyspace-events", "Ed", "--loadmodule", self.mod] + self.args
-        self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT)
+        self.proc = launch(cmd, os.path.join(self.dir, "server.log"), self.reservation)
         self.generation += 1
         deadline = time.time() + 30
         try:
@@ -218,10 +237,11 @@ def wait_replica_caught_up(primary, replica, timeout=15.0):
 
 
 class Syncers:
-    def __init__(self, workdir):
+    def __init__(self, workdir, http_reservation):
         self.workdir = workdir
         self.procs = {}
-        self.http_port = free_port(host_only=True)
+        self.http_reservation = http_reservation
+        self.http_port = http_reservation.getsockname()[1]
 
     def start(self, sites):
         self.stop()
@@ -237,20 +257,22 @@ class Syncers:
                     cmd += ["--peer", "dc3=http://127.0.0.1:%d" % self.http_port]
                 else:
                     cmd += ["--peer", "%s=%s" % (o.name, urls[o.name])]
+            listener = None
             if s.name == "dc3":
                 cmd += ["--listen", "127.0.0.1:%d" % self.http_port]
-            log = open(os.path.join(self.workdir, "syncer_%s.log" % s.name), "ab")
-            self.procs[s.name] = (subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT), log)
+                listener = self.http_reservation
+            log_path = os.path.join(self.workdir, "syncer_%s.log" % s.name)
+            self.procs[s.name] = launch(cmd, log_path, listener)
         time.sleep(0.5)
 
     def stop(self):
-        for p, log in self.procs.values():
+        for p in self.procs.values():
             p.terminate()
             try:
                 p.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 p.kill()
-            log.close()
+                p.wait()
         self.procs = {}
 
 
@@ -366,19 +388,28 @@ def main():
         print("ERROR: module not found: %s" % mod_path, file=sys.stderr)
         sys.exit(1)
     bin_path = find_server_bin()
+    with ExitStack() as sockets:
+        # Claim fixed server ports first, even when they fall in the ephemeral range.
+        base = server_port_base()
+        ports = [reserve_port(sockets, base + i if base is not None else 0) for i in range(4)]
+        http = reserve_port(sockets)
+        run_soak(bin_path, mod_path, ports, http)
+
+
+def run_soak(bin_path, mod_path, ports, http):
     workdir = tempfile.mkdtemp(prefix="gemini_crdt_soak_")
     servers = []
-    syncers = Syncers(workdir)
+    syncers = Syncers(workdir, http)
     stop = threading.Event()
     ok = False
     try:
-        p1 = Server("dc1a", bin_path, mod_path, workdir,
+        p1 = Server("dc1a", bin_path, mod_path, workdir, ports[0],
                     ["--GeminiCRDT.site-id", "dc1", "--GeminiCRDT.writer-compact-threshold", "4"])
-        r1 = Server("dc1b", bin_path, mod_path, workdir,
+        r1 = Server("dc1b", bin_path, mod_path, workdir, ports[1],
                     ["--GeminiCRDT.site-id", "dc1", "--GeminiCRDT.writer-compact-threshold", "4"])
-        p2 = Server("dc2", bin_path, mod_path, workdir,
+        p2 = Server("dc2", bin_path, mod_path, workdir, ports[2],
                     ["--GeminiCRDT.site-id", "dc2", "--appendonly", "yes", "--appendfsync", "everysec"])
-        p3 = Server("dc3", bin_path, mod_path, workdir,
+        p3 = Server("dc3", bin_path, mod_path, workdir, ports[3],
                     ["--GeminiCRDT.site-id", "dc3", "--appendonly", "yes", "--aof-use-rdb-preamble", "no"])
         servers = [p1, r1, p2, p3]
         for s in servers:
@@ -472,7 +503,7 @@ def main():
                 assert code == 0, "%s exited with %s" % (s.name, code)
             with open(os.path.join(s.dir, "server.log"), "rb") as f:
                 assert b"crashed by signal" not in f.read(), "%s crashed" % s.name
-        for name, (proc, _) in syncers.procs.items():
+        for name, proc in syncers.procs.items():
             assert proc.poll() is None, "syncer %s exited" % name
         ok = True
         print("PASS: gemini-crdt soak (%.0f s, %d keys, %d counter keys exact)" % (DURATION, NKEYS, len(expected)))
@@ -482,7 +513,6 @@ def main():
         for s in servers:
             if s.alive():
                 s.stop()
-            s.log.close()
         if ok:
             shutil.rmtree(workdir, ignore_errors=True)
         else:
