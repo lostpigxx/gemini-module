@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Queue background scheduling
+
+- Separate the timer's due-key checks from `Q.TICK` execution. Preserve round-robin scheduling
+  across databases and charge cleanup and complete dependency cascades to the shared budget.
+
 ### Search KNN query suffixes (Phase 103)
 
 - Read KNN clauses directly from the query and validate optional arguments together.

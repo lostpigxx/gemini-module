@@ -41,97 +41,94 @@ void ArmTimer(ValkeyModuleCtx* ctx) {
   g_timer_armed = true;
 }
 
-void QueueTimerCallback(ValkeyModuleCtx* ctx, void* /*data*/) {
-  g_timer_armed = false;
-  if (!ctx) return;
-
-  int64_t now_ms = static_cast<int64_t>(ValkeyModule_Milliseconds());
-  PruneStaleQueueChunkStaging(now_ms);
-
-  int flags = ValkeyModule_GetContextFlags(ctx);
-  constexpr int kSkipFlags =
-      VALKEYMODULE_CTX_FLAGS_REPLICA | VALKEYMODULE_CTX_FLAGS_LOADING | VALKEYMODULE_CTX_FLAGS_ASYNC_LOADING;
-  if ((flags & kSkipFlags) != 0) {
-    ArmTimer(ctx);
-    return;
+// Recheck the schedule's snapshot against the borrowed key. Entries that no longer
+// need work are refreshed or removed without spending any of this round's budget.
+bool RecheckDueQueue(QueueSchedule& reg, const TrackedQueueId& id, ValkeyModuleKey* key, int64_t now_ms, uint32_t cap) {
+  const QueueEngine* q = nullptr;
+  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_MODULE &&
+      ValkeyModule_ModuleTypeGetType(key) == QueueModuleType) {
+    q = static_cast<const QueueEngine*>(ValkeyModule_ModuleTypeGetValue(key));
+  }
+  if (!q) {
+    reg.Erase(id);
+    return false;
   }
 
+  const int64_t wake = q->NextWakeMs();
+  if (wake <= now_ms) return true;
+  const uint32_t terminals = q->Counts().TotalTerminal();
+  if (terminals > cap) return true;
+  reg.Track(id.db, id.key, wake, terminals, now_ms, cap);
+  return false;
+}
+
+// The command reports transitions, but the timer must also pay for cleanup.
+// Even a failed or empty call costs one unit. "!" propagates writes to replicas and AOF.
+uint32_t CallQueueTick(ValkeyModuleCtx* ctx, ValkeyModuleString* key, int64_t now_ms, uint32_t limit) {
+  ResetLastTickWork();
+  auto* reply = ValkeyModule_Call(ctx, "Q.TICK", "sclcl!", key, "NOW", static_cast<long long>(now_ms), "LIMIT",
+                                  static_cast<long long>(limit));
+  uint32_t work = ConsumeLastTickWork();
+  if (!reply) return 1;
+  if (work == 0 && ValkeyModule_CallReplyType(reply) == VALKEYMODULE_REPLY_INTEGER) {
+    const long long transitions = ValkeyModule_CallReplyInteger(reply);
+    if (transitions > 0) work = static_cast<uint32_t>(transitions);
+  }
+  ValkeyModule_FreeCallReply(reply);
+  return std::max(1u, work);
+}
+
+void RunQueueTimerRound(ValkeyModuleCtx* ctx, int64_t now_ms) {
   auto& reg = GetTrackedQueues();
   const uint32_t cap = GetQueueConfig().max_completed_per_key.load(std::memory_order_relaxed);
   uint32_t budget = GetQueueConfig().tick_batch_limit.load(std::memory_order_relaxed);
   if (budget == 0) budget = kDefaultTickBatchLimit;
   const auto due_keys = reg.Due(now_ms, budget, cap);
-  if (!due_keys.empty()) {
-    int orig_db = ValkeyModule_GetSelectedDb(ctx);
-    int cur_db = orig_db;
-    const uint32_t initial_budget = budget;
-    size_t visited = 0;
-    for (size_t step = 0; step < due_keys.size() && budget > 0; ++step) {
-      ++visited;
-      const TrackedQueueId& tk = due_keys[step];
-      if (IsQueueSlotImporting(tk.key)) continue;
-      size_t remaining_keys = due_keys.size() - step;
-      uint32_t key_budget = std::max<uint32_t>(1, budget / static_cast<uint32_t>(remaining_keys));
+  if (due_keys.empty()) return;
 
-      if (tk.db != cur_db) {
-        if (ValkeyModule_SelectDb(ctx, tk.db) != VALKEYMODULE_OK) {
-          reg.Erase(tk);
-          continue;
-        }
-        cur_db = tk.db;
-      }
-
-      ValkeyModuleString* kstr = ValkeyModule_CreateString(ctx, tk.key.data(), tk.key.size());
-      auto* rkey = static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, kstr, VALKEYMODULE_READ));
-      int ktype = ValkeyModule_KeyType(rkey);
-      if (ktype == VALKEYMODULE_KEYTYPE_EMPTY ||
-          (ktype == VALKEYMODULE_KEYTYPE_MODULE && ValkeyModule_ModuleTypeGetType(rkey) != QueueModuleType) ||
-          ktype != VALKEYMODULE_KEYTYPE_MODULE) {
-        ValkeyModule_CloseKey(rkey);
-        ValkeyModule_FreeString(ctx, kstr);
-        reg.Erase(tk);
+  const int orig_db = ValkeyModule_GetSelectedDb(ctx);
+  int cur_db = orig_db;
+  const uint32_t initial_budget = budget;
+  size_t visited = 0;
+  for (; visited < due_keys.size() && budget > 0; ++visited) {
+    const auto& id = due_keys[visited];
+    if (IsQueueSlotImporting(id.key)) continue;
+    if (id.db != cur_db) {
+      if (ValkeyModule_SelectDb(ctx, id.db) != VALKEYMODULE_OK) {
+        reg.Erase(id);
         continue;
       }
-
-      auto* q = static_cast<const QueueEngine*>(ValkeyModule_ModuleTypeGetValue(rkey));
-      if (!q || (q->NextWakeMs() > now_ms && q->Counts().TotalTerminal() <= cap)) {
-        if (q) {
-          reg.Track(tk, q->NextWakeMs(), q->Counts().TotalTerminal(), now_ms, cap);
-        } else {
-          reg.Erase(tk);
-        }
-        ValkeyModule_CloseKey(rkey);
-        ValkeyModule_FreeString(ctx, kstr);
-        continue;
-      }
-      ValkeyModule_CloseKey(rkey);
-
-      // Invoke Q.TICK with "!" so its ValkeyModule_Replicate propagates to replicas and AOF
-      ResetLastTickWork();
-      ValkeyModuleCallReply* reply =
-          ValkeyModule_Call(ctx, "Q.TICK", "sclcl!", kstr, "NOW", static_cast<long long>(now_ms), "LIMIT",
-                           static_cast<long long>(key_budget));
-      uint32_t work = ConsumeLastTickWork();
-      if (reply) {
-        if (work == 0 && ValkeyModule_CallReplyType(reply) == VALKEYMODULE_REPLY_INTEGER) {
-          long long transitions = ValkeyModule_CallReplyInteger(reply);
-          if (transitions > 0) work = static_cast<uint32_t>(transitions);
-        }
-        uint32_t spent = work > 0 ? work : 1u;
-        budget = (spent >= budget) ? 0 : (budget - spent);
-        ValkeyModule_FreeCallReply(reply);
-      } else {
-        budget = (budget > 0) ? (budget - 1) : 0;
-      }
-      ValkeyModule_FreeString(ctx, kstr);
+      cur_db = id.db;
     }
 
-    reg.FinishRound(due_keys, visited, now_ms, initial_budget);
-    if (cur_db != orig_db) {
-      ValkeyModule_SelectDb(ctx, orig_db);
+    auto* name = ValkeyModule_CreateString(ctx, id.key.data(), id.key.size());
+    auto* key = ValkeyModule_OpenKey(ctx, name, VALKEYMODULE_READ);
+    const bool due = RecheckDueQueue(reg, id, key, now_ms, cap);
+    // Q.TICK reopens the key for writing and may change the schedule.
+    ValkeyModule_CloseKey(key);
+    if (due) {
+      const auto remaining = static_cast<uint32_t>(due_keys.size() - visited);
+      const uint32_t spent = CallQueueTick(ctx, name, now_ms, std::max(1u, budget / remaining));
+      // One atomic DAG cascade can exceed even the remaining round budget.
+      budget -= std::min(budget, spent);
     }
+    ValkeyModule_FreeString(ctx, name);
   }
 
+  reg.FinishRound(due_keys, visited, now_ms, initial_budget);
+  if (cur_db != orig_db) ValkeyModule_SelectDb(ctx, orig_db);
+}
+
+void QueueTimerCallback(ValkeyModuleCtx* ctx, void* /*data*/) {
+  g_timer_armed = false;
+  if (!ctx) return;
+
+  const int64_t now_ms = static_cast<int64_t>(ValkeyModule_Milliseconds());
+  PruneStaleQueueChunkStaging(now_ms);
+
+  constexpr int kSkipFlags =
+      VALKEYMODULE_CTX_FLAGS_REPLICA | VALKEYMODULE_CTX_FLAGS_LOADING | VALKEYMODULE_CTX_FLAGS_ASYNC_LOADING;
+  if ((ValkeyModule_GetContextFlags(ctx) & kSkipFlags) == 0) RunQueueTimerRound(ctx, now_ms);
   ArmTimer(ctx);
 }
 
