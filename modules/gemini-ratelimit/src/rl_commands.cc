@@ -1141,107 +1141,116 @@ int CmdInfo(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   return VALKEYMODULE_OK;
 }
 
+// The request borrows the key and payload from argv until Feed returns.
+// Only replay may use owner zero and stream records without a client buffer.
+const char* ParseChunkRequest(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, gemini::ChunkStageRequest& req) {
+  const bool replay = IsReplay(ctx);
+  if (!ParseI64(argv[2], &req.chunk_idx) || !ParseI64(argv[3], &req.total_chunks) || req.chunk_idx < 0 ||
+      req.total_chunks <= 0 || req.total_chunks > (replay ? kMaxReplayChunks : kMaxLoadChunkTotal) ||
+      req.chunk_idx >= req.total_chunks) {
+    return "ERR invalid RL.LOADCHUNK index/total";
+  }
+
+  req.key = ArgView(argv[1]);
+  req.payload = ArgView(argv[4]);
+  if (req.payload.size() > (replay ? kDefaultAofChunkSize : kMaxStagedPayloadBytes)) {
+    return "ERR RL.LOADCHUNK payload exceeds maximum size";
+  }
+  req.db = ValkeyModule_GetSelectedDb(ctx);
+  req.owner = replay ? 0 : ValkeyModule_GetClientId(ctx);
+  if (!replay && !req.owner) return "ERR RL.LOADCHUNK requires a client";
+  req.now_ms = static_cast<int64_t>(ValkeyModule_Milliseconds());
+  req.buffer_payload = !replay;
+  return nullptr;
+}
+
+const char* ChunkStageError(gemini::ChunkStageStatus status, RlErr stream_err) {
+  using gemini::ChunkStageStatus;
+  switch (status) {
+    case ChunkStageStatus::kIncomplete:
+    case ChunkStageStatus::kDuplicateRetry:
+    case ChunkStageStatus::kComplete:
+      return nullptr;
+    case ChunkStageStatus::kBudgetExceeded:
+      return "ERR RL.LOADCHUNK staging budget exceeded";
+    case ChunkStageStatus::kTooManyKeys:
+      return "ERR too many concurrent RL.LOADCHUNK staging keys";
+    case ChunkStageStatus::kCallbackFailed:
+      return RlErrToMessage(stream_err);
+    case ChunkStageStatus::kOutOfOrder:
+    case ChunkStageStatus::kOwnedByOther:
+    case ChunkStageStatus::kConflict:
+    case ChunkStageStatus::kPrecheckFailed:
+      return "ERR out-of-order RL.LOADCHUNK";
+  }
+  return "ERR RL.LOADCHUNK staging failed";
+}
+
+// Slot import and replicated commands must reach the target's AOF. Only local
+// persistence loading skips propagation. Replay has no buffered client bytes.
+void ReplicateLoadedLimiter(ValkeyModuleCtx* ctx, ValkeyModuleString* name, const QuotaLimiter& limiter,
+                            const RateLimitStaging::Entry& entry) {
+  if (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_LOADING) return;
+  std::string reencoded;
+  std::string_view payload = entry.buffer;
+  if (entry.owner == 0) {
+    EncodeLimiter(limiter, &reencoded);
+    payload = reencoded;
+  }
+  const auto total = (payload.size() + kDefaultAofChunkSize - 1) / kDefaultAofChunkSize;
+  for (size_t i = 0; i < total; ++i) {
+    const auto part = payload.substr(i * kDefaultAofChunkSize, kDefaultAofChunkSize);
+    ValkeyModule_Replicate(ctx, "RL.LOADCHUNK", "sllb", name, static_cast<long long>(i), static_cast<long long>(total),
+                           part.data(), part.size());
+  }
+}
+
+// Decode before opening the destination. Only a complete, valid limiter
+// transfers ownership to the key, signals a write and reaches replicas/AOF.
+const char* InstallStagedLimiter(ValkeyModuleCtx* ctx, ValkeyModuleString* name, RateLimitStaging::Entry& entry) {
+  void* raw = RMAlloc(sizeof(QuotaLimiter));
+  if (!raw) return "ERR out of memory";
+  auto* lim = new (raw) QuotaLimiter();
+  const auto limits = SnapshotLimiterLimits(ctx);
+  const RlErr err = entry.owner == 0 ? entry.extra.Finish(lim) : DecodeLimiter(entry.buffer, lim, &limits);
+  if (err != RlErr::kOk) {
+    FreeRateLimit(lim);
+    return RlErrToMessage(err);
+  }
+
+  ValkeyModuleKey* key = nullptr;
+  bool wrong_type = false;
+  OpenExistingLimiter(ctx, name, VALKEYMODULE_READ | VALKEYMODULE_WRITE, &key, &wrong_type);
+  if (wrong_type) {
+    ValkeyModule_CloseKey(key);
+    FreeRateLimit(lim);
+    return VALKEYMODULE_ERRORMSG_WRONGTYPE;
+  }
+  ValkeyModule_ModuleTypeSetValue(key, RateLimitModuleType, lim);
+  ValkeyModule_CloseKey(key);
+  ValkeyModule_SignalModifiedKey(ctx, name);
+  ReplicateLoadedLimiter(ctx, name, *lim, entry);
+  return nullptr;
+}
+
 // RL.LOADCHUNK key <idx> <total> <data>
 int CmdLoadChunk(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc != 5) return ValkeyModule_WrongArity(ctx);
-
-  const bool replay = IsReplay(ctx);
-  int64_t idx = 0, total = 0;
-  if (!ParseI64(argv[2], &idx) || !ParseI64(argv[3], &total) || idx < 0 || total <= 0 ||
-      total > (replay ? kMaxReplayChunks : kMaxLoadChunkTotal) || idx >= total) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR invalid RL.LOADCHUNK index/total");
-  }
-
-  std::string_view key_sv = ArgView(argv[1]);
-  std::string_view chunk = ArgView(argv[4]);
-  if (chunk.size() > (replay ? kDefaultAofChunkSize : kMaxStagedPayloadBytes)) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR RL.LOADCHUNK payload exceeds maximum size");
-  }
-  int db = ValkeyModule_GetSelectedDb(ctx);
-
-  const uint64_t client = replay ? 0 : ValkeyModule_GetClientId(ctx);
-  if (!replay && !client) return ValkeyModule_ReplyWithError(ctx, "ERR RL.LOADCHUNK requires a client");
-
   gemini::ChunkStageRequest req;
-  req.db = db;
-  req.owner = client;
-  req.key = key_sv;
-  req.chunk_idx = idx;
-  req.total_chunks = total;
-  req.payload = chunk;
-  req.now_ms = static_cast<int64_t>(ValkeyModule_Milliseconds());
-  req.buffer_payload = !replay;  // Trusted replay streams into LimiterDecoder without buffering the whole payload.
+  if (const char* error = ParseChunkRequest(ctx, argv, req)) return ValkeyModule_ReplyWithError(ctx, error);
 
   RlErr stream_err = RlErr::kOk;
   auto res = GetChunkStaging().Feed(req, [&](LimiterDecoder& decoder, std::string_view data) {
     stream_err = decoder.Feed(data);
     return stream_err == RlErr::kOk;
   });
+  if (const char* error = ChunkStageError(res.status, stream_err)) return ValkeyModule_ReplyWithError(ctx, error);
 
-  switch (res.status) {
-    case gemini::ChunkStageStatus::kBudgetExceeded:
-      return ValkeyModule_ReplyWithError(ctx, "ERR RL.LOADCHUNK staging budget exceeded");
-    case gemini::ChunkStageStatus::kTooManyKeys:
-      return ValkeyModule_ReplyWithError(ctx, "ERR too many concurrent RL.LOADCHUNK staging keys");
-    case gemini::ChunkStageStatus::kCallbackFailed:
-      return ValkeyModule_ReplyWithError(ctx, RlErrToMessage(stream_err));
-    case gemini::ChunkStageStatus::kOutOfOrder:
-    case gemini::ChunkStageStatus::kOwnedByOther:
-    case gemini::ChunkStageStatus::kConflict:
-    case gemini::ChunkStageStatus::kPrecheckFailed:
-      return ValkeyModule_ReplyWithError(ctx, "ERR out-of-order RL.LOADCHUNK");
-    case gemini::ChunkStageStatus::kIncomplete:
-    case gemini::ChunkStageStatus::kDuplicateRetry:
-      GetRateLimitMetrics().loadchunks_executed.fetch_add(1, std::memory_order_relaxed);
-      return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
-    case gemini::ChunkStageStatus::kComplete:
-      GetRateLimitMetrics().loadchunks_executed.fetch_add(1, std::memory_order_relaxed);
-      break;
-  }
-
-  auto complete = std::move(res.completed);
-
-  void* raw = RMAlloc(sizeof(QuotaLimiter));
-  if (!raw) return ValkeyModule_ReplyWithError(ctx, "ERR out of memory");
-  auto* lim = new (raw) QuotaLimiter();
-  const auto limits = SnapshotLimiterLimits(ctx);
-  RlErr err = replay ? complete.extra.Finish(lim) : DecodeLimiter(complete.buffer, lim, &limits);
-  if (err != RlErr::kOk) {
-    lim->~QuotaLimiter();
-    RMFree(lim);
-    return ValkeyModule_ReplyWithError(ctx, RlErrToMessage(err));
-  }
-
-  ValkeyModuleKey* key =
-      static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
-  if (ValkeyModule_KeyType(key) != VALKEYMODULE_KEYTYPE_EMPTY &&
-      ValkeyModule_ModuleTypeGetType(key) != RateLimitModuleType) {
-    ValkeyModule_CloseKey(key);
-    FreeRateLimit(lim);
-    return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-  }
-  ValkeyModule_ModuleTypeSetValue(key, RateLimitModuleType, lim);
-  ValkeyModule_CloseKey(key);
-  ValkeyModule_SignalModifiedKey(ctx, argv[1]);
-
-  // Replicate only after full decode succeeds so failed loads never leak staging state to replicas/AOF.
-  // Propagate whenever not loading from local persistence so both target primary AOF (during slot import)
-  // and target replica AOF (receiving proxied/replicated RL.LOADCHUNK) persist the migrated key.
-  const bool loading = (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_LOADING) != 0;
-  if (!loading) {
-    std::string reencoded;
-    std::string_view payload;
-    if (!replay) {
-      payload = complete.buffer;
-    } else {
-      EncodeLimiter(*lim, &reencoded);
-      payload = reencoded;
-    }
-    const auto total_chunks = (payload.size() + kDefaultAofChunkSize - 1) / kDefaultAofChunkSize;
-    for (size_t i = 0; i < total_chunks; ++i) {
-      auto part = payload.substr(i * kDefaultAofChunkSize, kDefaultAofChunkSize);
-      ValkeyModule_Replicate(ctx, "RL.LOADCHUNK", "sllb", argv[1], static_cast<long long>(i),
-                             static_cast<long long>(total_chunks), part.data(), part.size());
+  // Count accepted chunks even if final decoding or installation fails.
+  GetRateLimitMetrics().loadchunks_executed.fetch_add(1, std::memory_order_relaxed);
+  if (res.status == gemini::ChunkStageStatus::kComplete) {
+    if (const char* error = InstallStagedLimiter(ctx, argv[1], res.completed)) {
+      return ValkeyModule_ReplyWithError(ctx, error);
     }
   }
   return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
