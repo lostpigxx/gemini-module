@@ -6,6 +6,10 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Search query evaluation (Phase 92)
+
+- Separate boolean evaluation, field lookups and AND planning. Share candidate matching and rare-term selection with paged queries while preserving expiry checks, filter order and range distance aliases.
+
 ### FT.SEARCH execution and replies (Phase 91)
 
 - Share local query evaluation, result ordering, pagination and reply layout between synchronous and asynchronous searches. Preserve the total hit count for sliced, sorted and WAND results and the existing protocol-specific score and KNN behavior.

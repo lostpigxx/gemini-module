@@ -305,13 +305,20 @@ class QueryEvalTest : public ::testing::Test {
   TextFieldIndices text_indices;
   GeoFieldIndices geo_indices;
 
+  SynonymMap synonyms;
+
+  FieldSpec& AddField(const std::string& name, FieldType type) {
+    auto& field = spec.fields.emplace_back();
+    field.name = name;
+    field.type = type;
+    return field;
+  }
+
   void SetUp() override {
     spec.name = "test";
-    spec.fields = {
-        {"category", FieldType::kTag, {}},
-        {"status", FieldType::kTag, {}},
-        {"price", FieldType::kNumeric, {}},
-    };
+    AddField("category", FieldType::kTag);
+    AddField("status", FieldType::kTag);
+    AddField("price", FieldType::kNumeric);
 
     doc_store.Add("d1", {{"category", "shoes"}, {"status", "active"}, {"price", "100"}});
     doc_store.Add("d2", {{"category", "hat"}, {"status", "active"}, {"price", "50"}});
@@ -334,14 +341,35 @@ class QueryEvalTest : public ::testing::Test {
     numeric_indices.GetOrCreate("price").Add(300, "d4");
   }
 
-  std::vector<std::string> Eval(const std::string& query_str) {
-    ParsedQuery pq;
-    std::string parse_err;
-    if (!ParseQuery(query_str, pq, parse_err)) return {};
-    std::string eval_err;
-    return EvaluateQuery(pq.root, spec, doc_store, tag_indices,
-                          numeric_indices, text_indices, geo_indices,
-                          eval_err);
+  std::vector<std::string> Eval(const std::string& query, const QueryOptions& options = {},
+                                const std::string& expected_error = "") {
+    SCOPED_TRACE(query);
+    ParsedQuery parsed;
+    std::string error;
+    if (!ParseQuery(query, parsed, error, options)) {
+      ADD_FAILURE() << error;
+      return {};
+    }
+    auto ids = EvaluateQuery(parsed.root, spec, doc_store, tag_indices, numeric_indices, text_indices, geo_indices,
+                             error, options, nullptr, nullptr, nullptr, synonyms.Size() ? &synonyms : nullptr);
+    EXPECT_EQ(error, expected_error);
+    return ids;
+  }
+
+  void CheckQuery(const std::string& query, const std::vector<std::string>& expected, const QueryOptions& options = {},
+                  const std::string& expected_error = "") {
+    SCOPED_TRACE(query);
+    EXPECT_EQ(Eval(query, options, expected_error), expected);
+  }
+
+  void AddTextFields() {
+    AddField("title", FieldType::kText);
+    AddField("body", FieldType::kText);
+    auto& title = text_indices.GetOrCreate("title");
+    title.Add("d3", "blue red");
+    title.Add("d1", "red");
+    title.Add("d2", "red blue");
+    text_indices.GetOrCreate("body").Add("d1", "blue");
   }
 };
 
@@ -417,6 +445,90 @@ TEST_F(QueryEvalTest, Dialect1NegatesFollowingAndClause) {
   EXPECT_EQ(pq.root.type, QueryNode::Type::kNot);
   ASSERT_EQ(pq.root.children.size(), 1u);
   EXPECT_EQ(pq.root.children[0].type, QueryNode::Type::kAnd);
+}
+
+TEST_F(QueryEvalTest, AndSeedAndProximityRespectFieldScope) {
+  AddTextFields();
+  QueryOptions options;
+  CheckQuery("red blue", {"d1", "d2", "d3"});
+  options.infields = {"title"};
+  CheckQuery("red blue", {"d2", "d3"}, options);
+  CheckQuery("red @body:blue", {"d1"}, options);
+  options.has_slop = true;
+  options.inorder = true;
+  CheckQuery("red blue", {"d2"}, options);
+  options.infields.clear();
+  CheckQuery("red blue", {"d2"}, options);
+}
+
+TEST_F(QueryEvalTest, SynonymsRequireExpansionBeforeIntersectingTerms) {
+  AddTextFields();
+  synonyms.Update("color", {"crimson", "red"});
+  QueryOptions options;
+  options.infields = {"title"};
+  CheckQuery("crimson blue", {"d2", "d3"}, options);
+  CheckQuery("crimson @status:{active}", {"d1", "d2"}, options);
+  options.stem = false;
+  CheckQuery("crimson blue", {}, options);
+  CheckQuery("crimson @status:{active}", {}, options);
+}
+
+TEST_F(QueryEvalTest, NumericFilterAndCrossFieldTermsAtMaskBoundary) {
+  AddTextFields();
+  // The last term can occur in another field, or be missing entirely.
+  for (int count : {63, 64, 65}) {
+    std::string prefix = "@price:[(50 200]";
+    for (int i = 1; i < count; ++i) prefix += " red";
+    CheckQuery(prefix + " blue", {"d1", "d3"});
+    CheckQuery(prefix + " cyan", {});
+  }
+}
+
+TEST_F(QueryEvalTest, FilterOrderAndExpiryControlShortCircuit) {
+  AddTextFields();
+  const std::string missing = "ERR query field not in schema";
+  CheckQuery("red @status:{inactive} @unknown:{x}", {}, {}, missing);
+  doc_store.SetExpireAtMs("d3", 1);
+  CheckQuery("red @status:{inactive} @unknown:{x}", {});
+  CheckQuery("red @unknown:{x} @status:{inactive}", {}, {}, missing);
+  CheckQuery("red @category:{shoes}", {"d1"});
+  CheckQuery("-@category:{shoes} | @status:{inactive}", {"d2", "d4"});
+}
+
+TEST_F(QueryEvalTest, NumericPushdownKeepsEndpointAndValidationOrder) {
+  for (const auto& q : {"@category:{shoes} @price:[(100 200]", "@price:[(100 200] @category:{shoes}",
+                        "@price:[(100 200] (@category:{shoes}|@category:{hat})"}) {
+    CheckQuery(q, {"d3"});
+  }
+  // A TAG/NUMERIC pair validates TAG first regardless of operand order.
+  CheckQuery("@category:[0 1] @price:{x}", {}, {}, "ERR field is not a TAG field");
+  CheckQuery("@price:{x} @category:[0 1]", {}, {}, "ERR field is not a TAG field");
+  CheckQuery("(@unknown:{x}|@status:{active}) @category:[0 1]", {}, {}, "ERR field is not a NUMERIC field");
+}
+
+TEST_F(QueryEvalTest, FirstVectorRangeOwnsDistancesEvenWithNoHits) {
+  auto& emb = AddField("emb", FieldType::kVector);
+  emb.vector_params.dim = 2;
+  VectorFieldIndices vectors;
+  const float value[] = {1, 0};
+  vectors.GetOrCreate("emb", emb.vector_params).Add("d1", value);
+  std::unordered_map<std::string, std::string> params{{"q", std::string(sizeof(value), 0)}};
+  RangeDistances distances;
+  QueryOptions options;
+  options.range_distances = &distances;
+  ParsedQuery parsed;
+  std::string error;
+  ASSERT_TRUE(
+      ParseQuery("@emb:[VECTOR_RANGE 0.5 $q]=>{$YIELD_DISTANCE_AS: first} | "
+                 "@emb:[VECTOR_RANGE 2 $q]=>{$YIELD_DISTANCE_AS: second}",
+                 parsed, error, options))
+      << error;
+  auto ids = EvaluateQuery(parsed.root, spec, doc_store, tag_indices, numeric_indices, text_indices, geo_indices, error,
+                           options, nullptr, &params, &vectors);
+  ASSERT_TRUE(error.empty()) << error;
+  EXPECT_EQ(ids, std::vector<std::string>{"d1"});
+  EXPECT_EQ(distances.alias, "first");
+  EXPECT_TRUE(distances.values.empty());
 }
 
 TEST_F(QueryEvalTest, CooperativeTimeoutAbortsPastDeadline) {
