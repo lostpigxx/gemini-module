@@ -176,6 +176,35 @@ test_assert "ENQUEUE resolves repeated options and preserves counted dependencie
   assert_digest_match $mfd $rfd opts_q "IGNORE and delayed child"
 }
 
+test_assert "Q.NACK replicates the final lease, binary error, retry delay and clock" {
+  set key q_nack_options
+  set t 4000000000000
+  set message "timeout\x00[string repeat x 80]"
+  redis_command $mfd Q.ENQUEUE $key p ID root MAX_ATTEMPTS 5 BACKOFF FIXED 40 NOW $t
+  redis_command $mfd Q.ENQUEUE $key c ID child DEPENDS_ON 1 root NOW $t
+  set job [lindex [redis_command $mfd Q.DEQUEUE $key LEASE_TTL 100 NOW $t] 0]
+  set at [expr {$t+99}]
+  set reply [redis_command $mfd Q.NACK $key root LEASE 0 lease [kv_get $job lease_id] ERROR DEAD error $message \
+    DELAY 500 delay 0 NOW [expr {$t+100}] now $at]
+  if {[kv_get $reply state] ne "READY" || [kv_get $reply next_visible_at_ms] != $at} {error $reply}
+  assert_digest_match $mfd $rfd $key "zero delay overrides backoff"
+  if {[kv_get [redis_command $rfd Q.GET $key root] last_error] ne $message} {error "binary error lost"}
+
+  # Omitting DELAY restores backoff. Empty ERROR leaves the last non-empty message intact.
+  redis_command $mfd Q.DEQUEUE $key NOW $at
+  set reply [redis_command $mfd Q.NACK $key root ERROR "" NOW $at]
+  if {[kv_get $reply state] ne "DELAYED" || [kv_get $reply next_visible_at_ms] != $at+40} {error $reply}
+  assert_digest_match $mfd $rfd $key "implicit delay and omitted lease"
+  if {[kv_get [redis_command $rfd Q.GET $key root] last_error] ne $message} {error "empty ERROR cleared history"}
+
+  incr at 40
+  redis_command $mfd Q.DEQUEUE $key NOW $at
+  set reply [redis_command $mfd Q.NACK $key root DEAD DELAY 8 dead ERROR NOW NOW $at]
+  if {[kv_get $reply state] ne "DEAD" || [kv_get $reply cascaded_dead] != 1} {error $reply}
+  assert_digest_match $mfd $rfd $key "explicit death wins over delay"
+  if {[kv_get [redis_command $rfd Q.GET $key root] last_error] ne "NOW"} {error "keyword error lost"}
+}
+
 test_assert "DLQ FIFO order preserved across RDB/PSYNC for COUNT replay and purge" {
   # Dead-letter z_job BEFORE a_job (reverse lexicographical order)
   redis_command $mfd Q.ENQUEUE dlq_ord "z" ID z_job MAX_ATTEMPTS 1

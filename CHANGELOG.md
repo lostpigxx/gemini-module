@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Queue delivery retries
+
+- Use the same validated `Q.NACK` options for local updates and replication. Preserve binary errors,
+  the primary's timestamp and the difference between immediate retries and configured backoff.
+
 ### CRDT state validation
 
 - Share generation, counter and tombstone checks between GMCD decoding and invariant diagnostics.

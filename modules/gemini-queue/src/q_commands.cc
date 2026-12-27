@@ -876,71 +876,88 @@ int CmdAck(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   return VALKEYMODULE_OK;
 }
 
+// ERROR borrows the command argument through propagation. A null pointer
+// denotes omission, so an explicit empty message still goes to replicas.
+struct NackRequest {
+  uint64_t lease_id = 0;
+  ValkeyModuleString* error = nullptr;
+  int64_t delay_ms = -1;  // Only an omitted delay uses the job's backoff.
+  int64_t explicit_now = 0;
+  bool check_lease = false;
+  bool force_dead = false;
+  bool has_now = false;
+};
+
+// Stop at the first malformed option before opening the queue. Repeated
+// pairs overwrite their previous value, and DEAD has no argument.
+const char* ParseNack(ValkeyModuleString** argv, int argc, NackRequest& req) {
+  int pos = 3;
+  while (pos < argc) {
+    const auto kw = ArgView(argv[pos++]);
+    auto* value = pos < argc ? argv[pos] : nullptr;
+    if (EqIgnoreCase(kw, "LEASE")) {
+      if (!value || !ParseU64(value, &req.lease_id)) return "ERR invalid LEASE id";
+      req.check_lease = true;
+    } else if (EqIgnoreCase(kw, "NOW")) {
+      if (!value || !ParseI64(value, &req.explicit_now)) return "ERR invalid NOW";
+      req.has_now = true;
+    } else if (EqIgnoreCase(kw, "ERROR")) {
+      if (!value) return "ERR missing ERROR message";
+      req.error = value;
+    } else if (EqIgnoreCase(kw, "DELAY")) {
+      if (!ParseOptionInteger(value, req.delay_ms)) return "ERR invalid DELAY";
+    } else if (EqIgnoreCase(kw, "DEAD")) {
+      req.force_dead = true;
+      continue;
+    } else {
+      return "ERR syntax error in Q.NACK";
+    }
+    ++pos;
+  }
+  return nullptr;
+}
+
+void ReplicateNack(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, const NackRequest& req, int64_t now_ms) {
+  ScopedRepArgs rep(ctx);
+  // Key, job ID and optional error are borrowed. Four pairs plus DEAD
+  // require at most eight owned strings.
+  rep.args.reserve(11);
+  rep.owned.reserve(8);
+  rep.AddRef(argv[1]);
+  rep.AddRef(argv[2]);
+  if (req.check_lease) rep.AddIntOption("LEASE", static_cast<int64_t>(req.lease_id));
+  if (req.error) {
+    rep.AddCStr("ERROR");
+    rep.AddRef(req.error);
+  }
+  if (req.delay_ms >= 0) rep.AddIntOption("DELAY", req.delay_ms);
+  if (req.force_dead) rep.AddCStr("DEAD");
+  rep.AddIntOption("NOW", now_ms);
+  ValkeyModule_SignalModifiedKey(ctx, argv[1]);
+  ValkeyModule_Replicate(ctx, "Q.NACK", "v", rep.args.data(), rep.args.size());
+}
+
 // Q.NACK key job_id [LEASE lease_id] [ERROR msg] [DELAY ms] [DEAD] [NOW ms]
 int CmdNack(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc < 3) return ValkeyModule_WrongArity(ctx);
+  NackRequest req;
+  if (const char* err = ParseNack(argv, argc, req)) return ValkeyModule_ReplyWithError(ctx, err);
 
-  std::string_view job_id = ArgView(argv[2]);
-  bool check_lease = false;
-  uint64_t lease_id = 0;
-  std::string_view err_msg;
-  bool has_err = false;
-  int64_t delay_override = -1;
-  bool force_dead = false;
-  bool has_now = false;
-  int64_t explicit_now = 0;
-
-  int pos = 3;
-  while (pos < argc) {
-    std::string_view kw = ArgView(argv[pos]);
-    if (EqIgnoreCase(kw, "LEASE")) {
-      if (pos + 1 >= argc || !ParseU64(argv[pos + 1], &lease_id)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid LEASE id");
-      }
-      check_lease = true;
-      pos += 2;
-    } else if (EqIgnoreCase(kw, "ERROR")) {
-      if (pos + 1 >= argc) return ValkeyModule_ReplyWithError(ctx, "ERR missing ERROR message");
-      err_msg = ArgView(argv[pos + 1]);
-      has_err = true;
-      pos += 2;
-    } else if (EqIgnoreCase(kw, "DELAY")) {
-      int64_t v = 0;
-      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &v) || v < 0) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid DELAY");
-      }
-      delay_override = v;
-      pos += 2;
-    } else if (EqIgnoreCase(kw, "DEAD")) {
-      force_dead = true;
-      pos += 1;
-    } else if (EqIgnoreCase(kw, "NOW")) {
-      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &explicit_now)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid NOW");
-      }
-      has_now = true;
-      pos += 2;
-    } else {
-      return ValkeyModule_ReplyWithError(ctx, "ERR syntax error in Q.NACK");
-    }
-  }
-
-  int64_t now_ms = ResolveNow(has_now, explicit_now);
+  const int64_t now_ms = ResolveNow(req.has_now, req.explicit_now);
   ValkeyModuleKey* key = nullptr;
   QueueEngine* q = OpenJobQueue(ctx, argv[1], &key);
   if (!q) return VALKEYMODULE_OK;
 
-  QueueLimits limits = SnapshotEffectiveLimits(ctx);
-  NackResult res = q->Nack(job_id, lease_id, check_lease, err_msg, delay_override, force_dead, now_ms, limits);
-  bool paused = q->IsPaused();
-  if (res.err == QErr::kOk) {
-    SyncTracker(ctx, argv[1], *q, has_now, now_ms);
-  }
-  ValkeyModule_CloseKey(key);
-
+  const auto error = req.error ? ArgView(req.error) : std::string_view{};
+  const auto res = q->Nack(ArgView(argv[2]), req.lease_id, req.check_lease, error, req.delay_ms, req.force_dead, now_ms,
+                           SnapshotEffectiveLimits(ctx));
   if (res.err != QErr::kOk) {
+    ValkeyModule_CloseKey(key);
     return ValkeyModule_ReplyWithError(ctx, QErrMessage(res.err));
   }
+  const bool paused = q->IsPaused();
+  SyncTracker(ctx, argv[1], *q, req.has_now, now_ms);
+  ValkeyModule_CloseKey(key);
 
   auto& m = GetQueueMetrics();
   m.nacked.fetch_add(1, std::memory_order_relaxed);
@@ -953,29 +970,7 @@ int CmdNack(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     m.dag_unblocked.fetch_add(total_unblocked, std::memory_order_relaxed);
   }
 
-  ScopedRepArgs rep(ctx);
-  rep.AddRef(argv[1]);
-  rep.AddRef(argv[2]);
-  if (check_lease) {
-    rep.AddCStr("LEASE");
-    rep.AddI64(static_cast<int64_t>(lease_id));
-  }
-  if (has_err) {
-    rep.AddCStr("ERROR");
-    rep.AddStr(err_msg);
-  }
-  if (delay_override >= 0) {
-    rep.AddCStr("DELAY");
-    rep.AddI64(delay_override);
-  }
-  if (force_dead) {
-    rep.AddCStr("DEAD");
-  }
-  rep.AddCStr("NOW");
-  rep.AddI64(now_ms);
-  ValkeyModule_SignalModifiedKey(ctx, argv[1]);
-  ValkeyModule_Replicate(ctx, "Q.NACK", "v", rep.args.data(), rep.args.size());
-
+  ReplicateNack(ctx, argv, req, now_ms);
   if ((res.new_state == JobState::kReady || res.unblocked_ready > 0) && !paused) {
     ValkeyModule_SignalKeyAsReady(ctx, argv[1]);
   }
