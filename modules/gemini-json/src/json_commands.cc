@@ -403,17 +403,17 @@ static bool CreateSetLeaf(const JsonPath& path, JsonValue* root, OwnedJsonValue&
   return false;
 }
 
-// Resolve a non-root write against the live document. False means a null or
-// error reply has already been sent. Keep the evaluation budget alive through
-// replacement because it owns temporary views of compact numeric elements.
-static bool SetChildPath(ValkeyModuleCtx* ctx, ValkeyModuleKey* key, JsonValue* root, const JsonPath& path,
-                         SetCondition condition, OwnedJsonValue& value) {
+// SET owns one budget per command, MSET shares it across all documents.
+// Keep it alive through the stores because it owns compact scalar views.
+// The store callback handles root ownership and individual write failures.
+// False means an error or null reply was already sent.
+template <typename Store>
+static bool ApplySetPath(ValkeyModuleCtx* ctx, JsonValue* root, const JsonPath& path, SetCondition condition,
+                         OwnedJsonValue& value, EvalBudget& budget, Store store) {
   if (condition == SetCondition::kNX && !path.is_simple) {
     ValkeyModule_ReplyWithError(ctx, "ERR wrong static path");
     return false;
   }
-  EvalBudget budget;
-  budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
   if (budget.exhausted) {
     ValkeyModule_ReplyWithError(ctx, kPathLimit);
@@ -446,25 +446,51 @@ static bool SetChildPath(ValkeyModuleCtx* ctx, ValkeyModuleKey* key, JsonValue* 
   // so every earlier target can still clone its payload.
   for (size_t i = 0; i < matches.size(); ++i) {
     OwnedJsonValue next(i + 1 == matches.size() ? value.release() : value->Clone(), JsonValue::Destroy);
-    if (!next) continue;
-    if (!matches[i].parent) {
-      ValkeyModule_ModuleTypeSetValue(key, JsonModuleType, next.release());
-    } else {
-      // SET continues to the other matches if an individual write fails.
-      StoreOwnedAtMatch(matches[i], next);
-    }
+    if (!store(matches[i], next)) return false;
   }
   return true;
 }
+
+// SET edits a live key and continues after an individual clone or store
+// failure. MSET instead aborts and discards every staged document.
+static bool SetChildPath(ValkeyModuleCtx* ctx, ValkeyModuleKey* key, JsonValue* root, const JsonPath& path,
+                         SetCondition condition, OwnedJsonValue& value) {
+  EvalBudget budget;
+  budget.read_only = true;
+  auto store = [key](const PathMatch& match, OwnedJsonValue& next) {
+    if (!next) return true;
+    if (!match.parent) {
+      ValkeyModule_ModuleTypeSetValue(key, JsonModuleType, next.release());
+    } else {
+      StoreOwnedAtMatch(match, next);
+    }
+    return true;
+  };
+  return ApplySetPath(ctx, root, path, condition, value, budget, store);
+}
+
+// Opening a key may expire it and reenter the path cache. Snapshot only
+// child paths. Root writes need no path storage beyond argument parsing.
+struct SetInput {
+  std::optional<JsonPath> child;
+  OwnedJsonValue value{nullptr, JsonValue::Destroy};
+
+  bool Parse(ValkeyModuleCtx* ctx, ValkeyModuleString* path_arg, ValkeyModuleString* value_arg) {
+    const auto* parsed = ParsePathFromArgCached(ctx, path_arg);
+    if (!parsed) return false;
+    value.reset(ParseJsonArg(ctx, value_arg));
+    if (!value) return false;
+    if (!IsRootOnlyPath(*parsed)) child.emplace(*parsed);
+    return true;
+  }
+};
 
 static int CmdSet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc < 4 || argc > 5) return ValkeyModule_WrongArity(ctx);
   ValkeyModule_AutoMemory(ctx);
 
-  const auto* parsed = ParsePathFromArgCached(ctx, argv[2]);
-  if (!parsed) return VALKEYMODULE_OK;
-  OwnedJsonValue value(ParseJsonArg(ctx, argv[3]), JsonValue::Destroy);
-  if (!value) return VALKEYMODULE_OK;
+  SetInput input;
+  if (!input.Parse(ctx, argv[2], argv[3])) return VALKEYMODULE_OK;
 
   SetCondition condition = SetCondition::kAlways;
   if (argc == 5) {
@@ -477,11 +503,6 @@ static int CmdSet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
       return ValkeyModule_ReplyWithError(ctx, "ERR syntax error");
   }
 
-  // Opening a key can trigger expiry callbacks that reenter the path cache.
-  // Only child writes need a path snapshot beyond this point.
-  const bool root_only = IsRootOnlyPath(*parsed);
-  JsonPath path;
-  if (!root_only) path = *parsed;
   auto* key = static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
   const int type = ValkeyModule_KeyType(key);
   auto* root = type == VALKEYMODULE_KEYTYPE_MODULE ? GetJsonValue(key) : nullptr;
@@ -489,12 +510,12 @@ static int CmdSet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
   }
 
-  if (!root || root_only) {
+  if (!root || !input.child) {
     if (!SetConditionMet(condition, root != nullptr)) return ValkeyModule_ReplyWithNull(ctx);
-    if (!root_only) return ValkeyModule_ReplyWithError(ctx, "ERR new objects must be created at the root");
+    if (input.child) return ValkeyModule_ReplyWithError(ctx, "ERR new objects must be created at the root");
     // A full replacement resets the TTL. Child updates preserve it.
-    ValkeyModule_ModuleTypeSetValue(key, JsonModuleType, value.release());
-  } else if (!SetChildPath(ctx, key, root, path, condition, value)) {
+    ValkeyModule_ModuleTypeSetValue(key, JsonModuleType, input.value.release());
+  } else if (!SetChildPath(ctx, key, root, *input.child, condition, input.value)) {
     return VALKEYMODULE_OK;
   }
 
@@ -1754,88 +1775,98 @@ static int CmdMGet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 }
 
 // --- JSON.MSET ---
+// One private document per distinct key. The name is borrowed from argv.
+// Until commit, destroying the document rolls back every edit to that key.
+struct MSetDocument {
+  ValkeyModuleString* name;
+  OwnedJsonValue root{nullptr, JsonValue::Destroy};
+  bool replace_root = false;
+
+  // Check the original type even for a root replacement. Only a child
+  // update needs the previous contents. Never retain the read handle.
+  const char* Snapshot(ValkeyModuleCtx* ctx, bool root_only) {
+    auto* key = static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, name, VALKEYMODULE_READ));
+    const char* error = nullptr;
+    if (ValkeyModule_KeyType(key) != VALKEYMODULE_KEYTYPE_EMPTY) {
+      auto* existing = GetJsonValue(key);
+      if (!existing) {
+        error = VALKEYMODULE_ERRORMSG_WRONGTYPE;
+      } else if (!root_only) {
+        root.reset(existing->Clone());
+        if (!root) error = "ERR out of memory";
+      }
+    }
+    ValkeyModule_CloseKey(key);
+    return error;
+  }
+
+  void ReplaceRoot(OwnedJsonValue value) {
+    root = std::move(value);
+    replace_root = true;
+  }
+
+  bool SetChild(ValkeyModuleCtx* ctx, const JsonPath& path, OwnedJsonValue& value, EvalBudget& budget) {
+    if (!root) {
+      ValkeyModule_ReplyWithError(ctx, "ERR new objects must be created at the root");
+      return false;
+    }
+    auto store = [this, ctx](const PathMatch& match, OwnedJsonValue& next) {
+      if (!next) {
+        ValkeyModule_ReplyWithError(ctx, "ERR out of memory");
+        return false;
+      }
+      if (!match.parent) {
+        ReplaceRoot(std::move(next));
+      } else if (!StoreOwnedAtMatch(match, next)) {
+        ValkeyModule_ReplyWithError(ctx, "ERR failed to set path");
+        return false;
+      }
+      return true;
+    };
+    return ApplySetPath(ctx, root.get(), path, SetCondition::kAlways, value, budget, store);
+  }
+
+  void Commit(ValkeyModuleCtx* ctx) {
+    auto* key = static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, name, VALKEYMODULE_WRITE));
+    if (replace_root) {
+      // Later child edits must not restore the original root's TTL or type.
+      ValkeyModule_ModuleTypeSetValue(key, JsonModuleType, root.release());
+    } else {
+      // Snapshot validated this existing key and we only edited its children.
+      ReplaceRootKeepingTTL(key, root.release());
+    }
+    ValkeyModule_CloseKey(key);
+  }
+};
+
 static int CmdMSet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc < 4 || (argc - 1) % 3 != 0) return ValkeyModule_WrongArity(ctx);
   ValkeyModule_AutoMemory(ctx);
 
-  // Evaluate repeated keys in command order on private roots. Commit once
-  // per key only after all paths resolve, without retaining read handles.
-  struct Document {
-    ValkeyModuleString* key;
-    OwnedJsonValue root{nullptr, JsonValue::Destroy};
-    bool replace_root = false;
-  };
   std::unordered_map<std::string_view, size_t> index;
+  std::vector<MSetDocument> docs;
   EvalBudget budget;
   budget.read_only = true;
-  std::vector<Document> docs;
   for (int i = 1; i < argc; i += 3) {
-    JsonPath path;
-    if (!ParsePathFromArg(ctx, argv[i + 1], path)) return VALKEYMODULE_OK;
-    OwnedJsonValue value(ParseJsonArg(ctx, argv[i + 2]), JsonValue::Destroy);
-    if (!value) return VALKEYMODULE_OK;
+    SetInput input;
+    if (!input.Parse(ctx, argv[i + 1], argv[i + 2])) return VALKEYMODULE_OK;
 
-    auto [it, first] = index.emplace(ArgView(argv[i]), docs.size());
+    auto [it, first] = index.try_emplace(ArgView(argv[i]), docs.size());
     if (first) {
-      docs.push_back(Document{argv[i]});
-      auto* key = static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, argv[i], VALKEYMODULE_READ));
-      const bool exists = ValkeyModule_KeyType(key) != VALKEYMODULE_KEYTYPE_EMPTY;
-      auto* existing = exists ? GetJsonValue(key) : nullptr;
-      if (existing && !IsRootOnlyPath(path)) docs.back().root.reset(existing->Clone());
-      ValkeyModule_CloseKey(key);
-      if (exists && !existing) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-      if (existing && !IsRootOnlyPath(path) && !docs.back().root) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR out of memory");
-      }
+      docs.push_back(MSetDocument{argv[i]});
+      if (const char* error = docs.back().Snapshot(ctx, !input.child)) return ValkeyModule_ReplyWithError(ctx, error);
     }
     auto& doc = docs[it->second];
-    if (IsRootOnlyPath(path)) {
-      doc.root = std::move(value);
-      doc.replace_root = true;
-      continue;
-    }
-    if (!doc.root) return ValkeyModule_ReplyWithError(ctx, "ERR new objects must be created at the root");
-    auto matches = EvaluatePath(path, doc.root.get(), budget);
-    if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
-    if (matches.empty()) {
-      bool exceeded = false;
-      if (!CreateSetLeaf(path, doc.root.get(), value, budget, &exceeded)) {
-        return ReplyUnmatchedSetPath(ctx, path, budget, exceeded);
-      }
-      continue;
-    }
-    PruneAndSortMatchesForMutation(matches);
-    const int value_depth = static_cast<int>(CalcDepth(value.get()));
-    for (const auto& match : matches) {
-      if (match.depth + value_depth > kMaxJsonDepth) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
-      }
-    }
-    for (size_t j = 0; j < matches.size(); ++j) {
-      OwnedJsonValue next(j + 1 == matches.size() ? value.release() : value->Clone(), JsonValue::Destroy);
-      if (!next) return ValkeyModule_ReplyWithError(ctx, "ERR out of memory");
-      if (!matches[j].parent) {
-        doc.root = std::move(next);
-        doc.replace_root = true;
-      } else if (!StoreOwnedAtMatch(matches[j], next)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR failed to set path");
-      }
+    if (!input.child) {
+      doc.ReplaceRoot(std::move(input.value));
+    } else if (!doc.SetChild(ctx, *input.child, input.value, budget)) {
+      return VALKEYMODULE_OK;
     }
   }
 
-  for (auto& doc : docs) {
-    auto* key = static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, doc.key, VALKEYMODULE_WRITE));
-    if (doc.replace_root) {
-      ValkeyModule_ModuleTypeSetValue(key, JsonModuleType, doc.root.release());
-    } else {
-      // Keep the original key's TTL for child updates.
-      void* old = nullptr;
-      ValkeyModule_ModuleTypeReplaceValue(key, ValkeyModule_ModuleTypeGetType(key), doc.root.release(), &old);
-      JsonValue::Destroy(static_cast<JsonValue*>(old));
-    }
-    ValkeyModule_CloseKey(key);
-  }
-  for (const auto& doc : docs) NotifyJsonEvent(ctx, "json.set", doc.key);
+  // Publish in first-seen order. Observers must see all the new roots.
+  for (auto& doc : docs) doc.Commit(ctx);
+  for (const auto& doc : docs) NotifyJsonEvent(ctx, "json.set", doc.name);
   ValkeyModule_ReplicateVerbatim(ctx);
   return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
