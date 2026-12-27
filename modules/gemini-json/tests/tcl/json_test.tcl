@@ -2212,6 +2212,46 @@ test_assert "Round 3 P2 #2: Same-value JSON.MERGE does not invalidate WATCH but 
   if {$err_caught} { error $err_msg }
 }
 
+test_assert "JSON.MERGE preserves WATCH, TTL and storage only for strictly equal arrays" {
+  set wfd [TestServerClient $port]
+  set failed [catch {
+    foreach {doc changed} {
+      {[1,-1]} {[1,18446744073709551615]}
+      {[1,2]} {[1.0,2.0]}
+      {[3.5,-0.0]} {[3.5,0.0]}
+      {[{"a":true,"b":null}]} {[{"b":null,"a":true}]}
+      {[]} {[null]}
+    } {
+      foreach path {. $} {
+        r JSON.SET merge_exact $ $doc
+        r PEXPIRE merge_exact 60000
+        set expiry [r PEXPIRETIME merge_exact]
+        set size [r JSON.DEBUG MEMORY merge_exact]
+        foreach patch [list $doc $changed] {
+          redis_command $wfd WATCH merge_exact
+          if {[r JSON.MERGE merge_exact $path $patch] ne "OK" || [r JSON.GET merge_exact] ne $patch} {
+            error "Unexpected MERGE result for $doc and $patch via $path"
+          }
+          redis_command $wfd MULTI
+          redis_command $wfd JSON.GET merge_exact
+          set reply [redis_command $wfd EXEC]
+          if {$patch eq $doc} {
+            if {$reply ne [list $doc] || [r PEXPIRETIME merge_exact] != $expiry ||
+                [r JSON.DEBUG MEMORY merge_exact] != $size} {
+              error "Equal MERGE changed WATCH, TTL or storage for $doc via $path"
+            }
+          } elseif {$reply ne "(nil)"} {
+            error "Changed MERGE did not invalidate WATCH for $doc and $patch via $path"
+          }
+        }
+      }
+    }
+  } msg]
+  catch {close $wfd}
+  r DEL merge_exact
+  if {$failed} { error $msg }
+}
+
 test_assert "Round 3 Compat: JSON.DEL/FORGET emptying root array/object deletes key (RedisJSON v8.12.0)" {
   set wfd [TestServerClient $port]
   set err_caught [catch {

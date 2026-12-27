@@ -315,6 +315,10 @@ static_assert(sizeof(JsonValue) == 16, "JsonValue must fit in 16-byte jemalloc s
 static_assert(sizeof(JsonValue::ObjEntry) == 24, "ObjEntry must remain compact (24 bytes)");
 static_assert(sizeof(JsonValue::ObjectData) == 24, "ObjectData header must remain 8-byte aligned (24 bytes)");
 
+// JSON.MERGE compares values without changing either representation. Unlike
+// DeepEqual, key order, integer vs float, and the sign of zero matter here.
+bool SameTypedJsonValue(const JsonValue* a, const JsonValue* b);
+
 struct EvalBudget {
   size_t steps = 2000000;
   size_t matches = 500000;
