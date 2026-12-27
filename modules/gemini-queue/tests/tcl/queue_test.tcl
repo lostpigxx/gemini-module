@@ -364,6 +364,39 @@ test_assert "Q.NACK, Q.RENEW, Q.DLQ.LIST, Q.DLQ.REPLAY, Q.DLQ.PURGE" {
   assert_eq [llength [redis_command $fd Q.DLQ.LIST q_dlq]] 0 "dlq empty"
 }
 
+test_assert "Q.NACK rejects malformed options before key or lease checks without settling the job" {
+  set t 4000000000000
+  redis_command $fd SET q_nack_wrong text
+  redis_command $fd Q.ENQUEUE q_nack_active p ID job NOW $t
+  set job [lindex [redis_command $fd Q.DEQUEUE q_nack_active LEASE_TTL 100 NOW $t] 0]
+  set deadline [kv_get $job lease_expire_at_ms]
+  set digest [redis_command $fd DEBUG DIGEST-VALUE q_nack_active]
+  foreach {options expected} {
+    {LEASE}                           {ERR invalid LEASE id}
+    {LEASE -1 ERROR}                  {ERR invalid LEASE id}
+    {LEASE 9223372036854775808}       {ERR invalid LEASE id}
+    {ERROR}                           {ERR missing ERROR message}
+    {ERROR DEAD DELAY -1 DELAY 0}     {ERR invalid DELAY}
+    {DEAD DELAY}                      {ERR invalid DELAY}
+    {DELAY 9223372036854775808}       {ERR invalid DELAY}
+    {NOW}                             {ERR invalid NOW}
+    {NOW bad LEASE -1}                {ERR invalid NOW}
+    {DEAD RESULT x}                   {ERR syntax error in Q.NACK}
+  } {
+    foreach key {q_nack_active q_nack_wrong q_nack_absent} {
+      assert_true {[catch {redis_command $fd Q.NACK $key job {*}$options} msg]}
+      assert_eq $msg $expected "$key $options"
+    }
+  }
+  assert_true {[catch {redis_command $fd Q.NACK q_nack_active job LEASE 0 NOW $deadline} msg]}
+  assert_eq $msg "QLEASEMISMATCH lease id mismatch" "explicit zero checks ownership before expiry"
+  assert_true {[catch {redis_command $fd Q.NACK q_nack_active job DEAD NOW $deadline} msg]}
+  assert_eq $msg "QLEASEEXPIRED lease expired" "omitting the lease does not bypass expiry"
+  assert_eq [redis_command $fd DEBUG DIGEST-VALUE q_nack_active] $digest
+  assert_eq [redis_command $fd EXISTS q_nack_absent] 0
+  redis_command $fd DEL q_nack_wrong q_nack_active
+}
+
 test_assert "Q.DLQ.REPLAY validates tokens before selector conflicts and key type" {
   redis_command $fd SET q_replay_wrong text
   foreach {args expected} {
