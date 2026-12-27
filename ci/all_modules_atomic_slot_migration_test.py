@@ -115,12 +115,15 @@ def build_node_cmd(
     return cmd
 
 
-def slot_owner(client: redis.Redis, slot: int) -> str | None:
+def cluster_nodes(client: redis.Redis) -> list[list[str]]:
     nodes_raw = client.execute_command("CLUSTER", "NODES")
     if isinstance(nodes_raw, bytes):
         nodes_raw = nodes_raw.decode()
-    for line in nodes_raw.splitlines():
-        parts = line.split()
+    return [line.split() for line in nodes_raw.splitlines()]
+
+
+def owner_in_view(nodes: list[list[str]], slot: int) -> str | None:
+    for parts in nodes:
         for rng in parts[8:]:
             if rng.startswith("["):
                 continue
@@ -128,6 +131,10 @@ def slot_owner(client: redis.Redis, slot: int) -> str | None:
             if int(lo) <= slot <= int(hi or lo):
                 return parts[0]
     return None
+
+
+def slot_owner(client: redis.Redis, slot: int) -> str | None:
+    return owner_in_view(cluster_nodes(client), slot)
 
 
 def wait_cluster_ready(clients: list[redis.Redis], expected_nodes: int, timeout: float = 20.0) -> None:
@@ -138,10 +145,8 @@ def wait_cluster_ready(clients: list[redis.Redis], expected_nodes: int, timeout:
             info = c.execute_command("CLUSTER", "INFO")
             if isinstance(info, bytes):
                 info = info.decode()
-            nodes = c.execute_command("CLUSTER", "NODES")
-            if isinstance(nodes, bytes):
-                nodes = nodes.decode()
-            if "cluster_state:ok" not in info or len(nodes.splitlines()) != expected_nodes:
+            nodes = cluster_nodes(c)
+            if "cluster_state:ok" not in info or len(nodes) != expected_nodes:
                 ok = False
                 break
         if ok:
@@ -150,16 +155,20 @@ def wait_cluster_ready(clients: list[redis.Redis], expected_nodes: int, timeout:
     raise AssertionError("Cluster did not reach cluster_state:ok")
 
 
+def replica_synced(primary: redis.Redis, replica: redis.Redis) -> bool:
+    pinfo = primary.info("replication")
+    rinfo = replica.info("replication")
+    return (
+        rinfo.get("master_link_status") == "up"
+        and rinfo.get("master_replid") == pinfo.get("master_replid")
+        and rinfo.get("slave_repl_offset", -1) >= pinfo.get("master_repl_offset", 0)
+    )
+
+
 def wait_replica_synced(primary: redis.Redis, replica: redis.Redis, timeout: float = 15.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        pinfo = primary.info("replication")
-        rinfo = replica.info("replication")
-        if (
-            rinfo.get("master_link_status") == "up"
-            and rinfo.get("master_replid") == pinfo.get("master_replid")
-            and rinfo.get("slave_repl_offset", -1) >= pinfo.get("master_repl_offset", 0)
-        ):
+        if replica_synced(primary, replica):
             return
         time.sleep(0.05)
     raise AssertionError("Replica did not catch up with primary")
@@ -535,6 +544,30 @@ def debug_cluster_dict(client: redis.Redis) -> dict:
         k = raw[i].decode() if isinstance(raw[i], bytes) else str(raw[i])
         out[k] = raw[i + 1]
     return out
+
+
+def takeover_view(client: redis.Redis, slot: int, old_id: str) -> tuple:
+    nodes = cluster_nodes(client)
+    upstream = next((row[3] for row in nodes if row[0] == old_id and "slave" in row[2].split(",")), None)
+    roles = {}
+    for raw in debug_cluster_dict(client)["nodes"]:
+        node = dict(zip(raw[::2], raw[1::2]))
+        roles[node[b"node_id"].decode()] = node[b"role"].decode()
+    return owner_in_view(nodes, slot), upstream, roles
+
+
+def wait_ddl_takeover(clients: dict[str, redis.Redis], slot: int, old_id: str, new_id: str, deadline: float) -> None:
+    # Queries skip slotless primaries, but DDL prepares on every primary in the coordinator's topology.
+    roles = {node_id: "replica" if node_id == old_id else "master" for node_id in clients}
+    while True:
+        views = {node_id: takeover_view(c, slot, old_id) for node_id, c in clients.items()}
+        synced = replica_synced(clients[new_id], clients[old_id])
+        if synced and all(view == (new_id, new_id, roles) for view in views.values()):
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError(f"DDL takeover incomplete: synced={synced}, (owner, upstream, Search roles)={views}")
+        time.sleep(min(0.05, remaining))
 
 
 def verify_replica_aof(port, directory, mod_paths, aof_flags, keys, expected):
@@ -1329,6 +1362,7 @@ def main() -> None:
             ca.execute_command("FT._DEBUG", "CLUSTER", "FAIL_SKIP_SYNC", "0")
         assert wait_search_docs(cb2, "idx_pend_hash", "@tag:{ptag}", 1, timeout=15.0, allow_pending=True) == 1
         assert wait_search_docs(cb2, "idx_pend_json", "@cat:{ptag}", 1, timeout=15.0, allow_pending=True) == 1
+        wait_ddl_takeover({a_id: ca, b_id: cb, b2_id: cb2}, slot, b_id, b2_id, deadline)
         cb2.execute_command("FT.DROPINDEX", "idx_pend_hash", "DD")
         cb2.execute_command("FT.DROPINDEX", "idx_pend_json", "DD")
         assert [cb2.exists(k_ph_old), cb2.exists(k_ph_one)] == [1, 0], "Pending recovery HASH DD mismatch"
