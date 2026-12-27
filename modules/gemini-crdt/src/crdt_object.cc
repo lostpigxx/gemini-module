@@ -71,6 +71,70 @@ bool ResetDotLess(const WriterTable& tables, const Dot& a, const Dot& b) {
   return tables.CanonDotLess(a, b);
 }
 
+// The incoming baseline is active, at the same generation, and uses local writers.
+// A reset beats a live sum. Divergent live sums count as a conflict even when
+// the larger value is already local.
+bool MergeFoldedValues(const WriterTable& tables, FoldedCounter* dst, const FoldedCounter& src, uint64_t* conflicts) {
+  if (!dst->active || (dst->Live() && src.reset_gen > 0)) {
+    *dst = src;
+    return true;
+  }
+  if (dst->reset_gen > 0) {
+    if (src.reset_gen == 0 || !ResetDotLess(tables, dst->rdot, src.rdot)) return false;
+    dst->rdot = src.rdot;
+    return true;
+  }
+  if (src.value == dst->value) return false;
+  ++*conflicts;
+  if (src.value < dst->value) return false;
+  dst->value = src.value;
+  return true;
+}
+
+// The side with the lower folded generation can still reset the new baseline.
+// Its reset writer must be strictly newer than the fold, even when the writer
+// it observed has been reclaimed. Only incoming dots need remapping.
+bool CarryFutureResets(const WriterTable& tables, FoldedCounter* folded, uint64_t new_fg, const CounterState& older,
+                       const WriterTable& older_tables, const std::vector<uint32_t>* wmap) {
+  bool changed = false;
+  auto consider = [&](Dot reset) {
+    if (wmap) reset.writer = (*wmap)[reset.writer];
+    if (reset.writer == kNoIndex || tables.Writer(reset.writer).gen <= new_fg) return;
+    if (folded->active && folded->reset_gen > 0 && !ResetDotLess(tables, folded->rdot, reset)) return;
+    *folded = FoldedCounter{true, 0, new_fg, reset};
+    changed = true;
+  };
+  if (older.folded.active && older.folded.reset_gen > 0) consider(older.folded.rdot);
+  for (const auto& [w, base] : older.bases) {
+    if (older_tables.Writer(w).gen < new_fg) consider(base.rdot);
+  }
+  return changed;
+}
+
+template <typename Entry>
+bool EraseFoldedEntries(const WriterTable& tables, uint64_t new_fg, RmMap<uint32_t, Entry>* entries) {
+  const auto before = entries->size();
+  for (auto it = entries->begin(); it != entries->end();) {
+    if (tables.Writer(it->first).gen < new_fg) {
+      it = entries->erase(it);
+    } else {
+      ++it;
+    }
+  }
+  return entries->size() != before;
+}
+
+// Both reset dots use local writer indices. The latest observation wins;
+// only observations at the same time need the generation-first tie-breaker.
+bool MergeCounterBase(const WriterTable& tables, CounterBase* dst, const CounterBase& src, uint64_t* conflicts) {
+  if (src.obs_t > dst->obs_t || (src.obs_t == dst->obs_t && ResetDotLess(tables, dst->rdot, src.rdot))) {
+    *dst = src;
+    return true;
+  }
+  if (src.obs_t == dst->obs_t && src.rdot == dst->rdot && src != *dst) ++*conflicts;
+  return false;
+}
+
 // Merges `src` counter (at folded_gen `src_fg`, writer indices mapped through `wmap` where
 // kNoIndex means reclaimed/ignored) into `dst` (at folded_gen `dst_fg`), producing a counter
 // valid at `new_fg = max(dst_fg, src_fg)`.
@@ -79,95 +143,23 @@ bool MergeCounterV2(const WriterTable& tables, CounterState* dst, uint64_t dst_f
                     uint64_t* conflicts) {
   bool changed = false;
   const uint64_t new_fg = std::max(dst_fg, src_fg);
-
-  auto record_future_reset = [&](bool* has, Dot* best, const Dot& r) {
-    if (tables.Writer(r.writer).gen < new_fg + 1) return;
-    if (!*has || ResetDotLess(tables, *best, r)) {
-      *has = true;
-      *best = r;
-    }
+  auto local_folded = [&] {
+    FoldedCounter incoming = src.folded;
+    if (incoming.reset_gen > 0) incoming.rdot.writer = wmap[incoming.rdot.writer];
+    return incoming;
   };
-
   if (dst_fg == src_fg) {
-    if (src.folded.active) {
-      FoldedCounter sf = src.folded;
-      if (sf.reset_gen > 0) sf.rdot = Dot{wmap[sf.rdot.writer], sf.rdot.t};
-      if (!dst->folded.active) {
-        dst->folded = sf;
-        changed = true;
-      } else if (dst->folded.reset_gen > 0 && sf.reset_gen > 0) {
-        if (ResetDotLess(tables, dst->folded.rdot, sf.rdot)) {
-          dst->folded.rdot = sf.rdot;
-          changed = true;
-        }
-      } else if (sf.reset_gen > 0) {
-        dst->folded = sf;
-        changed = true;
-      } else if (dst->folded.reset_gen == 0 && dst->folded.value != sf.value) {
-        ++*conflicts;
-        if (sf.value > dst->folded.value) {
-          dst->folded.value = sf.value;
-          changed = true;
-        }
-      }
-    }
-  } else if (src_fg > dst_fg) {
-    bool has_fr = false;
-    Dot best_fr;
-    if (dst->folded.active && dst->folded.reset_gen > 0) record_future_reset(&has_fr, &best_fr, dst->folded.rdot);
-    for (const auto& [w, b] : dst->bases) {
-      if (tables.Writer(w).gen < new_fg) record_future_reset(&has_fr, &best_fr, b.rdot);
-    }
-    for (auto it = dst->slots.begin(); it != dst->slots.end();) {
-      if (tables.Writer(it->first).gen < new_fg) {
-        it = dst->slots.erase(it);
-        changed = true;
-      } else {
-        ++it;
-      }
-    }
-    for (auto it = dst->bases.begin(); it != dst->bases.end();) {
-      if (tables.Writer(it->first).gen < new_fg) {
-        it = dst->bases.erase(it);
-        changed = true;
-      } else {
-        ++it;
-      }
-    }
-    FoldedCounter nf;
-    if (src.folded.active) {
-      nf = src.folded;
-      if (nf.reset_gen > 0) nf.rdot = Dot{wmap[nf.rdot.writer], nf.rdot.t};
-    }
-    if (has_fr && (!nf.active || nf.reset_gen == 0 || ResetDotLess(tables, nf.rdot, best_fr))) {
-      nf.active = true;
-      nf.value = 0;
-      nf.reset_gen = new_fg;
-      nf.rdot = best_fr;
-    }
-    if (dst->folded != nf) {
-      dst->folded = nf;
-      changed = true;
-    }
+    if (src.folded.active) changed = MergeFoldedValues(tables, &dst->folded, local_folded(), conflicts);
+  } else if (dst_fg > src_fg) {
+    changed = CarryFutureResets(tables, &dst->folded, new_fg, src, src_tables, &wmap);
   } else {
-    // dst_fg > src_fg: harvest any future resets from src on gen < dst_fg before skipping those writers.
-    bool has_fr = false;
-    Dot best_fr;
-    if (src.folded.active && src.folded.reset_gen > 0) {
-      uint32_t rw = wmap[src.folded.rdot.writer];
-      if (rw != kNoIndex) record_future_reset(&has_fr, &best_fr, Dot{rw, src.folded.rdot.t});
-    }
-    for (const auto& [sw, b] : src.bases) {
-      if (src_tables.Writer(sw).gen >= new_fg) continue;
-      uint32_t rw = wmap[b.rdot.writer];
-      if (rw != kNoIndex) record_future_reset(&has_fr, &best_fr, Dot{rw, b.rdot.t});
-    }
-    if (has_fr && (!dst->folded.active || dst->folded.reset_gen == 0 ||
-                   ResetDotLess(tables, dst->folded.rdot, best_fr))) {
-      dst->folded.active = true;
-      dst->folded.value = 0;
-      dst->folded.reset_gen = new_fg;
-      dst->folded.rdot = best_fr;
+    // Read the older reset offsets before removing the entries covered by the snapshot.
+    auto incoming = src.folded.active ? local_folded() : FoldedCounter{};
+    CarryFutureResets(tables, &incoming, new_fg, *dst, tables, nullptr);
+    changed = EraseFoldedEntries(tables, new_fg, &dst->slots);
+    changed |= EraseFoldedEntries(tables, new_fg, &dst->bases);
+    if (dst->folded != incoming) {
+      dst->folded = incoming;
       changed = true;
     }
   }
@@ -198,14 +190,8 @@ bool MergeCounterV2(const WriterTable& tables, CounterState* dst, uint64_t dst_f
     if (it == dst->bases.end()) {
       dst->bases.emplace(xw, lb);
       changed = true;
-      continue;
-    }
-    const CounterBase& cur = it->second;
-    if (lb.obs_t > cur.obs_t || (lb.obs_t == cur.obs_t && ResetDotLess(tables, cur.rdot, lb.rdot))) {
-      it->second = lb;
+    } else if (MergeCounterBase(tables, &it->second, lb, conflicts)) {
       changed = true;
-    } else if (lb.obs_t == cur.obs_t && lb.rdot == cur.rdot && !(lb == cur)) {
-      ++*conflicts;
     }
   }
   return changed;

@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### CRDT counter merges
+
+- Share the folded-generation reset rules for standalone and Map counters in both merge directions.
+  Preserve writer remapping, conflict counts and the visibility of live counters whose sum is zero.
+
 ### JSON.SET conditional writes
 
 - Check NX and XX consistently for keys and matched paths, and share missing-leaf errors with JSON.MSET.

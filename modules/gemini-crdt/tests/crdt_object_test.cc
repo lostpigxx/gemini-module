@@ -1079,6 +1079,110 @@ TEST(CrdtObjectTest, V2WriterReclamationAcrossAllTypesAndMapDeletedCounter) {
   }
 }
 
+CounterState& TestCounter(CrdtState& state) {
+  return state.Counter() ? *state.Counter() : state.Map()->fields[RmString("f")].counter;
+}
+
+TEST(CrdtObjectTest, V2MergeCountsFoldedSlotAndBaseConflictsIndependently) {
+  for (CrdtType type : {CrdtType::kCounter, CrdtType::kMap}) {
+    SCOPED_TRACE(static_cast<int>(type));
+    CrdtObject dst(type);
+    dst.folded_gen = 1;
+    dst.write_gen = 3;
+    // Canonical encoding reverses the local writer indices.
+    const auto w = dst.tables.InternWriter("z", 1, 1);
+    const auto reset = dst.tables.InternWriter("a", 2, 2);
+    dst.ctx.AddRange(w, 0, 3);
+    dst.ctx.AddDot(Dot{reset, 4});
+    auto& local = TestCounter(dst);
+    local.folded = FoldedCounter{true, -9, 0, {}};
+    local.slots[w] = CounterSlot{8, 1, 3, 3};
+    local.bases[w] = CounterBase{3, 0, 1, 1, Dot{reset, 4}};
+
+    Delta raw, wire;
+    raw.full = true;
+    raw.st.CopyFrom(dst);
+    auto& remote = TestCounter(raw.st);
+    remote.folded.value = -2;
+    remote.slots[w].p = 9;
+    remote.bases[w].bp = 4;
+    ASSERT_EQ(Wire(raw, &wire), CrdtErr::kOk);
+
+    MergeStats stats;
+    ASSERT_EQ(dst.Merge(wire, &stats), CrdtErr::kOk);
+    EXPECT_TRUE(stats.changed);
+    EXPECT_TRUE(stats.data_changed);
+    EXPECT_EQ(stats.dot_conflicts, 3u);
+    const auto& merged = TestCounter(dst);
+    EXPECT_EQ(merged.folded.value, -2);  // Only the larger folded sum wins.
+    ASSERT_EQ(merged.slots.size(), 1u);
+    ASSERT_EQ(merged.bases.size(), 1u);
+    EXPECT_EQ(merged.slots.begin()->second.p, 8u);
+    EXPECT_EQ(merged.bases.begin()->second.bp, 3u);
+    const auto bytes = StateBytes(dst);
+    MergeStats again;
+    ASSERT_EQ(dst.Merge(wire, &again), CrdtErr::kOk);
+    EXPECT_FALSE(again.changed);
+    EXPECT_FALSE(again.data_changed);
+    EXPECT_EQ(again.dot_conflicts, 2u);
+    EXPECT_EQ(StateBytes(dst), bytes);
+  }
+}
+
+TEST(CrdtObjectTest, V2MergeCarriesOnlyResetsBeyondTheNewFold) {
+  for (CrdtType type : {CrdtType::kCounter, CrdtType::kMap}) {
+    for (bool from_base : {false, true}) {
+      for (uint64_t generation : {3, 4}) {
+        SCOPED_TRACE(testing::Message() << static_cast<int>(type) << " base=" << from_base << " gen=" << generation);
+        CrdtObject low(type), high(type);
+        low.write_gen = high.write_gen = 4;
+        low.folded_gen = 1;
+        high.folded_gen = 3;
+        // The higher snapshot omits the entire field. Its first writer differs
+        // from the first writer in the incoming, canonically ordered delta.
+        high.ctx.AddDot(Dot{high.tables.InternWriter("z", 4, 1), 1});
+        const auto old = low.tables.InternWriter("b", 1, 2);
+        const auto live = low.tables.InternWriter("c", 3, 3);
+        const Dot reset{low.tables.InternWriter("a", generation, 4), 2};
+        low.ctx.AddDot(Dot{old, 1});
+        low.ctx.AddDot(Dot{live, 1});
+        low.ctx.AddDot(reset);
+        auto& counter = TestCounter(low);
+        counter.slots[old] = CounterSlot{8, 0, 1, 1};
+        counter.slots[live] = CounterSlot{7, 0, 1, 1};
+        if (from_base) {
+          counter.bases[old] = CounterBase{8, 0, 1, 1, reset};
+        } else {
+          counter.folded = FoldedCounter{true, 0, 1, reset};
+        }
+
+        Delta up, down, raw_low, raw_high;
+        ASSERT_EQ(low.ExtractDelta(nullptr, "", &raw_low), CrdtErr::kOk);
+        ASSERT_EQ(high.ExtractDelta(nullptr, "", &raw_high), CrdtErr::kOk);
+        ASSERT_EQ(Wire(raw_low, &down), CrdtErr::kOk);
+        ASSERT_EQ(Wire(raw_high, &up), CrdtErr::kOk);
+        MergeStats left, right;
+        ASSERT_EQ(low.Merge(up, &left), CrdtErr::kOk);
+        ASSERT_EQ(high.Merge(down, &right), CrdtErr::kOk);
+        EXPECT_EQ(StateBytes(low), StateBytes(high));
+        std::string why;
+        ASSERT_TRUE(low.CheckInvariants(&why)) << why;
+        ASSERT_TRUE(high.CheckInvariants(&why)) << why;
+        const auto& joined = TestCounter(high);
+        EXPECT_EQ(joined.slots.size(), 1u);
+        EXPECT_TRUE(joined.bases.empty());
+        EXPECT_EQ(joined.Value(), 7);
+        EXPECT_EQ(joined.folded.active, generation > 3);
+        if (generation > 3) {
+          EXPECT_EQ(joined.folded.reset_gen, 3u);
+          EXPECT_EQ(high.tables.WriterSite(joined.folded.rdot.writer), "a");
+          EXPECT_EQ(joined.folded.rdot.t, reset.t);
+        }
+      }
+    }
+  }
+}
+
 TEST(CrdtObjectTest, V2ConcurrentCounterClearAcrossFoldedAndUnfoldedReplicas) {
   // Exact edge case: gen 0 has +10 and +5 (total 15), gen 1 partially clears +10 (leaving +5).
   // Both sites reach write_gen = 2 and all gen <= 1 events are stable.
