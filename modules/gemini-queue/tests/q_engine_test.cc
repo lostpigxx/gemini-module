@@ -1270,6 +1270,108 @@ TEST(QueueEngineTest, TickSharesBudgetAcrossTransitionsTerminalsAndDedup) {
   }
 }
 
+TEST(QueueEngineTest, TickSkipsAnOlderDeliveryWithTheSameSlotAndDeadline) {
+  const auto lim = DefaultLimits();
+  for (bool inspect_wake : {false, true}) {
+    QueueEngine q;
+    for (auto id : {"first", "retry", "third"}) {
+      EnqueueOpts job;
+      job.job_id = id;
+      ASSERT_EQ(q.Enqueue(job, 1000, lim).err, QErr::kOk);
+    }
+    const auto batch = q.Dequeue(3, "w", 100, 1000, lim);
+    ASSERT_EQ(batch.size(), 3u);
+    ASSERT_EQ(q.Nack("retry", batch[1].lease_id, true, "", 0, false, 1001, lim).err, QErr::kOk);
+    const auto retry = q.Dequeue(1, "w", 99, 1001, lim);
+    ASSERT_EQ(retry.size(), 1u);
+    ASSERT_EQ(retry[0].lease_expire_at_ms, 1100);
+
+    // The old delivery still sorts before "third". Only the new lease is live.
+    ASSERT_EQ(q.Tick(1100, 1, lim).leases_requeued_ready, 1u);
+    if (inspect_wake) {
+      EXPECT_EQ(q.NextWakeMs(), 1100);
+      EXPECT_EQ(q.LeaseHeapSize(), 2u);
+    }
+    ASSERT_EQ(q.Tick(1100, 1, lim).leases_requeued_ready, 1u);
+    JobSnapshot job;
+    ASSERT_TRUE(q.GetJob("retry", &job));
+    EXPECT_EQ(job.state, JobState::kActive);
+    EXPECT_EQ(job.lease_id, retry[0].lease_id);
+  }
+}
+
+TEST(QueueEngineTest, TickReturnsUnusedTransitionAndCleanupShares) {
+  for (bool fewer_terminals : {false, true}) {
+    auto lim = DefaultLimits();
+    lim.completed_ttl_ms = 100;
+    QueueEngine q;
+    for (int i = 0; i < 8; ++i) {
+      EnqueueOpts job;
+      job.job_id = "job" + std::to_string(i);
+      job.keep_completed = !fewer_terminals || i < 2;
+      if (fewer_terminals || i < 2) {
+        job.dedup_key = job.job_id;
+        job.dedup_ttl_ms = 100;
+      }
+      ASSERT_EQ(q.Enqueue(job, 1000, lim).err, QErr::kOk);
+      ASSERT_EQ(q.Cancel(job.job_id, false, 1000, lim).err, QErr::kOk);
+    }
+    EnqueueOpts delay;
+    delay.delay_ms = 100;
+    ASSERT_EQ(q.Enqueue(delay, 1000, lim).err, QErr::kOk);
+    EXPECT_EQ(q.Tick(1099, 8, lim).TotalWork(), 0u);
+    // Reserve two for cleanup, promote one job, then spend the remaining five on cleanup.
+    const auto result = q.Tick(1100, 8, lim);
+    EXPECT_EQ(result.TotalWork(), 8u);
+    EXPECT_EQ(result.TotalTransitions(), 1u);
+    EXPECT_EQ(result.terminals_evicted, fewer_terminals ? 2u : 5u);
+    EXPECT_EQ(result.dedups_expired, fewer_terminals ? 5u : 2u);
+    EXPECT_EQ(q.TickRrPhase(), 2u);
+  }
+}
+
+TEST(QueueEngineTest, TickCompletesAnOversizedFailureGroupBeforeStopping) {
+  auto lim = DefaultLimits();
+  lim.completed_ttl_ms = 100;
+  QueueEngine q;
+  for (auto id : {"parent", "other"}) {
+    EnqueueOpts job;
+    job.job_id = id;
+    job.max_attempts = 1;
+    ASSERT_EQ(q.Enqueue(job, 1000, lim).err, QErr::kOk);
+  }
+  ASSERT_EQ(q.Dequeue(2, "w", 100, 1000, lim).size(), 2u);
+  for (auto id : {"fail", "ready", "delayed"}) {
+    EnqueueOpts child;
+    child.job_id = id;
+    child.depends_on = {"parent"};
+    if (child.job_id != "fail") child.on_dep_fail = OnDepFail::kIgnore;
+    if (child.job_id == "delayed") child.delay_ms = 25;
+    ASSERT_EQ(q.Enqueue(child, 1000, lim).err, QErr::kOk);
+  }
+  EnqueueOpts terminal;
+  terminal.job_id = "terminal";
+  terminal.dedup_key = "token";
+  terminal.dedup_ttl_ms = 100;
+  ASSERT_EQ(q.Enqueue(terminal, 1000, lim).err, QErr::kOk);
+  ASSERT_EQ(q.Cancel(terminal.job_id, false, 1000, lim).err, QErr::kOk);
+
+  // One eviction leaves only two units, but all three children must transition with their parent.
+  const auto result = q.Tick(1100, 3, lim);
+  EXPECT_EQ(result.terminals_evicted, 1u);
+  EXPECT_EQ(result.leases_dead_lettered, 1u);
+  EXPECT_EQ(result.cascaded_dead, 1u);
+  EXPECT_EQ(result.unblocked_ready, 1u);
+  EXPECT_EQ(result.unblocked_delayed, 1u);
+  EXPECT_EQ(result.TotalTransitions(), 4u);
+  EXPECT_EQ(result.TotalWork(), 5u);
+  EXPECT_EQ(q.Counts().active, 1u);
+  EXPECT_EQ(q.GetInfo().dedup_entries, 1u);
+  EXPECT_EQ(q.Tick(1100, 1, lim).dedups_expired, 1u);
+  EXPECT_EQ(q.Tick(1100, 1, lim).leases_dead_lettered, 1u);
+  EXPECT_EQ(q.NextWakeMs(), 1125);
+}
+
 TEST(QueueEngineTest, TickChargesDagCascadeTransitionsAgainstBudget) {
   QueueLimits lim = DefaultLimits();
   for (uint32_t children_per_parent : {0u, 1u, 3u}) {

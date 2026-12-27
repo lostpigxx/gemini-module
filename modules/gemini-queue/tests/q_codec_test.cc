@@ -632,6 +632,73 @@ TEST(QueueCodecTest, TtlDedupTerminalStateAndDepsOrderSurviveCloneAndCodecReload
   RMFree(q_clone);
 }
 
+TEST(QueueCodecTest, TickKeepsEqualDeadlineOrderWhenLimitsChangeAcrossReloads) {
+  QueueEngine q;
+  auto lim = TestLimits();
+  lim.completed_ttl_ms = 100;
+  for (auto id : {"lease1", "lease2"}) {
+    EnqueueOpts job;
+    job.job_id = id;
+    ASSERT_EQ(q.Enqueue(job, 1000, lim).err, QErr::kOk);
+  }
+  ASSERT_EQ(q.Dequeue(2, "w", 100, 1000, lim).size(), 2u);
+  for (auto id : {"z", "a"}) {
+    EnqueueOpts job;
+    job.job_id = id;
+    job.dedup_key = id;
+    job.dedup_ttl_ms = 100;
+    ASSERT_EQ(q.Enqueue(job, 1000, lim).err, QErr::kOk);
+    ASSERT_EQ(q.Cancel(id, false, 1000, lim).err, QErr::kOk);
+  }
+  for (auto id : {"delay1", "delay2"}) {
+    EnqueueOpts job;
+    job.job_id = id;
+    job.delay_ms = 100;
+    ASSERT_EQ(q.Enqueue(job, 1000, lim).err, QErr::kOk);
+  }
+
+  struct Step {
+    uint32_t limit, leases, delays, terminals, dedups, phase;
+  };
+  const Step steps[] = {{1, 1, 0, 0, 0, 1}, {1, 0, 0, 1, 0, 2}, {1, 0, 0, 0, 1, 0},
+                        {2, 0, 1, 1, 0, 2}, {1, 0, 0, 0, 1, 0}, {2, 1, 1, 0, 0, 0}};
+  for (const auto& step : steps) {
+    std::string encoded;
+    EncodeQueue(q, &encoded);
+    QueueEngine restored;
+    ASSERT_EQ(DecodeQueue(encoded, &restored), QErr::kOk);
+    for (auto* engine : {&q, &restored}) {
+      EXPECT_EQ(engine->NextWakeMs(), 1100);
+      const auto result = engine->Tick(1100, step.limit, lim);
+      EXPECT_EQ(result.TotalWork(), step.limit);
+      EXPECT_EQ(result.leases_requeued_ready, step.leases);
+      EXPECT_EQ(result.delayed_promoted, step.delays);
+      EXPECT_EQ(result.terminals_evicted, step.terminals);
+      EXPECT_EQ(result.dedups_expired, step.dedups);
+      EXPECT_EQ(engine->TickRrPhase(), step.phase);
+      // Equal deadlines use creation order for terminal jobs but key order for dedup records.
+      if (engine->Counts().cancelled == 1) {
+        JobSnapshot job;
+        EXPECT_TRUE(engine->GetJob("a", &job));
+      }
+      if (engine->GetInfo().dedup_entries == 1) {
+        engine->ForEachDedup([](const auto& key, const auto&) { EXPECT_EQ(key.View(), "z"); });
+      }
+    }
+    std::string after_reload;
+    EncodeQueue(q, &encoded);
+    EncodeQueue(restored, &after_reload);
+    EXPECT_EQ(after_reload, encoded);
+  }
+  EXPECT_FALSE(q.NeedsTimerTick());
+  const auto ready = q.Dequeue(4, "w", 100, 1100, lim);
+  ASSERT_EQ(ready.size(), 4u);
+  EXPECT_EQ(ready[0].job_id, "lease1");
+  EXPECT_EQ(ready[1].job_id, "delay1");
+  EXPECT_EQ(ready[2].job_id, "lease2");
+  EXPECT_EQ(ready[3].job_id, "delay2");
+}
+
 TEST(QueueCodecTest, SmallLimitTickPhaseSurvivesCloneAndCodecReloadStepByStep) {
   QueueEngine q1;
   QueueLimits lim = TestLimits();

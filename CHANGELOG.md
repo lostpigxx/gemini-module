@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Queue tick scheduling
+
+- Share live deadline checks between Q.TICK and the wake-up index. Preserve cleanup rotation, equal-deadline
+  ordering and the full cost of an atomic dependency cascade across dequeue, timer and replay paths.
+
 ### CRDT writer retention
 
 - Share the writer references used by generation folding, table compaction and GMCD v2 encoding.

@@ -18,6 +18,23 @@ inline constexpr size_t kSlotShrinkCapacityThreshold = 1024;
 inline constexpr int64_t kNoExpirySentinel = std::numeric_limits<int64_t>::max();
 inline constexpr int64_t kMaxValidTimestamp = std::numeric_limits<int64_t>::max() - 1;
 
+template <typename Entry, typename Compare>
+inline void PopHeapTop(RmVector<Entry>& heap, Compare compare) {
+  std::pop_heap(heap.begin(), heap.end(), compare);
+  heap.pop_back();
+}
+
+// Tick and the wake-up index must agree about which heap entries are live.
+// Skipping an obsolete entry does not consume a unit of scheduled work.
+template <typename Entry, typename Compare, typename IsLive>
+inline const Entry* PeekLive(RmVector<Entry>& heap, Compare compare, IsLive is_live) {
+  while (!heap.empty()) {
+    if (is_live(heap.front())) return &heap.front();
+    PopHeapTop(heap, compare);
+  }
+  return nullptr;
+}
+
 RmString ToRmString(std::string_view sv) { return RmString(sv.data(), sv.size()); }
 
 int64_t SaturatingAddI64(int64_t a, int64_t b) {
@@ -437,26 +454,50 @@ bool QueueEngine::TryReplayDeadSlot(uint32_t slot_id, int64_t delay_ms, int64_t 
   return true;
 }
 
+const QueueEngine::TimeEntry* QueueEngine::PeekDelay(int64_t through_ms) const {
+  const auto* top = PeekLive(delay_heap_, TimeMinCmp{}, [&](const TimeEntry& entry) {
+    if (!IsValidRef(entry.slot_id, entry.gen)) return false;
+    const auto& job = slots_[entry.slot_id].job;
+    return job.state == JobState::kDelayed && job.visible_at_ms == entry.at_ms;
+  });
+  return top && top->at_ms <= through_ms ? top : nullptr;
+}
+
+const QueueEngine::TimeEntry* QueueEngine::PeekLease(int64_t through_ms) const {
+  const auto* top = PeekLive(lease_heap_, TimeMinCmp{}, [&](const TimeEntry& entry) {
+    if (!IsValidRef(entry.slot_id, entry.gen)) return false;
+    const auto& job = slots_[entry.slot_id].job;
+    return job.state == JobState::kActive && job.lease_expire_at_ms == entry.at_ms && job.lease_id == entry.order_seq;
+  });
+  return top && top->at_ms <= through_ms ? top : nullptr;
+}
+
+const QueueEngine::TimeEntry* QueueEngine::PeekTerminal() const {
+  return PeekLive(terminal_heap_, TimeMinCmp{}, [&](const TimeEntry& entry) {
+    if (!IsValidRef(entry.slot_id, entry.gen)) return false;
+    const auto& job = slots_[entry.slot_id].job;
+    return (job.state == JobState::kCompleted || job.state == JobState::kCancelled) &&
+           job.TerminalExpireAtMs() == entry.at_ms;
+  });
+}
+
+const DedupHeapEntry* QueueEngine::PeekDedup() const {
+  return PeekLive(dedup_heap_, DedupMinCmp{}, [&](const DedupHeapEntry& entry) {
+    auto it = dedup_map_.find(entry.key);
+    return it != dedup_map_.end() && it->second.expire_at_ms == entry.expire_at_ms && entry.expire_at_ms > 0;
+  });
+}
+
+bool QueueEngine::HasDueTerminal(int64_t now_ms, const QueueLimits& limits) const {
+  const auto* top = PeekTerminal();
+  return top &&
+         (counts_.TotalTerminal() > limits.max_completed || (top->at_ms != kNoExpirySentinel && top->at_ms <= now_ms));
+}
+
 bool QueueEngine::HasEnoughEvictableTerminals(int64_t now_ms, const QueueLimits& limits, uint32_t needed) const {
   if (needed == 0) return true;
   if (needed > kDefaultInlineEvictLimit || counts_.TotalTerminal() < needed) return false;
-  if (needed == 1) {
-    if (counts_.TotalTerminal() > limits.max_completed) return true;
-    while (!terminal_heap_.empty()) {
-      const TimeEntry top = terminal_heap_.front();
-      bool is_live_term = IsValidRef(top.slot_id, top.gen) &&
-                          (slots_[top.slot_id].job.state == JobState::kCompleted ||
-                           slots_[top.slot_id].job.state == JobState::kCancelled) &&
-                          slots_[top.slot_id].job.TerminalExpireAtMs() == top.at_ms;
-      if (!is_live_term) {
-        std::pop_heap(terminal_heap_.begin(), terminal_heap_.end(), TimeMinCmp{});
-        terminal_heap_.pop_back();
-        continue;
-      }
-      return top.at_ms != kNoExpirySentinel && top.at_ms <= now_ms;
-    }
-    return false;
-  }
+  if (needed == 1) return HasDueTerminal(now_ms, limits);
 
   // Rare path: max-jobs-per-key was lowered below current live count; verify eviction can actually free >= needed.
   uint32_t expired_cnt = 0;
@@ -480,24 +521,10 @@ void QueueEngine::EvictTerminalsIfNeeded(int64_t now_ms, const QueueLimits& limi
                                          uint32_t* evicted_out) {
   if (limit == 0) limit = kDefaultInlineEvictLimit;
   uint32_t evicted = 0;
-  while (!terminal_heap_.empty() && evicted < limit) {
-    const TimeEntry top = terminal_heap_.front();
-    bool is_live_term = IsValidRef(top.slot_id, top.gen) &&
-                        (slots_[top.slot_id].job.state == JobState::kCompleted ||
-                         slots_[top.slot_id].job.state == JobState::kCancelled) &&
-                        slots_[top.slot_id].job.TerminalExpireAtMs() == top.at_ms;
-    if (!is_live_term) {
-      std::pop_heap(terminal_heap_.begin(), terminal_heap_.end(), TimeMinCmp{});
-      terminal_heap_.pop_back();
-      continue;
-    }
-    bool expired = (top.at_ms != kNoExpirySentinel && top.at_ms <= now_ms);
-    bool over_cap = (counts_.TotalTerminal() > limits.max_completed);
-    if (!expired && !over_cap) break;
-
-    std::pop_heap(terminal_heap_.begin(), terminal_heap_.end(), TimeMinCmp{});
-    terminal_heap_.pop_back();
-    FreeSlot(top.slot_id);
+  while (evicted < limit && HasDueTerminal(now_ms, limits)) {
+    const uint32_t slot_id = terminal_heap_.front().slot_id;
+    PopHeapTop(terminal_heap_, TimeMinCmp{});
+    FreeSlot(slot_id);
     evicted++;
   }
   MaybeCompactTerminalHeap();
@@ -510,16 +537,13 @@ void QueueEngine::ExpireDedupEntries(int64_t now_ms, uint32_t limit, uint32_t* e
   while (!dedup_heap_.empty() && expired < limit) {
     const DedupHeapEntry& top = dedup_heap_.front();
     if (top.expire_at_ms > now_ms) break;
-    RmString key = top.key;
-    int64_t exp = top.expire_at_ms;
-    std::pop_heap(dedup_heap_.begin(), dedup_heap_.end(), DedupMinCmp{});
-    dedup_heap_.pop_back();
-
-    auto it = dedup_map_.find(key);
-    if (it != dedup_map_.end() && it->second.expire_at_ms == exp && exp <= now_ms) {
+    // The heap owns its key. Use it before popping, and leave a newer binding intact.
+    auto it = dedup_map_.find(top.key);
+    if (it != dedup_map_.end() && it->second.expire_at_ms == top.expire_at_ms) {
       dedup_map_.erase(it);
       expired++;
     }
+    PopHeapTop(dedup_heap_, DedupMinCmp{});
   }
   MaybeCompactDedupHeap();
   if (expired > 0) MaybeShrinkSlots();
@@ -1128,11 +1152,10 @@ CancelResult QueueEngine::Cancel(std::string_view job_id, bool force_active, int
 
 // Consume the validated heap head. The tick budget also pays for any DAG transitions.
 uint32_t QueueEngine::ExpireDueLease(int64_t now_ms, TickResult& res) {
-  const TimeEntry top = lease_heap_.front();
-  std::pop_heap(lease_heap_.begin(), lease_heap_.end(), TimeMinCmp{});
-  lease_heap_.pop_back();
+  const uint32_t slot_id = lease_heap_.front().slot_id;
+  PopHeapTop(lease_heap_, TimeMinCmp{});
 
-  JobRecord& job = slots_[top.slot_id].job;
+  JobRecord& job = slots_[slot_id].job;
   DecCount(JobState::kActive);
   job.lease_id = 0;
   job.active_ttl_ms = 0;
@@ -1146,14 +1169,14 @@ uint32_t QueueEngine::ExpireDueLease(int64_t now_ms, TickResult& res) {
     job.state = JobState::kDead;
     ex->completed_at_ms = now_ms;
     IncCount(JobState::kDead);
-    PushDlq(top.slot_id);
-    ClearLifecycleDedup(top.slot_id);
+    PushDlq(slot_id);
+    ClearLifecycleDedup(slot_id);
     stats_.dead_lettered++;
     res.leases_dead_lettered++;
     uint32_t prev_cascaded = res.cascaded_dead;
     uint32_t prev_ur = res.unblocked_ready;
     uint32_t prev_ud = res.unblocked_delayed;
-    HandleParentFailed(top.slot_id, now_ms, &res.cascaded_dead, &res.unblocked_ready, &res.unblocked_delayed);
+    HandleParentFailed(slot_id, now_ms, &res.cascaded_dead, &res.unblocked_ready, &res.unblocked_delayed);
     return 1u + (res.cascaded_dead - prev_cascaded) + (res.unblocked_ready - prev_ur) +
            (res.unblocked_delayed - prev_ud);
   }
@@ -1162,265 +1185,160 @@ uint32_t QueueEngine::ExpireDueLease(int64_t now_ms, TickResult& res) {
     job.state = JobState::kDelayed;
     job.visible_at_ms = SaturatingAddI64(now_ms, retry_delay);
     IncCount(JobState::kDelayed);
-    PushDelay(top.slot_id);
+    PushDelay(slot_id);
     res.leases_requeued_delayed++;
   } else {
     job.state = JobState::kReady;
     job.visible_at_ms = now_ms;
     job.ready_seq = ++next_ready_seq_;
     IncCount(JobState::kReady);
-    PushReady(top.slot_id);
+    PushReady(slot_id);
     res.leases_requeued_ready++;
   }
   return 1u;
+}
+
+void QueueEngine::RunTickTransitions(int64_t now_ms, uint32_t budget, TickResult& res) {
+  auto promote_delay = [&]() {
+    const uint32_t slot_id = delay_heap_.front().slot_id;
+    PopHeapTop(delay_heap_, TimeMinCmp{});
+
+    JobRecord& job = slots_[slot_id].job;
+    DecCount(JobState::kDelayed);
+    job.state = JobState::kReady;
+    job.ready_seq = ++next_ready_seq_;
+    IncCount(JobState::kReady);
+    PushReady(slot_id);
+    ++res.delayed_promoted;
+    ++stats_.delayed_promoted;
+  };
+
+  const uint32_t half_hi = (budget + 1) / 2;
+  const uint32_t half_lo = budget / 2;
+  uint32_t remaining = budget;
+  uint32_t delays = 0;
+  while (remaining > 0) {
+    const auto* delay = PeekDelay(now_ms);
+    const auto* lease = PeekLease(now_ms);
+    if (!delay && !lease) break;
+
+    // When both queues are backlogged, reserve half for each. Otherwise
+    // choose by deadline, breaking ties with the persisted transition counts.
+    bool pick_lease = !delay;
+    if (delay && lease) {
+      const uint32_t leases = budget - remaining - delays;
+      if (delays >= half_hi && leases < half_lo) {
+        pick_lease = true;
+      } else if (leases >= half_hi && delays < half_lo) {
+        pick_lease = false;
+      } else if (lease->at_ms != delay->at_ms) {
+        pick_lease = lease->at_ms < delay->at_ms;
+      } else {
+        pick_lease = ((stats_.delayed_promoted + stats_.expired_leases) & 1u) == 0;
+      }
+    }
+
+    if (pick_lease) {
+      // An atomic dependency cascade can cost more than the remaining budget.
+      const uint32_t cost = ExpireDueLease(now_ms, res);
+      if (cost >= remaining) break;
+      remaining -= cost;
+    } else {
+      promote_delay();
+      ++delays;
+      --remaining;
+    }
+  }
+}
+
+namespace {
+
+struct CleanupSlice {
+  uint32_t budget = 0;
+  bool dedup_first = false;
+};
+
+// A nonempty slice consumes work immediately, so its next phase is persisted
+// together with the mutations. Phase 0 selects transitions, 1 terminals, 2 dedup.
+CleanupSlice PlanCleanup(uint32_t limit, bool reserve_transitions, bool terminals, bool dedup, uint8_t& phase) {
+  if (!terminals && !dedup) return {};
+  if (reserve_transitions && limit == 1) {
+    // Rotate through the three kinds of work, skipping unavailable cleanup.
+    if (phase == 0 || (phase == 2 && !dedup)) {
+      phase = terminals ? 1 : 2;
+      return {};
+    }
+    const bool take_terminal = phase == 1 && terminals;
+    phase = take_terminal && dedup ? 2 : 0;
+    return {1, !take_terminal};
+  }
+
+  if (reserve_transitions) {
+    // At LIMIT 2 reserve one unit for each side. Larger batches keep room
+    // for both a delayed promotion and a lease expiry.
+    const uint32_t kinds = terminals && dedup ? 2u : 1u;
+    const uint32_t per_kind = std::max(1u, limit / 8);
+    limit = limit == 2 ? 1 : std::min(kinds * per_kind, limit - 2);
+  }
+  if (!terminals || !dedup) return {limit, dedup};
+  const bool dedup_first = phase == 2;
+  if (limit % 2 != 0) phase = dedup_first ? 1 : 2;
+  return {limit, dedup_first};
+}
+
+}  // namespace
+
+uint32_t QueueEngine::RunTickCleanup(int64_t now_ms, uint32_t budget, const QueueLimits& limits,
+                                     bool reserve_transitions, TickResult& res) {
+  const bool terminals = HasDueTerminal(now_ms, limits);
+  const auto* entry = PeekDedup();
+  const bool dedup = entry && entry->expire_at_ms <= now_ms;
+  const auto slice = PlanCleanup(budget, reserve_transitions, terminals, dedup, tick_rr_phase_);
+  if (!slice.budget) return 0;
+
+  uint32_t remaining = slice.budget;
+  auto spend = [&](bool expire_dedup, uint32_t share) {
+    auto& count = expire_dedup ? res.dedups_expired : res.terminals_evicted;
+    const uint32_t before = count;
+    if (expire_dedup)
+      ExpireDedupEntries(now_ms, share, &count);
+    else
+      EvictTerminalsIfNeeded(now_ms, limits, share, &count);
+    remaining -= count - before;
+  };
+
+  if (!terminals || !dedup) {
+    spend(slice.dedup_first, remaining);
+  } else {
+    // The first kind gets the odd unit. Hand unused capacity to the other
+    // kind, then give the first kind a chance to consume any remainder.
+    spend(slice.dedup_first, (remaining + 1) / 2);
+    if (remaining) spend(!slice.dedup_first, remaining);
+    if (remaining) spend(slice.dedup_first, remaining);
+  }
+  return slice.budget - remaining;
 }
 
 TickResult QueueEngine::Tick(int64_t now_ms, uint32_t batch_limit, const QueueLimits& limits) {
   TickResult res;
   if (batch_limit == 0) batch_limit = kDefaultTickBatchLimit;
 
-  auto peek_due_delay = [&]() -> const TimeEntry* {
-    while (!delay_heap_.empty()) {
-      const TimeEntry& top = delay_heap_.front();
-      if (!IsValidRef(top.slot_id, top.gen) || slots_[top.slot_id].job.state != JobState::kDelayed ||
-          slots_[top.slot_id].job.visible_at_ms != top.at_ms) {
-        std::pop_heap(delay_heap_.begin(), delay_heap_.end(), TimeMinCmp{});
-        delay_heap_.pop_back();
-        continue;
-      }
-      return (top.at_ms <= now_ms) ? &delay_heap_.front() : nullptr;
-    }
-    return nullptr;
-  };
-
-  auto peek_due_lease = [&]() -> const TimeEntry* {
-    while (!lease_heap_.empty()) {
-      const TimeEntry& top = lease_heap_.front();
-      if (!IsValidRef(top.slot_id, top.gen) || slots_[top.slot_id].job.state != JobState::kActive ||
-          slots_[top.slot_id].job.lease_expire_at_ms != top.at_ms ||
-          slots_[top.slot_id].job.lease_id != top.order_seq) {
-        std::pop_heap(lease_heap_.begin(), lease_heap_.end(), TimeMinCmp{});
-        lease_heap_.pop_back();
-        continue;
-      }
-      return (top.at_ms <= now_ms) ? &lease_heap_.front() : nullptr;
-    }
-    return nullptr;
-  };
-
-  auto step_delay = [&]() {
-    const TimeEntry top = delay_heap_.front();
-    std::pop_heap(delay_heap_.begin(), delay_heap_.end(), TimeMinCmp{});
-    delay_heap_.pop_back();
-
-    JobRecord& job = slots_[top.slot_id].job;
-    DecCount(JobState::kDelayed);
-    job.state = JobState::kReady;
-    job.ready_seq = ++next_ready_seq_;
-    IncCount(JobState::kReady);
-    PushReady(top.slot_id);
-    res.delayed_promoted++;
-    stats_.delayed_promoted++;
-  };
-
-  auto peek_due_term = [&]() -> bool {
-    while (!terminal_heap_.empty()) {
-      const TimeEntry& top = terminal_heap_.front();
-      bool is_live_term = IsValidRef(top.slot_id, top.gen) &&
-                          (slots_[top.slot_id].job.state == JobState::kCompleted ||
-                           slots_[top.slot_id].job.state == JobState::kCancelled) &&
-                          slots_[top.slot_id].job.TerminalExpireAtMs() == top.at_ms;
-      if (!is_live_term) {
-        std::pop_heap(terminal_heap_.begin(), terminal_heap_.end(), TimeMinCmp{});
-        terminal_heap_.pop_back();
-        continue;
-      }
-      return (counts_.TotalTerminal() > limits.max_completed) || (top.at_ms != kNoExpirySentinel && top.at_ms <= now_ms);
-    }
-    return false;
-  };
-
-  auto peek_due_dedup = [&]() -> bool {
-    while (!dedup_heap_.empty()) {
-      const DedupHeapEntry& top = dedup_heap_.front();
-      auto it = dedup_map_.find(top.key);
-      if (it == dedup_map_.end() || it->second.expire_at_ms != top.expire_at_ms || top.expire_at_ms <= 0) {
-        std::pop_heap(dedup_heap_.begin(), dedup_heap_.end(), DedupMinCmp{});
-        dedup_heap_.pop_back();
-        continue;
-      }
-      return top.expire_at_ms <= now_ms;
-    }
-    return false;
-  };
-
-  enum class CleanupPref { kAuto, kTermFirst, kDedupFirst };
-
-  auto run_cleanup = [&](uint32_t budget, CleanupPref pref) {
-    if (budget == 0) return;
-    bool term_due = peek_due_term();
-    bool dedup_due = peek_due_dedup();
-    if (!term_due && !dedup_due) return;
-
-    uint32_t term_before = res.terminals_evicted;
-    uint32_t dedup_before = res.dedups_expired;
-    if (term_due && dedup_due) {
-      bool dedup_first = false;
-      if (pref == CleanupPref::kDedupFirst) {
-        dedup_first = true;
-      } else if (pref == CleanupPref::kTermFirst) {
-        dedup_first = false;
-      } else {
-        // Use persisted tick_rr_phase_ (1 <-> 2) on odd budgets so continuous writes cannot pin parity.
-        dedup_first = (tick_rr_phase_ == 2);
-        if ((budget & 1u) != 0u) {
-          tick_rr_phase_ = dedup_first ? 1 : 2;
-        }
-      }
-      uint32_t first_share = (budget + 1) / 2;
-      if (dedup_first) {
-        ExpireDedupEntries(now_ms, first_share, &res.dedups_expired);
-        uint32_t used_d = res.dedups_expired - dedup_before;
-        if (used_d < budget) {
-          EvictTerminalsIfNeeded(now_ms, limits, budget - used_d, &res.terminals_evicted);
-        }
-        uint32_t used_total = (res.dedups_expired - dedup_before) + (res.terminals_evicted - term_before);
-        if (used_total < budget) {
-          ExpireDedupEntries(now_ms, budget - used_total, &res.dedups_expired);
-        }
-      } else {
-        EvictTerminalsIfNeeded(now_ms, limits, first_share, &res.terminals_evicted);
-        uint32_t used_t = res.terminals_evicted - term_before;
-        if (used_t < budget) {
-          ExpireDedupEntries(now_ms, budget - used_t, &res.dedups_expired);
-        }
-        uint32_t used_total = (res.terminals_evicted - term_before) + (res.dedups_expired - dedup_before);
-        if (used_total < budget) {
-          EvictTerminalsIfNeeded(now_ms, limits, budget - used_total, &res.terminals_evicted);
-        }
-      }
-    } else if (term_due) {
-      EvictTerminalsIfNeeded(now_ms, limits, budget, &res.terminals_evicted);
-    } else {
-      ExpireDedupEntries(now_ms, budget, &res.dedups_expired);
-    }
-  };
-
-  auto run_transitions = [&](uint32_t step_budget) {
-    const uint32_t half_hi = (step_budget + 1) / 2;
-    const uint32_t half_lo = step_budget / 2;
-    uint32_t local_delay = 0;
-    uint32_t local_lease = 0;
-    uint32_t rem = step_budget;
-    while (rem > 0) {
-      const TimeEntry* d = peek_due_delay();
-      const TimeEntry* l = peek_due_lease();
-      if (!d && !l) break;
-
-      bool pick_lease = false;
-      if (!d) {
-        pick_lease = true;
-      } else if (!l) {
-        pick_lease = false;
-      } else if (step_budget >= 2 && local_delay >= half_hi && local_lease < half_lo) {
-        pick_lease = true;
-      } else if (step_budget >= 2 && local_lease >= half_hi && local_delay < half_lo) {
-        pick_lease = false;
-      } else if (l->at_ms != d->at_ms) {
-        pick_lease = (l->at_ms < d->at_ms);
-      } else {
-        pick_lease = (((stats_.delayed_promoted + stats_.expired_leases) & 1ULL) == 0ULL);
-      }
-
-      uint32_t step_cost = 1u;
-      if (pick_lease) {
-        step_cost = ExpireDueLease(now_ms, res);
-        local_lease += step_cost;
-      } else {
-        step_delay();
-        local_delay += 1u;
-      }
-      rem = (step_cost >= rem) ? 0u : (rem - step_cost);
-    }
-  };
-
-  // Share batch_limit across state transitions (including DAG cascades), terminal evictions, and dedup expirations.
-  // Use persisted tick_rr_phase_ under small limits (1-2) so continuous transitions cannot starve expired cleanup.
-  bool has_due_trans = (peek_due_delay() != nullptr) || (peek_due_lease() != nullptr);
-  bool has_due_term = peek_due_term();
-  bool has_due_dedup = peek_due_dedup();
-  uint32_t cleanup_kinds = (has_due_term ? 1u : 0u) + (has_due_dedup ? 1u : 0u);
-
-  if (!has_due_trans && cleanup_kinds == 0) {
-    MaybeCompactDelayHeap();
-    MaybeCompactLeaseHeap();
-    return res;
+  // Only a competing cleanup needs an advance look at transition deadlines.
+  // Otherwise the transition loop can inspect each heap just once.
+  bool transitions = !delay_heap_.empty() || !lease_heap_.empty();
+  const bool cleanup_pending = !terminal_heap_.empty() || !dedup_heap_.empty();
+  if (!transitions && !cleanup_pending) return res;
+  uint32_t used = 0;
+  if (cleanup_pending) {
+    transitions = PeekDelay(now_ms) || PeekLease(now_ms);
+    used = RunTickCleanup(now_ms, batch_limit, limits, transitions, res);
   }
-
-  uint32_t guaranteed_cleanup = 0;
-  CleanupPref cleanup_pref = CleanupPref::kAuto;
-
-  if (!has_due_trans) {
-    guaranteed_cleanup = batch_limit;
-  } else if (cleanup_kinds > 0) {
-    if (batch_limit == 1) {
-      if (tick_rr_phase_ == 0) {
-        guaranteed_cleanup = 0;
-        tick_rr_phase_ = has_due_term ? 1 : 2;
-      } else if (tick_rr_phase_ == 1) {
-        if (has_due_term) {
-          guaranteed_cleanup = 1;
-          cleanup_pref = CleanupPref::kTermFirst;
-          tick_rr_phase_ = has_due_dedup ? 2 : 0;
-        } else {
-          guaranteed_cleanup = 1;
-          cleanup_pref = CleanupPref::kDedupFirst;
-          tick_rr_phase_ = 0;
-        }
-      } else {
-        if (has_due_dedup) {
-          guaranteed_cleanup = 1;
-          cleanup_pref = CleanupPref::kDedupFirst;
-          tick_rr_phase_ = 0;
-        } else {
-          guaranteed_cleanup = 0;
-          tick_rr_phase_ = 1;
-        }
-      }
-    } else if (batch_limit == 2) {
-      guaranteed_cleanup = 1;
-      if (has_due_term && has_due_dedup) {
-        if (tick_rr_phase_ == 2) {
-          cleanup_pref = CleanupPref::kDedupFirst;
-          tick_rr_phase_ = 1;
-        } else {
-          cleanup_pref = CleanupPref::kTermFirst;
-          tick_rr_phase_ = 2;
-        }
-      } else {
-        cleanup_pref = has_due_term ? CleanupPref::kTermFirst : CleanupPref::kDedupFirst;
-      }
-    } else {
-      uint32_t per_kind = std::max<uint32_t>(1u, batch_limit / 8u);
-      guaranteed_cleanup = std::min<uint32_t>(cleanup_kinds * per_kind, batch_limit - 2u);
-    }
+  if (transitions && used < batch_limit) {
+    RunTickTransitions(now_ms, batch_limit - used, res);
+    used = res.TotalWork();
   }
-
-  // Phase 1: Guaranteed cleanup slice (bounded strictly by guaranteed_cleanup)
-  if (guaranteed_cleanup > 0) {
-    run_cleanup(guaranteed_cleanup, cleanup_pref);
-  }
-
-  // Phase 2: State transitions using remaining budget (charging full DAG cascade cost per parent)
-  uint32_t used_after_p1 = res.TotalWork();
-  if (has_due_trans && used_after_p1 < batch_limit) {
-    run_transitions(batch_limit - used_after_p1);
-  }
-
-  // Phase 3: Any leftover budget (e.g., transitions finished early) flows back to remaining cleanup
-  uint32_t used_after_p2 = res.TotalWork();
-  if (used_after_p2 < batch_limit) {
-    run_cleanup(batch_limit - used_after_p2, CleanupPref::kAuto);
+  if (cleanup_pending && used > 0 && used < batch_limit) {
+    RunTickCleanup(now_ms, batch_limit - used, limits, false, res);
   }
 
   MaybeCompactDelayHeap();
@@ -1523,55 +1441,10 @@ size_t QueueEngine::ParentDependentsVectorSize(std::string_view job_id) const {
 
 int64_t QueueEngine::NextWakeMs() const {
   int64_t best = kNoExpirySentinel;
-
-  while (!delay_heap_.empty()) {
-    const TimeEntry& top = delay_heap_.front();
-    if (IsValidRef(top.slot_id, top.gen) && slots_[top.slot_id].job.state == JobState::kDelayed &&
-        slots_[top.slot_id].job.visible_at_ms == top.at_ms) {
-      if (top.at_ms < best) best = top.at_ms;
-      break;
-    }
-    std::pop_heap(delay_heap_.begin(), delay_heap_.end(), TimeMinCmp{});
-    delay_heap_.pop_back();
-  }
-
-  while (!lease_heap_.empty()) {
-    const TimeEntry& top = lease_heap_.front();
-    if (IsValidRef(top.slot_id, top.gen) && slots_[top.slot_id].job.state == JobState::kActive &&
-        slots_[top.slot_id].job.lease_expire_at_ms == top.at_ms &&
-        slots_[top.slot_id].job.lease_id == top.order_seq) {
-      if (top.at_ms < best) best = top.at_ms;
-      break;
-    }
-    std::pop_heap(lease_heap_.begin(), lease_heap_.end(), TimeMinCmp{});
-    lease_heap_.pop_back();
-  }
-
-  while (!terminal_heap_.empty()) {
-    const TimeEntry& top = terminal_heap_.front();
-    bool valid = IsValidRef(top.slot_id, top.gen) &&
-                 (slots_[top.slot_id].job.state == JobState::kCompleted ||
-                  slots_[top.slot_id].job.state == JobState::kCancelled) &&
-                 slots_[top.slot_id].job.TerminalExpireAtMs() == top.at_ms;
-    if (valid) {
-      if (top.at_ms != kNoExpirySentinel && top.at_ms < best) best = top.at_ms;
-      break;
-    }
-    std::pop_heap(terminal_heap_.begin(), terminal_heap_.end(), TimeMinCmp{});
-    terminal_heap_.pop_back();
-  }
-
-  while (!dedup_heap_.empty()) {
-    const DedupHeapEntry& top = dedup_heap_.front();
-    auto it = dedup_map_.find(top.key);
-    if (it != dedup_map_.end() && it->second.expire_at_ms == top.expire_at_ms && top.expire_at_ms > 0) {
-      if (top.expire_at_ms < best) best = top.expire_at_ms;
-      break;
-    }
-    std::pop_heap(dedup_heap_.begin(), dedup_heap_.end(), DedupMinCmp{});
-    dedup_heap_.pop_back();
-  }
-
+  if (const auto* entry = PeekDelay(kNoExpirySentinel)) best = entry->at_ms;
+  if (const auto* entry = PeekLease(kNoExpirySentinel)) best = std::min(best, entry->at_ms);
+  if (const auto* entry = PeekTerminal()) best = std::min(best, entry->at_ms);
+  if (const auto* entry = PeekDedup()) best = std::min(best, entry->expire_at_ms);
   return best;
 }
 
