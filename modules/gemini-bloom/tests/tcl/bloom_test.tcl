@@ -687,6 +687,55 @@ test_assert "All items survive scaling (no false negatives)" {
 
 puts "\n=== BF.SCANDUMP / BF.LOADCHUNK round-trip ==="
 
+test_assert "Filter creation respects option boundaries before touching the key" {
+  r DEL transfer_opts
+  foreach {cmd message} {
+    {BF.RESERVE transfer_opts 0.1 10 EXPANSION 0} {ERR expansion should be greater or equal to 1}
+    {BF.INSERT transfer_opts ERROR 0.1 ERROR} {ERR duplicate ERROR option}
+    {BF.INSERT transfer_opts NONSCALING EXPANSION 1 ITEMS x} {ERR NONSCALING and EXPANSION are mutually exclusive}
+    {CF.RESERVE transfer_opts 10 MAXITERATIONS 1 MAXITERATIONS} {ERR duplicate MAXITERATIONS option}
+    {CF.RESERVE transfer_opts 10 MAXEXPANSIONS 0} {ERR bad max expansions}
+    {CF.INSERTNX transfer_opts NOCREATE ITEMS x} {ERR key does not exist}
+  } {
+    if {![catch {r {*}$cmd} reply] || $reply ne $message} { error "$cmd returned $reply" }
+    if {[r EXISTS transfer_opts]} { error "$cmd created a key" }
+  }
+  r CF.RESERVE transfer_opts 100 EXPANSION 0
+  if {[r CF.INSERT transfer_opts NOCREATE ITEMS CAPACITY] ne "1"} { error "CF treated an item as an option" }
+  r DEL transfer_opts
+  if {[r BF.INSERT transfer_opts ITEMS EXPANSION] ne "1"} { error "BF treated an item as an option" }
+  r DEL transfer_opts
+}
+
+test_assert "BF and CF chunk cursors protect completed keys and discard broken partial loads" {
+  foreach kind {BF CF} {
+    r DEL transfer_src transfer_dst
+    r $kind.ADD transfer_src item
+    lassign [r $kind.SCANDUMP transfer_src 0] first header
+    lassign [r $kind.SCANDUMP transfer_src $first] second bytes
+    lassign [r $kind.SCANDUMP transfer_src $second] end empty
+    if {$first != 1 || $second != 2 || $end != 0 || $empty ne ""} { error "$kind unexpected cursor sequence" }
+    foreach {cursor payload expected} [list 3 $bytes "ERR cursor exceeds layer count" \
+                                           2 [string range $bytes 1 end] "ERR data length mismatch for layer"] {
+      r $kind.LOADCHUNK transfer_dst 1 $header
+      if {![catch {r $kind.SCANDUMP transfer_dst 0} msg] || $msg ne "ERR filter is being loaded"} {
+        error "$kind exposed a partial filter"
+      }
+      if {![catch {r $kind.LOADCHUNK transfer_dst $cursor $payload} msg] || $msg ne $expected} {
+        error "$kind bad chunk result $msg"
+      }
+      if {[r EXISTS transfer_dst]} { error "$kind retained a broken partial import" }
+    }
+    r $kind.LOADCHUNK transfer_dst $first $header
+    r $kind.LOADCHUNK transfer_dst $second $bytes
+    if {![catch {r $kind.LOADCHUNK transfer_dst $second $bytes} msg] || $msg ne "ERR received bad data"} {
+      error "$kind repeated a completed chunk"
+    }
+    if {[r $kind.EXISTS transfer_dst item] != 1} { error "$kind lost the completed filter" }
+    r DEL transfer_src transfer_dst
+  }
+}
+
 test_assert "SCANDUMP/LOADCHUNK preserves data" {
   r DEL dump_src dump_dst
   r BF.RESERVE dump_src 0.01 500
@@ -2167,6 +2216,23 @@ test_assert "Bloom data replicates to a replica" {
   set failed [catch {
     wait_replica_link $rep_fd
     finish_bloom_import sync_src sync_dst 0
+    # A failed LOADCHUNK must replicate DEL for an already replicated header.
+    foreach kind {BF CF} {
+      r DEL repl_transfer_src repl_transfer_dst
+      r $kind.ADD repl_transfer_src item
+      lassign [r $kind.SCANDUMP repl_transfer_src 0] cursor header
+      r $kind.LOADCHUNK repl_transfer_dst $cursor $header
+      if {[r WAIT 1 5000] < 1 || ![redis_command $rep_fd EXISTS repl_transfer_dst]} {
+        error "$kind replica did not receive the pending header"
+      }
+      if {![catch {r $kind.LOADCHUNK repl_transfer_dst 2 ""} msg] || $msg ne "ERR data length mismatch for layer"} {
+        error "$kind unexpected invalid chunk reply $msg"
+      }
+      if {[r WAIT 1 5000] < 1 || [redis_command $rep_fd EXISTS repl_transfer_dst]} {
+        error "$kind replica retained a broken partial import"
+      }
+    }
+    r DEL repl_transfer_src
     r DEL repl_test repl_cf repl_cms repl_topk repl_td
     r BF.RESERVE repl_test 0.01 200
     for {set i 0} {$i < 50} {incr i} {
