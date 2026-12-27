@@ -35,6 +35,17 @@ gemini_add_module(
   BENCH_LINKS_VALKEY_API
 )
 
+# Keep allocator failure injection isolated from the module and regular GTest library.
+if(TARGET json_test_binaries)
+  add_executable(json_boxing_test EXCLUDE_FROM_ALL tests/json_boxing_test.cc src/json_value.cc)
+  target_include_directories(json_boxing_test PRIVATE src)
+  target_link_libraries(json_boxing_test PRIVATE gemini_common_headers GTest::gtest_main)
+  target_compile_definitions(json_boxing_test PRIVATE GEMINI_TESTING GEMINI_ALLOC_BUDGET)
+  target_compile_options(json_boxing_test PRIVATE -Wall -Wextra -Wpedantic -fno-exceptions)
+  gemini_register_test(json_boxing_test)
+  add_dependencies(json_test_binaries json_boxing_test)
+endif()
+
 gemini_add_fuzzer(
   NAME json_parse_fuzzer
   CORPUS_DIR tests/fuzz/corpus/json_parse_fuzzer

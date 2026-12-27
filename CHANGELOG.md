@@ -6,6 +6,12 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### JSON numeric updates
+
+- Share validation, overflow checks and writes for JSON.NUMINCRBY and JSON.NUMMULTBY. Preserve integer precision,
+  one reply per JSONPath match and a single update per location. A non-finite result or failed array conversion leaves every
+  target unchanged.
+
 ### RateLimit rule options
 
 - Use the same option definitions for RL.CREATE, RL.RULE.SET and replication. Preserve per-algorithm

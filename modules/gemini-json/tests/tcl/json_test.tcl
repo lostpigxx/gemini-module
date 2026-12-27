@@ -2415,6 +2415,102 @@ test_assert "ARRINDEX compares floating needles exactly on compact and mixed int
   r DEL arr_exact
 }
 
+test_assert "Numeric writes retain ordered replies for repeated and non-numeric matches" {
+  foreach {command expected after} {
+    JSON.NUMINCRBY {[5,4,null,4]} {[4,"s",5]}
+    JSON.NUMMULTBY {[6,4,null,4]} {[4,"s",6]}
+  } {
+    r JSON.SET num_targets $ {[2,"s",3]}
+    set reply [r $command num_targets {$[2,0,1,0]} 2]
+    set got [r JSON.GET num_targets]
+    if {$reply ne $expected || $got ne $after} { error "$command returned $reply with document $got" }
+    if {[r $command num_targets {$.missing} 2] ne {[]} || [r $command num_targets {$[1]} 2] ne {[null]}} {
+      error "$command omitted a non-number or returned a result for a missing path"
+    }
+    if {![catch {r $command num_targets .missing 2} err] || $err ne "ERR path does not exist or is not a number"} {
+      error "$command returned an unexpected legacy path result: $err"
+    }
+    if {![catch {r $command num_targets .missing null} err] || $err ne "ERR value must be a number"} {
+      error "$command validated the target before the operand: $err"
+    }
+    if {[r JSON.GET num_targets] ne $after} { error "$command changed an unmatched document" }
+  }
+  r DEL num_targets
+}
+
+test_assert "Numeric writes preflight overflow before editing a compact array or notifying WATCH" {
+  set wfd [TestServerClient $port]
+  set failed [catch {
+    foreach {command operand} {JSON.NUMINCRBY 1e308 JSON.NUMMULTBY 10} {
+      r JSON.SET num_overflow $ {[1.5,1e308,2.5]}
+      set doc [r JSON.GET num_overflow]
+      set mem [r JSON.DEBUG MEMORY num_overflow]
+      redis_command $wfd WATCH num_overflow
+      if {![catch {r $command num_overflow {$[0,2,0,1]} $operand} err] ||
+          $err ne "ERR result is not a finite number"} {
+        error "$command missed a late overflow: $err"
+      }
+      redis_command $wfd MULTI
+      redis_command $wfd JSON.GET num_overflow
+      if {[redis_command $wfd EXEC] ne [list $doc] || [r JSON.DEBUG MEMORY num_overflow] != $mem} {
+        error "$command changed the value, compact storage or WATCH on overflow"
+      }
+    }
+  } msg]
+  catch {close $wfd}
+  r DEL num_overflow
+  if {$failed} { error $msg }
+}
+
+test_assert "Numeric writes agree on signed, unsigned and floating results across path modes" {
+  foreach {command value operand expected type} {
+    JSON.NUMINCRBY 9223372036854775807 1 9223372036854775808 integer
+    JSON.NUMMULTBY -9223372036854775808 -1 9223372036854775808 integer
+    JSON.NUMINCRBY 18446744073709551615 -9223372036854775808 9223372036854775807 integer
+    JSON.NUMMULTBY 9223372036854775808 -1 -9223372036854775808 integer
+    JSON.NUMINCRBY 2 0.5 2.5 number
+    JSON.NUMMULTBY 5 0.5 2.5 number
+  } {
+    r JSON.SET num_scalar $ $value
+    r JSON.SET num_vector $ [format {[%s,%s]} $value $value]
+    set single [r $command num_scalar . $operand]
+    set both [r $command num_vector {$[*]} $operand]
+    set pair [format {[%s,%s]} $expected $expected]
+    if {$single ne $expected || [r JSON.GET num_scalar] ne $expected || [r JSON.TYPE num_scalar .] ne $type ||
+        $both ne $pair || [r JSON.GET num_vector] ne $pair || [r JSON.TYPE num_vector {$[*]}] ne [list $type $type]} {
+      error "$command $value $operand returned $single and $both"
+    }
+  }
+  r DEL num_scalar num_vector
+}
+
+test_assert "Numeric writes update all compact arrays once per slot" {
+  foreach {command expected after} {
+    JSON.NUMINCRBY {[6,5,6,8.5,7.5,8.5]} {[[5,6],[7.5,8.5,5.5]]}
+    JSON.NUMMULTBY {[9,6,9,16.5,13.5,16.5]} {[[6,9],[13.5,16.5,5.5]]}
+  } {
+    r JSON.SET num_arrays $ {[[2,3],[4.5,5.5,5.5]]}
+    set reply [r $command num_arrays {$[*][1,0,1]} 3]
+    set got [r JSON.GET num_arrays]
+    if {$reply ne $expected || $got ne $after} { error "$command returned $reply with document $got" }
+  }
+  r DEL num_arrays
+}
+
+test_assert "Numeric updates preserve distinct slots across many repeated array targets" {
+  set doc [format {[%s]} [join [lrepeat 12 {[3,3]}] ,]]
+  set expected [format {[%s]} [join [lrepeat 36 6] ,]]
+  foreach {command operand} {JSON.NUMINCRBY 3 JSON.NUMMULTBY 2} {
+    r JSON.SET num_many $ $doc
+    set reply [r $command num_many {$[*][0,1,0]} $operand]
+    set got [r JSON.GET num_many]
+    if {$reply ne $expected || $got ne [string map {3 6} $doc]} {
+      error "$command returned $reply with document $got"
+    }
+  }
+  r DEL num_many
+}
+
 # Cleanup & Summary
 # ============================================================
 
