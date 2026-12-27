@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Queue dead-letter replay
+
+- Parse `Q.DLQ.REPLAY` selectors once and replicate the same ID order, count, policy and timing.
+  Keyword-named jobs keep their literal IDs through replication and AOF recovery.
+
 ### Queue enqueue decisions
 
 - Resolve job IDs and dependencies before eviction. New and replayed jobs share parent links and

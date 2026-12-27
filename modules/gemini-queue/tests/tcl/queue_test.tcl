@@ -364,6 +364,72 @@ test_assert "Q.NACK, Q.RENEW, Q.DLQ.LIST, Q.DLQ.REPLAY, Q.DLQ.PURGE" {
   assert_eq [llength [redis_command $fd Q.DLQ.LIST q_dlq]] 0 "dlq empty"
 }
 
+test_assert "Q.DLQ.REPLAY validates tokens before selector conflicts and key type" {
+  redis_command $fd SET q_replay_wrong text
+  foreach {args expected} {
+    {ID}                              {ERR missing ID value}
+    {COUNT}                           {ERR invalid COUNT}
+    {COUNT 0}                         {ERR invalid COUNT}
+    {COUNT 100001}                    {ERR invalid COUNT}
+    {DELAY}                           {ERR invalid DELAY}
+    {NOW 9223372036854775808}         {ERR invalid NOW}
+    {COUNT 1 ID x ID}                 {ERR missing ID value}
+    {ID x COUNT 1 DELAY -1}           {ERR invalid DELAY}
+    {ID x COUNT 1 NOW}                {ERR invalid NOW}
+    {ID x COUNT 1 unknown}            {ERR syntax error in Q.DLQ.REPLAY}
+    {ID x COUNT 1}                    {ERR ID and COUNT are mutually exclusive}
+    {COUNT 1 ID count}                {ERR ID and COUNT are mutually exclusive}
+  } {
+    assert_true {[catch {redis_command $fd Q.DLQ.REPLAY q_replay_wrong {*}$args} msg]} $args
+    assert_eq $msg $expected $args
+  }
+  assert_true {[catch {redis_command $fd Q.DLQ.REPLAY q_replay_wrong COUNT 100000} msg] &&
+               [string match "WRONGTYPE*" $msg]} "valid selector reaches key lookup"
+  assert_eq [redis_command $fd Q.DLQ.REPLAY q_replay_missing ID "" NOW -1] 0
+  assert_eq [redis_command $fd EXISTS q_replay_missing] 0
+  redis_command $fd DEL q_replay_wrong
+}
+
+test_assert "Q.DLQ.REPLAY distinguishes literal IDs, options and actual writes" {
+  set t 4000000000000
+  set key q_replay_options
+  set binary "x\x00y"
+  redis_command $fd Q.ENQUEUE $key root ID root NOW $t
+  foreach id [list z a b c force count delay now ID $binary] {
+    redis_command $fd Q.ENQUEUE $key child ID $id DEPENDS_ON 1 root NOW $t
+  }
+  redis_command $fd Q.CANCEL $key root NOW $t
+  set other [redis_connect 127.0.0.1 $port]
+  redis_command $fd WATCH $key
+  assert_eq [redis_command $other Q.DLQ.REPLAY $key ID z force NOW $t] 0 "force is a literal ID"
+  redis_command $fd MULTI
+  redis_command $fd PING
+  assert_eq [redis_command $fd EXEC] PONG "blocked parents do not invalidate WATCH"
+
+  redis_command $fd WATCH $key
+  assert_eq [redis_command $other Q.DLQ.REPLAY $key ID count force $binary $binary ID delay ID now ID ID \
+    DELAY 0 FORCE delay 7 NOW 0 now $t] 6 "FORCE after DELAY is an option"
+  redis_command $fd MULTI
+  redis_command $fd PING
+  assert_eq [redis_command $fd EXEC] "(nil)" "replay invalidates WATCH"
+  close $other
+  foreach id [list count force $binary delay now ID] {
+    set job [redis_command $fd Q.GET $key $id]
+    assert_eq [kv_get $job state] DELAYED
+    assert_eq [kv_get $job visible_at_ms] [expr {$t+7}]
+  }
+  assert_eq [redis_command $fd Q.DLQ.REPLAY $key FORCE COUNT 100000 count 1 NOW $t] 1
+  assert_eq [kv_get [redis_command $fd Q.GET $key z] state] READY "COUNT follows DLQ order"
+  assert_eq [redis_command $fd Q.DLQ.REPLAY $key FORCE NOW $t] 1 "default count"
+  assert_eq [redis_command $fd Q.DLQ.REPLAY $key FORCE ID c b c NOW $t] 2
+  set jobs [redis_command $fd Q.DEQUEUE $key COUNT 4 NOW $t]
+  assert_eq [llength $jobs] 4
+  foreach job $jobs expected {z a c b} {
+    assert_eq [kv_get $job id] $expected "COUNT follows DLQ order, ID follows request order"
+  }
+  redis_command $fd DEL $key
+}
+
 # 5. Deduplication + PAUSE/RESUME + CANCEL
 test_assert "Deduplication, PAUSE/RESUME, and CANCEL" {
   set t0 $base_now
