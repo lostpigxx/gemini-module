@@ -1,6 +1,5 @@
 """Length-delimited RESP replies used by the integration and soak clients."""
 import socket
-import time
 
 
 class RespError(Exception):
@@ -105,12 +104,21 @@ class RespClient:
         return self._read_reply()
 
 
+def _server_time_ms(client):
+    reply = client.cmd("TIME")
+    if (not isinstance(reply, list) or len(reply) != 2 or
+            not all(isinstance(v, str) and v.isascii() and v.isdigit() for v in reply) or
+            int(reply[1]) >= 1_000_000):
+        raise AssertionError(f"Invalid TIME reply: {reply!r}")
+    return int(reply[0]) * 1000 + int(reply[1]) // 1000
+
+
 def renew_lease(client, command, *args, ttl_ms):
-    # The foreground fixture shares the worker's wall clock. The engine
-    # returns the absolute deadline, not a success flag or relative TTL.
-    issued = time.time_ns() // 1_000_000
+    # Bracket the implicit server timestamp on the same connection. The client's
+    # wall clock can cross a millisecond boundary at a different instant.
+    issued = _server_time_ms(client)
     expires = client.cmd(command, *args, "TTL", str(ttl_ms))
-    received = time.time_ns() // 1_000_000
+    received = _server_time_ms(client)
     if type(expires) is not int or not issued + ttl_ms <= expires <= received + ttl_ms:
         raise AssertionError(f"{command} expiry {expires!r} outside [{issued + ttl_ms}, {received + ttl_ms}]")
     return expires

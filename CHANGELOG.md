@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Queue and RateLimit renewal checks
+
+- Check renewal deadlines against Valkey time on the same connection to avoid false failures at client clock
+  boundaries. Keep the exact TTL bounds and the implicit server timestamp for both commands.
+
 ### Bloom T-Digest persistence
 
 - Share centroid validation and sketch restoration between RDB and TDIGEST.LOADCHUNK. Keep both formats unchanged
