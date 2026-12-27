@@ -197,6 +197,72 @@ test_assert "Basic Q.ENQUEUE + Q.DEQUEUE + Q.ACK + Q.GET + Q.INFO" {
   assert_eq [kv_get $info active] 0 "active count"
 }
 
+test_assert "Q.ENQUEUE repeated options, counted keyword IDs and zero defaults" {
+  foreach parent {NOW MAX} {
+    redis_command $fd Q.ENQUEUE q_options p ID $parent
+  }
+  set job [redis_command $fd Q.ENQUEUE q_options x id initial ID final priority 2147483647 PRIORITY -2147483648 \
+    MAX_ATTEMPTS 1000000 backoff fixed 4 max 11 BACKOFF exp 7 LEASE_TTL 1 LEASE_TTL 0 \
+    DEPENDS_ON 1 NOW depends_on 2 MAX NOW DEPENDS_ON 0 ON_DEP_FAIL fail on_dep_fail ignore \
+    DEDUP_TTL 10 DEDUP_KEY dk DEDUP_TTL 0 DELAY 3 KEEP_COMPLETED 0 NOW 7 NOW 0]
+  assert_eq [kv_get $job id] final
+  set snapshot [redis_command $fd Q.GET q_options final]
+  foreach {field expected} {
+    state PENDING priority -2147483648 max_attempts 1000000 backoff_type EXP backoff_base_ms 7
+    backoff_max_ms 11 lease_ttl_ms 30000 deps {NOW MAX} pending_deps 2 on_dep_fail IGNORE
+    created_at_ms 0 delay_ms 3 dedup_key dk
+  } {
+    assert_eq [kv_get $snapshot $field] $expected $field
+  }
+  set before [redis_command $fd DEBUG DIGEST-VALUE q_options]
+  set dup [redis_command $fd Q.ENQUEUE q_options x DEDUP_KEY dk ID final DEPENDS_ON 1 missing NOW 101]
+  assert_eq [kv_get $dup duplicate] 1 "dedup precedes ID and parent checks"
+  assert_eq [redis_command $fd DEBUG DIGEST-VALUE q_options] $before "dedup is not a write"
+  redis_command $fd DEL q_options
+}
+
+test_assert "Q.ENQUEUE error priority, truncation and rollback" {
+  redis_command $fd Q.ENQUEUE q_existing root ID root
+  set before [redis_command $fd DEBUG DIGEST-VALUE q_existing]
+  foreach {options expected} {
+    {ID}                                {ERR syntax error: missing ID value}
+    {ID {} ID good}                     {ERR ID cannot be empty}
+    {PRIORITY 2147483648}               {ERR invalid PRIORITY}
+    {PRIORITY -2147483649}              {ERR invalid PRIORITY}
+    {DELAY -1 NOW bad}                  {ERR invalid DELAY}
+    {MAX_ATTEMPTS 0}                    {ERR invalid MAX_ATTEMPTS}
+    {MAX_ATTEMPTS 1000001}              {ERR invalid MAX_ATTEMPTS}
+    {BACKOFF bad}                       {ERR syntax error: BACKOFF requires type and base}
+    {BACKOFF bad -1}                    {ERR invalid BACKOFF type}
+    {BACKOFF FIXED -1}                  {ERR invalid BACKOFF base_ms}
+    {BACKOFF EXP 4 MAX}                 {ERR invalid BACKOFF MAX}
+    {BACKOFF NONE 0 MAX -1}             {ERR invalid BACKOFF MAX}
+    {LEASE_TTL -1}                      {ERR invalid LEASE_TTL}
+    {DEDUP_KEY}                         {ERR syntax error: missing DEDUP_KEY value}
+    {DEDUP_KEY {}}                      {ERR DEDUP_KEY cannot be empty}
+    {DEDUP_TTL -1}                      {ERR invalid DEDUP_TTL}
+    {DEDUP_TTL 1}                       {ERR DEDUP_TTL requires DEDUP_KEY}
+    {DEDUP_TTL 1 bad}                   {ERR syntax error in Q.ENQUEUE}
+    {DEPENDS_ON 2 NOW}                  {ERR invalid DEPENDS_ON count}
+    {ON_DEP_FAIL}                       {ERR missing ON_DEP_FAIL value}
+    {ON_DEP_FAIL bad}                   {ERR invalid ON_DEP_FAIL policy}
+    {KEEP_COMPLETED 2}                  {ERR invalid KEEP_COMPLETED (expected 0 or 1)}
+    {EVICT_TERMINALS 10000001}          {ERR invalid EVICT_TERMINALS}
+    {NOW}                               {ERR invalid NOW}
+    {ID self DEPENDS_ON 1 self}         {QDEPCYCLE dependency cycle detected}
+    {DEPENDS_ON 1 missing}              {QDEPNOTFOUND dependency job not found}
+  } {
+    foreach key {q_empty q_existing} {
+      assert_true {[catch {redis_command $fd Q.ENQUEUE $key p {*}$options} msg]} "$options rejected"
+      assert_eq $msg $expected "$options on $key"
+    }
+  }
+  assert_eq [redis_command $fd EXISTS q_empty] 0 "no orphan on failure"
+  assert_eq [redis_command $fd DEBUG DIGEST-VALUE q_existing] $before "failed command leaves state intact"
+  assert_eq [kv_get [redis_command $fd Q.ENQUEUE q_existing p DEDUP_TTL 0] id] j1 "no auto ID consumed"
+  redis_command $fd DEL q_existing
+}
+
 # 2. Priority + FIFO tie-breaking + batch COUNT
 test_assert "Priority ordering and FIFO tie-break" {
   redis_command $fd Q.ENQUEUE q_prio p_low1 ID low1 PRIORITY 1
@@ -1144,8 +1210,9 @@ test_assert "Issue #108 WATCH ignores no-ops and expired leases, and observes re
   redis_command $other Q.TICK q_watch
   assert_eq [watched_exec $fd] PONG "missing queue"
   set t 4000000000000
-  redis_command $fd Q.ENQUEUE q_watch payload ID j KEEP_COMPLETED 0 NOW $t
+  redis_command $fd Q.ENQUEUE q_watch payload ID j DEDUP_KEY dk KEEP_COMPLETED 0 NOW $t
   redis_command $fd WATCH q_watch
+  assert_eq [kv_get [redis_command $other Q.ENQUEUE q_watch dup DEDUP_KEY dk NOW $t] duplicate] 1
   redis_command $other Q.RESUME q_watch
   redis_command $other Q.DLQ.PURGE q_watch
   redis_command $other Q.TICK q_watch NOW $t

@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Queue enqueue options
+
+- Separate Q.ENQUEUE option parsing from queue updates and deterministic replication. Preserve repeated
+  options, dependency order, deduplication, error precedence and the primary's effective lease duration.
+
 ### JSON numeric updates
 
 - Share validation, overflow checks and writes for JSON.NUMINCRBY and JSON.NUMMULTBY. Preserve integer precision,

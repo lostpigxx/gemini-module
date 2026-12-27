@@ -91,6 +91,10 @@ struct ScopedRepArgs {
     owned.push_back(rs);
     args.push_back(rs);
   }
+  void AddIntOption(const char* name, int64_t value) {
+    AddCStr(name);
+    AddI64(value);
+  }
 };
 
 void ReplyKVStr(ValkeyModuleCtx* ctx, const char* k, std::string_view v) {
@@ -404,6 +408,187 @@ int DequeueReplyCb(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*ar
 
 // ── Command implementations ───────────────────────────────────────────────
 
+// The caller owns this request and discards it on any parsing error. Do not
+// open the queue or resolve the clock until all options have been checked.
+struct EnqueueRequest {
+  EnqueueOpts opts;
+  bool has_now = false;
+  int64_t explicit_now = 0;
+  bool force_evict_terminals = false;
+  uint32_t evict_max_completed = 0;
+};
+
+// A null argument represents a missing value. Check the signed input before
+// narrowing to a priority, an unsigned count or a boolean.
+template <typename T>
+bool ParseOptionInteger(ValkeyModuleString* arg, T& out, int64_t min = 0, int64_t max = std::numeric_limits<T>::max()) {
+  int64_t value = 0;
+  if (!arg || !ParseI64(arg, &value) || value < min || value > max) return false;
+  out = static_cast<T>(value);
+  return true;
+}
+
+bool ParseMaxCompleted(ValkeyModuleString** argv, int argc, int pos, uint32_t* out) {
+  return pos + 1 < argc && ParseOptionInteger(argv[pos + 1], *out, 0, 10000000);
+}
+
+const char* ParseEnqueueName(ValkeyModuleString* arg, std::string& out, const char* missing, const char* empty) {
+  if (!arg) return missing;
+  out = ArgView(arg);
+  return out.empty() ? empty : nullptr;
+}
+
+const char* ParseDepPolicy(ValkeyModuleString* arg, OnDepFail& policy) {
+  if (!arg) return "ERR missing ON_DEP_FAIL value";
+  const auto value = ArgView(arg);
+  if (EqIgnoreCase(value, "FAIL")) {
+    policy = OnDepFail::kFail;
+  } else if (EqIgnoreCase(value, "IGNORE")) {
+    policy = OnDepFail::kIgnore;
+  } else {
+    return "ERR invalid ON_DEP_FAIL policy";
+  }
+  return nullptr;
+}
+
+// BACKOFF owns only an immediately following MAX. A repeated BACKOFF
+// without MAX keeps the previous ceiling.
+const char* ParseBackoff(ValkeyModuleString** argv, int argc, int& pos, EnqueueOpts& opts) {
+  if (argc - pos < 3) return "ERR syntax error: BACKOFF requires type and base";
+  const auto type = ArgView(argv[pos + 1]);
+  if (EqIgnoreCase(type, "FIXED")) {
+    opts.backoff_type = BackoffType::kFixed;
+  } else if (EqIgnoreCase(type, "EXP")) {
+    opts.backoff_type = BackoffType::kExp;
+  } else if (EqIgnoreCase(type, "NONE")) {
+    opts.backoff_type = BackoffType::kNone;
+  } else {
+    return "ERR invalid BACKOFF type";
+  }
+  if (!ParseOptionInteger(argv[pos + 2], opts.backoff_base_ms)) return "ERR invalid BACKOFF base_ms";
+  pos += 3;
+  if (pos < argc && EqIgnoreCase(ArgView(argv[pos]), "MAX")) {
+    if (pos + 1 >= argc || !ParseOptionInteger(argv[pos + 1], opts.backoff_max_ms)) return "ERR invalid BACKOFF MAX";
+    pos += 2;
+  }
+  return nullptr;
+}
+
+// Counted IDs may themselves be keywords. Repeated lists append in order;
+// the engine validates and deduplicates them only after checking DEDUP_KEY.
+const char* ParseDependencies(ValkeyModuleString** argv, int argc, int& pos, EnqueueOpts& opts) {
+  int count = 0;
+  if (pos + 1 >= argc || !ParseOptionInteger(argv[pos + 1], count, 0, argc - pos - 2)) {
+    return "ERR invalid DEPENDS_ON count";
+  }
+  pos += 2;
+  for (int i = 0; i < count; ++i) opts.depends_on.emplace_back(ArgView(argv[pos++]));
+  return nullptr;
+}
+
+const char* ParseEnqueuePair(std::string_view kw, ValkeyModuleString** argv, int argc, int pos, EnqueueRequest& req) {
+  auto& opts = req.opts;
+  auto* value = pos + 1 < argc ? argv[pos + 1] : nullptr;
+  if (EqIgnoreCase(kw, "ID")) {
+    return ParseEnqueueName(value, opts.job_id, "ERR syntax error: missing ID value", "ERR ID cannot be empty");
+  }
+  if (EqIgnoreCase(kw, "PRIORITY")) {
+    return ParseOptionInteger(value, opts.priority, std::numeric_limits<int32_t>::min()) ? nullptr
+                                                                                         : "ERR invalid PRIORITY";
+  }
+  if (EqIgnoreCase(kw, "DELAY")) {
+    return ParseOptionInteger(value, opts.delay_ms) ? nullptr : "ERR invalid DELAY";
+  }
+  if (EqIgnoreCase(kw, "MAX_ATTEMPTS")) {
+    return ParseOptionInteger(value, opts.max_attempts, 1, 1000000) ? nullptr : "ERR invalid MAX_ATTEMPTS";
+  }
+  if (EqIgnoreCase(kw, "LEASE_TTL")) {
+    return ParseOptionInteger(value, opts.lease_ttl_ms) ? nullptr : "ERR invalid LEASE_TTL";
+  }
+  if (EqIgnoreCase(kw, "DEDUP_KEY")) {
+    return ParseEnqueueName(value, opts.dedup_key, "ERR syntax error: missing DEDUP_KEY value",
+                            "ERR DEDUP_KEY cannot be empty");
+  }
+  if (EqIgnoreCase(kw, "DEDUP_TTL")) {
+    return ParseOptionInteger(value, opts.dedup_ttl_ms) ? nullptr : "ERR invalid DEDUP_TTL";
+  }
+  if (EqIgnoreCase(kw, "ON_DEP_FAIL")) return ParseDepPolicy(value, opts.on_dep_fail);
+  if (EqIgnoreCase(kw, "KEEP_COMPLETED")) {
+    return ParseOptionInteger(value, opts.keep_completed) ? nullptr : "ERR invalid KEEP_COMPLETED (expected 0 or 1)";
+  }
+  if (EqIgnoreCase(kw, "EVICT_TERMINALS")) {
+    req.force_evict_terminals = ParseMaxCompleted(argv, argc, pos, &req.evict_max_completed);
+    return req.force_evict_terminals ? nullptr : "ERR invalid EVICT_TERMINALS";
+  }
+  if (EqIgnoreCase(kw, "NOW")) {
+    req.has_now = value && ParseI64(value, &req.explicit_now);
+    return req.has_now ? nullptr : "ERR invalid NOW";
+  }
+  return "ERR syntax error in Q.ENQUEUE";
+}
+
+const char* ParseEnqueue(ValkeyModuleString** argv, int argc, EnqueueRequest& req) {
+  req.opts.payload = ArgView(argv[2]);
+  int pos = 3;
+  while (pos < argc) {
+    const auto kw = ArgView(argv[pos]);
+    if (EqIgnoreCase(kw, "BACKOFF")) {
+      if (const char* err = ParseBackoff(argv, argc, pos, req.opts)) return err;
+    } else if (EqIgnoreCase(kw, "DEPENDS_ON")) {
+      if (const char* err = ParseDependencies(argv, argc, pos, req.opts)) return err;
+    } else {
+      if (const char* err = ParseEnqueuePair(kw, argv, argc, pos, req)) return err;
+      pos += 2;
+    }
+  }
+  if (req.opts.dedup_ttl_ms > 0 && req.opts.dedup_key.empty()) return "ERR DEDUP_TTL requires DEDUP_KEY";
+  return nullptr;
+}
+
+// Borrow the key and payload. ScopedRepArgs owns all normalized arguments.
+// Replay regenerates automatic IDs, uses the primary's lease TTL and clock,
+// and evicts terminals only when the original enqueue actually evicted them.
+void ReplicateEnqueue(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, const EnqueueOpts& opts, int64_t now_ms,
+                      const EnqueueResult& res, const QueueLimits& limits) {
+  ScopedRepArgs rep(ctx);
+  rep.args.reserve(16 + opts.depends_on.size());
+  rep.owned.reserve(16 + opts.depends_on.size());
+  rep.AddRef(argv[1]);
+  rep.AddRef(argv[2]);
+  if (!opts.job_id.empty()) {
+    rep.AddCStr("ID");
+    rep.AddStr(opts.job_id);
+  }
+  if (opts.priority != 0) rep.AddIntOption("PRIORITY", opts.priority);
+  if (opts.delay_ms > 0) rep.AddIntOption("DELAY", opts.delay_ms);
+  if (opts.max_attempts != kDefaultMaxAttempts) rep.AddIntOption("MAX_ATTEMPTS", opts.max_attempts);
+  if (opts.backoff_type != BackoffType::kNone) {
+    rep.AddCStr("BACKOFF");
+    rep.AddCStr(BackoffTypeName(opts.backoff_type));
+    rep.AddI64(opts.backoff_base_ms);
+    if (opts.backoff_max_ms != kDefaultBackoffMaxMs) rep.AddIntOption("MAX", opts.backoff_max_ms);
+  }
+  if (opts.lease_ttl_ms > 0) rep.AddIntOption("LEASE_TTL", opts.lease_ttl_ms);
+  if (!opts.dedup_key.empty()) {
+    rep.AddCStr("DEDUP_KEY");
+    rep.AddStr(opts.dedup_key);
+    if (opts.dedup_ttl_ms > 0) rep.AddIntOption("DEDUP_TTL", opts.dedup_ttl_ms);
+  }
+  if (!opts.depends_on.empty()) {
+    rep.AddIntOption("DEPENDS_ON", static_cast<int64_t>(opts.depends_on.size()));
+    for (const auto& dep : opts.depends_on) rep.AddStr(dep);
+    if (opts.on_dep_fail != OnDepFail::kFail) {
+      rep.AddCStr("ON_DEP_FAIL");
+      rep.AddCStr(OnDepFailName(opts.on_dep_fail));
+    }
+  }
+  if (!opts.keep_completed) rep.AddIntOption("KEEP_COMPLETED", 0);
+  if (res.evicted_terminals > 0) rep.AddIntOption("EVICT_TERMINALS", limits.max_completed);
+  rep.AddIntOption("NOW", now_ms);
+  ValkeyModule_SignalModifiedKey(ctx, argv[1]);
+  ValkeyModule_Replicate(ctx, "Q.ENQUEUE", "v", rep.args.data(), rep.args.size());
+}
+
 // Q.ENQUEUE key payload [ID id] [PRIORITY p] [DELAY ms] [MAX_ATTEMPTS n]
 //   [BACKOFF FIXED|EXP base_ms [MAX max_ms]] [LEASE_TTL ms]
 //   [DEDUP_KEY dk] [DEDUP_TTL ms] [DEPENDS_ON count id1 ... [ON_DEP_FAIL FAIL|IGNORE]]
@@ -411,149 +596,20 @@ int DequeueReplyCb(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*ar
 int CmdEnqueue(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc < 3) return ValkeyModule_WrongArity(ctx);
 
-  EnqueueOpts opts;
-  opts.payload = std::string(ArgView(argv[2]));
-  bool has_now = false;
-  int64_t explicit_now = 0;
-  bool force_evict_terminals = false;
-  uint32_t evict_max_completed = 0;
+  EnqueueRequest req;
+  if (const char* err = ParseEnqueue(argv, argc, req)) return ValkeyModule_ReplyWithError(ctx, err);
 
-  int pos = 3;
-  while (pos < argc) {
-    std::string_view kw = ArgView(argv[pos]);
-    if (EqIgnoreCase(kw, "ID")) {
-      if (pos + 1 >= argc) return ValkeyModule_ReplyWithError(ctx, "ERR syntax error: missing ID value");
-      opts.job_id = std::string(ArgView(argv[pos + 1]));
-      if (opts.job_id.empty()) return ValkeyModule_ReplyWithError(ctx, "ERR ID cannot be empty");
-      pos += 2;
-    } else if (EqIgnoreCase(kw, "PRIORITY")) {
-      int64_t v = 0;
-      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &v) || v < std::numeric_limits<int32_t>::min() ||
-          v > std::numeric_limits<int32_t>::max()) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid PRIORITY");
-      }
-      opts.priority = static_cast<int32_t>(v);
-      pos += 2;
-    } else if (EqIgnoreCase(kw, "DELAY")) {
-      int64_t v = 0;
-      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &v) || v < 0) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid DELAY");
-      }
-      opts.delay_ms = v;
-      pos += 2;
-    } else if (EqIgnoreCase(kw, "MAX_ATTEMPTS")) {
-      int64_t v = 0;
-      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &v) || v < 1 || v > 1000000) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid MAX_ATTEMPTS");
-      }
-      opts.max_attempts = static_cast<uint32_t>(v);
-      pos += 2;
-    } else if (EqIgnoreCase(kw, "BACKOFF")) {
-      if (pos + 2 >= argc) return ValkeyModule_ReplyWithError(ctx, "ERR syntax error: BACKOFF requires type and base");
-      std::string_view bt = ArgView(argv[pos + 1]);
-      if (EqIgnoreCase(bt, "FIXED")) {
-        opts.backoff_type = BackoffType::kFixed;
-      } else if (EqIgnoreCase(bt, "EXP")) {
-        opts.backoff_type = BackoffType::kExp;
-      } else if (EqIgnoreCase(bt, "NONE")) {
-        opts.backoff_type = BackoffType::kNone;
-      } else {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid BACKOFF type");
-      }
-      int64_t base = 0;
-      if (!ParseI64(argv[pos + 2], &base) || base < 0) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid BACKOFF base_ms");
-      }
-      opts.backoff_base_ms = base;
-      pos += 3;
-      if (pos < argc && EqIgnoreCase(ArgView(argv[pos]), "MAX")) {
-        int64_t mx = 0;
-        if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &mx) || mx < 0) {
-          return ValkeyModule_ReplyWithError(ctx, "ERR invalid BACKOFF MAX");
-        }
-        opts.backoff_max_ms = mx;
-        pos += 2;
-      }
-    } else if (EqIgnoreCase(kw, "LEASE_TTL")) {
-      int64_t v = 0;
-      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &v) || v < 0) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid LEASE_TTL");
-      }
-      opts.lease_ttl_ms = v;
-      pos += 2;
-    } else if (EqIgnoreCase(kw, "DEDUP_KEY")) {
-      if (pos + 1 >= argc) return ValkeyModule_ReplyWithError(ctx, "ERR syntax error: missing DEDUP_KEY value");
-      opts.dedup_key = std::string(ArgView(argv[pos + 1]));
-      if (opts.dedup_key.empty()) return ValkeyModule_ReplyWithError(ctx, "ERR DEDUP_KEY cannot be empty");
-      pos += 2;
-    } else if (EqIgnoreCase(kw, "DEDUP_TTL")) {
-      int64_t ttl = 0;
-      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &ttl) || ttl < 0) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid DEDUP_TTL");
-      }
-      opts.dedup_ttl_ms = ttl;
-      pos += 2;
-    } else if (EqIgnoreCase(kw, "DEPENDS_ON")) {
-      int64_t cnt = 0;
-      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &cnt) || cnt < 0 ||
-          cnt > static_cast<int64_t>(argc - pos - 2)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid DEPENDS_ON count");
-      }
-      pos += 2;
-      for (int64_t i = 0; i < cnt; ++i) {
-        opts.depends_on.emplace_back(ArgView(argv[pos++]));
-      }
-    } else if (EqIgnoreCase(kw, "ON_DEP_FAIL")) {
-      if (pos + 1 >= argc) return ValkeyModule_ReplyWithError(ctx, "ERR missing ON_DEP_FAIL value");
-      std::string_view pol = ArgView(argv[pos + 1]);
-      if (EqIgnoreCase(pol, "FAIL")) {
-        opts.on_dep_fail = OnDepFail::kFail;
-      } else if (EqIgnoreCase(pol, "IGNORE")) {
-        opts.on_dep_fail = OnDepFail::kIgnore;
-      } else {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid ON_DEP_FAIL policy");
-      }
-      pos += 2;
-    } else if (EqIgnoreCase(kw, "KEEP_COMPLETED")) {
-      int64_t v = 0;
-      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &v) || (v != 0 && v != 1)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid KEEP_COMPLETED (expected 0 or 1)");
-      }
-      opts.keep_completed = (v != 0);
-      pos += 2;
-    } else if (EqIgnoreCase(kw, "EVICT_TERMINALS")) {
-      int64_t v = 0;
-      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &v) || v < 0 || v > 10000000) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid EVICT_TERMINALS");
-      }
-      force_evict_terminals = true;
-      evict_max_completed = static_cast<uint32_t>(v);
-      pos += 2;
-    } else if (EqIgnoreCase(kw, "NOW")) {
-      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &explicit_now)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid NOW");
-      }
-      has_now = true;
-      pos += 2;
-    } else {
-      return ValkeyModule_ReplyWithError(ctx, "ERR syntax error in Q.ENQUEUE");
-    }
-  }
-
-  if (opts.dedup_ttl_ms > 0 && opts.dedup_key.empty()) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR DEDUP_TTL requires DEDUP_KEY");
-  }
-
+  auto& opts = req.opts;
   QueueLimits limits = SnapshotEffectiveLimits(ctx);
-  if (force_evict_terminals) {
-    limits.max_completed = evict_max_completed;
+  if (req.force_evict_terminals) {
+    limits.max_completed = req.evict_max_completed;
   }
   // Resolve effective default lease TTL at enqueue time so replicas with different default-lease-ttl-ms stay identical
   if (opts.lease_ttl_ms == 0) {
     opts.lease_ttl_ms = limits.default_lease_ttl_ms;
   }
 
-  int64_t now_ms = ResolveNow(has_now, explicit_now);
+  int64_t now_ms = ResolveNow(req.has_now, req.explicit_now);
   ValkeyModuleKey* key = nullptr;
   bool wrong_type = false;
   bool created = false;
@@ -567,10 +623,10 @@ int CmdEnqueue(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     return ValkeyModule_ReplyWithError(ctx, "ERR out of memory");
   }
 
-  EnqueueResult res = q->Enqueue(opts, now_ms, limits, force_evict_terminals);
+  EnqueueResult res = q->Enqueue(opts, now_ms, limits, req.force_evict_terminals);
   bool paused = q->IsPaused();
   if (res.err == QErr::kOk) {
-    SyncTracker(ctx, argv[1], *q, has_now, now_ms);
+    SyncTracker(ctx, argv[1], *q, req.has_now, now_ms);
   } else if (created) {
     ValkeyModule_DeleteKey(key);
   }
@@ -589,71 +645,7 @@ int CmdEnqueue(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
       GetQueueMetrics().dag_cascaded_dead.fetch_add(1, std::memory_order_relaxed);
     }
 
-    // Replicate canonical Q.ENQUEUE with deterministic NOW & resolved LEASE_TTL (omit ID when auto-generated)
-    ScopedRepArgs rep(ctx);
-    rep.AddRef(argv[1]);
-    rep.AddRef(argv[2]);
-    if (!opts.job_id.empty()) {
-      rep.AddCStr("ID");
-      rep.AddStr(opts.job_id);
-    }
-    if (opts.priority != 0) {
-      rep.AddCStr("PRIORITY");
-      rep.AddI64(opts.priority);
-    }
-    if (opts.delay_ms > 0) {
-      rep.AddCStr("DELAY");
-      rep.AddI64(opts.delay_ms);
-    }
-    if (opts.max_attempts != kDefaultMaxAttempts) {
-      rep.AddCStr("MAX_ATTEMPTS");
-      rep.AddI64(opts.max_attempts);
-    }
-    if (opts.backoff_type != BackoffType::kNone) {
-      rep.AddCStr("BACKOFF");
-      rep.AddCStr(BackoffTypeName(opts.backoff_type));
-      rep.AddI64(opts.backoff_base_ms);
-      if (opts.backoff_max_ms != kDefaultBackoffMaxMs) {
-        rep.AddCStr("MAX");
-        rep.AddI64(opts.backoff_max_ms);
-      }
-    }
-    if (opts.lease_ttl_ms > 0) {
-      rep.AddCStr("LEASE_TTL");
-      rep.AddI64(opts.lease_ttl_ms);
-    }
-    if (!opts.dedup_key.empty()) {
-      rep.AddCStr("DEDUP_KEY");
-      rep.AddStr(opts.dedup_key);
-      if (opts.dedup_ttl_ms > 0) {
-        rep.AddCStr("DEDUP_TTL");
-        rep.AddI64(opts.dedup_ttl_ms);
-      }
-    }
-    if (!opts.depends_on.empty()) {
-      rep.AddCStr("DEPENDS_ON");
-      rep.AddI64(static_cast<int64_t>(opts.depends_on.size()));
-      for (const auto& d : opts.depends_on) {
-        rep.AddStr(d);
-      }
-      if (opts.on_dep_fail != OnDepFail::kFail) {
-        rep.AddCStr("ON_DEP_FAIL");
-        rep.AddCStr(OnDepFailName(opts.on_dep_fail));
-      }
-    }
-    if (!opts.keep_completed) {
-      rep.AddCStr("KEEP_COMPLETED");
-      rep.AddI64(0);
-    }
-    if (res.evicted_terminals > 0) {
-      rep.AddCStr("EVICT_TERMINALS");
-      rep.AddI64(limits.max_completed);
-    }
-    rep.AddCStr("NOW");
-    rep.AddI64(now_ms);
-    ValkeyModule_SignalModifiedKey(ctx, argv[1]);
-    ValkeyModule_Replicate(ctx, "Q.ENQUEUE", "v", rep.args.data(), rep.args.size());
-
+    ReplicateEnqueue(ctx, argv, opts, now_ms, res, limits);
     if (res.became_ready && !paused) {
       ValkeyModule_SignalKeyAsReady(ctx, argv[1]);
     }
@@ -667,13 +659,6 @@ int CmdEnqueue(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 }
 
 // Q.DEQUEUE key [COUNT n] [WORKER w] [LEASE_TTL ms] [BLOCK ms] [NOW ms]
-bool ParseMaxCompleted(ValkeyModuleString** argv, int argc, int pos, uint32_t* out) {
-  int64_t value = 0;
-  if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &value) || value < 0 || value > 10000000) return false;
-  *out = static_cast<uint32_t>(value);
-  return true;
-}
-
 int CmdDequeue(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc < 2) return ValkeyModule_WrongArity(ctx);
 
