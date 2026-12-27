@@ -1323,72 +1323,88 @@ int CmdDlqList(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   return VALKEYMODULE_OK;
 }
 
-// Q.DLQ.REPLAY key [ID id [id2 ...] | ID id1 ID id2 ... | COUNT n] [DELAY ms] [NOW ms]
-int CmdDlqReplay(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  if (argc < 2) return ValkeyModule_WrongArity(ctx);
-
-  // FORCE must precede an ID list so "ID a force" still names two jobs.
+// IDs are owned by this request through replication. A successful ID clause
+// always contributes at least one entry, even if the literal ID is empty.
+struct DlqReplayRequest {
   ReplayPolicy policy = ReplayPolicy::kRespectDeps;
   std::vector<std::string> ids;
-  bool by_ids = false;
-  bool has_count = false;
   uint32_t count = 1;
   int64_t delay_ms = 0;
   bool has_now = false;
   int64_t explicit_now = 0;
+};
 
+// Validate the entire request before looking up the key. A malformed token
+// takes precedence over the final check for conflicting selectors.
+const char* ParseDlqReplay(ValkeyModuleString** argv, int argc, DlqReplayRequest& req) {
+  bool in_ids = false;
+  bool has_count = false;
   int pos = 2;
   while (pos < argc) {
-    std::string_view kw = ArgView(argv[pos]);
-    if (EqIgnoreCase(kw, "FORCE")) {
-      policy = ReplayPolicy::kForce;
-      ++pos;
-    } else if (EqIgnoreCase(kw, "ID")) {
-      if (pos + 1 >= argc) return ValkeyModule_ReplyWithError(ctx, "ERR missing ID value");
-      by_ids = true;
-      // Always consume the token immediately after ID as a literal job ID (even if named "count"/"now"/"delay")
-      ids.emplace_back(ArgView(argv[pos + 1]));
-      pos += 2;
-      while (pos < argc) {
-        std::string_view next_kw = ArgView(argv[pos]);
-        if (EqIgnoreCase(next_kw, "ID") || EqIgnoreCase(next_kw, "DELAY") || EqIgnoreCase(next_kw, "NOW") ||
-            EqIgnoreCase(next_kw, "COUNT")) {
-          break;
-        }
-        ids.emplace_back(next_kw);
-        pos++;
-      }
-    } else if (EqIgnoreCase(kw, "COUNT")) {
-      int64_t v = 0;
-      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &v) || v < 1 || v > 100000) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid COUNT");
-      }
+    const auto token = ArgView(argv[pos++]);
+    if (EqIgnoreCase(token, "ID")) {
+      if (pos == argc) return "ERR missing ID value";
+      req.ids.emplace_back(ArgView(argv[pos++]));  // Always literal, including ID, COUNT, DELAY and NOW.
+      in_ids = true;
+      continue;
+    }
+
+    auto* value = pos < argc ? argv[pos] : nullptr;
+    if (EqIgnoreCase(token, "COUNT")) {
+      if (!ParseOptionInteger(value, req.count, 1, 100000)) return "ERR invalid COUNT";
       has_count = true;
-      count = static_cast<uint32_t>(v);
-      pos += 2;
-    } else if (EqIgnoreCase(kw, "DELAY")) {
-      int64_t v = 0;
-      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &v) || v < 0) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid DELAY");
-      }
-      delay_ms = v;
-      pos += 2;
-    } else if (EqIgnoreCase(kw, "NOW")) {
-      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &explicit_now)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid NOW");
-      }
-      has_now = true;
-      pos += 2;
+    } else if (EqIgnoreCase(token, "DELAY")) {
+      if (!ParseOptionInteger(value, req.delay_ms)) return "ERR invalid DELAY";
+    } else if (EqIgnoreCase(token, "NOW")) {
+      if (!value || !ParseI64(value, &req.explicit_now)) return "ERR invalid NOW";
+      req.has_now = true;
+    } else if (in_ids) {
+      req.ids.emplace_back(token);  // FORCE inside an ID list is another job ID.
+      continue;
+    } else if (EqIgnoreCase(token, "FORCE")) {
+      req.policy = ReplayPolicy::kForce;
+      continue;
     } else {
-      return ValkeyModule_ReplyWithError(ctx, "ERR syntax error in Q.DLQ.REPLAY");
+      return "ERR syntax error in Q.DLQ.REPLAY";
+    }
+    in_ids = false;
+    ++pos;
+  }
+
+  if (has_count && !req.ids.empty()) return "ERR ID and COUNT are mutually exclusive";
+  return nullptr;
+}
+
+// Replicate the original selection, including skipped IDs. Pair every ID
+// with its own marker so keyword-named jobs remain literal on replay.
+void ReplicateDlqReplay(ValkeyModuleCtx* ctx, ValkeyModuleString* key, const DlqReplayRequest& req, int64_t now_ms) {
+  ScopedRepArgs rep(ctx);
+  rep.args.reserve(8 + 2 * req.ids.size());
+  rep.owned.reserve(7 + 2 * req.ids.size());
+  rep.AddRef(key);
+  if (req.policy == ReplayPolicy::kForce) rep.AddCStr("FORCE");
+  if (req.ids.empty()) {
+    rep.AddIntOption("COUNT", req.count);
+  } else {
+    for (const auto& id : req.ids) {
+      rep.AddCStr("ID");
+      rep.AddStr(id);
     }
   }
+  if (req.delay_ms > 0) rep.AddIntOption("DELAY", req.delay_ms);
+  rep.AddIntOption("NOW", now_ms);
+  ValkeyModule_SignalModifiedKey(ctx, key);
+  ValkeyModule_Replicate(ctx, "Q.DLQ.REPLAY", "v", rep.args.data(), rep.args.size());
+}
 
-  if (by_ids && has_count) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR ID and COUNT are mutually exclusive");
-  }
+// Q.DLQ.REPLAY key [FORCE] [ID id [id2 ...] | ID id1 ID id2 ... | COUNT n] [DELAY ms] [NOW ms]
+int CmdDlqReplay(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 2) return ValkeyModule_WrongArity(ctx);
 
-  int64_t now_ms = ResolveNow(has_now, explicit_now);
+  DlqReplayRequest req;
+  if (const char* err = ParseDlqReplay(argv, argc, req)) return ValkeyModule_ReplyWithError(ctx, err);
+
+  const int64_t now_ms = ResolveNow(req.has_now, req.explicit_now);
   ValkeyModuleKey* key = nullptr;
   bool wrong_type = false;
   QueueEngine* q = OpenExistingQueue(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE, &key, &wrong_type);
@@ -1402,43 +1418,18 @@ int CmdDlqReplay(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   }
 
   bool any_ready = false;
-  uint32_t replayed = by_ids ? q->DlqReplayByIds(ids, delay_ms, now_ms, &any_ready, policy)
-                             : q->DlqReplayCount(count, delay_ms, now_ms, &any_ready, nullptr, policy);
-  bool paused = q->IsPaused();
-  if (replayed > 0) {
-    SyncTracker(ctx, argv[1], *q);
-  }
+  const uint32_t replayed = req.ids.empty()
+                                ? q->DlqReplayCount(req.count, req.delay_ms, now_ms, &any_ready, nullptr, req.policy)
+                                : q->DlqReplayByIds(req.ids, req.delay_ms, now_ms, &any_ready, req.policy);
+  const bool paused = q->IsPaused();
+  if (replayed > 0) SyncTracker(ctx, argv[1], *q);
   ValkeyModule_CloseKey(key);
 
   if (replayed > 0) {
     GetQueueMetrics().replayed.fetch_add(replayed, std::memory_order_relaxed);
-    ScopedRepArgs rep(ctx);
-    rep.AddRef(argv[1]);
-    if (policy == ReplayPolicy::kForce) rep.AddCStr("FORCE");
-    if (by_ids) {
-      // Emit explicit "ID <id>" per job so replicated commands remain unambiguous even for keyword-named IDs
-      for (const auto& id : ids) {
-        rep.AddCStr("ID");
-        rep.AddStr(id);
-      }
-    } else {
-      rep.AddCStr("COUNT");
-      rep.AddI64(count);
-    }
-    if (delay_ms > 0) {
-      rep.AddCStr("DELAY");
-      rep.AddI64(delay_ms);
-    }
-    rep.AddCStr("NOW");
-    rep.AddI64(now_ms);
-    ValkeyModule_SignalModifiedKey(ctx, argv[1]);
-    ValkeyModule_Replicate(ctx, "Q.DLQ.REPLAY", "v", rep.args.data(), rep.args.size());
-
-    if (any_ready && !paused) {
-      ValkeyModule_SignalKeyAsReady(ctx, argv[1]);
-    }
+    ReplicateDlqReplay(ctx, argv[1], req, now_ms);
+    if (any_ready && !paused) ValkeyModule_SignalKeyAsReady(ctx, argv[1]);
   }
-
   return ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(replayed));
 }
 
