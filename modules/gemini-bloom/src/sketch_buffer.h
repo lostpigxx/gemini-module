@@ -19,7 +19,7 @@ class SmallBuf {
  public:
   SmallBuf() = default;
   ~SmallBuf() {
-    if (ptr_ != stack_) RMFree(static_cast<void*>(ptr_));
+    if (allocation_) RMFree(allocation_);
   }
   SmallBuf(const SmallBuf&) = delete;
   SmallBuf& operator=(const SmallBuf&) = delete;
@@ -28,13 +28,14 @@ class SmallBuf {
     // T can itself be a borrowed pointer. Allocate slots, not the pointed-to objects.
     constexpr size_t slotBytes = sizeof(stack_) / InlineCap;
     if (n > SIZE_MAX / slotBytes) return false;
-    T* storage = stack_;
+    void* storage = nullptr;
     if (n > InlineCap) {
-      storage = static_cast<T*>(RMAlloc(n * slotBytes));
+      storage = RMAlloc(n * slotBytes);
       if (!storage) return false;
     }
-    if (ptr_ != stack_) RMFree(static_cast<void*>(ptr_));
-    ptr_ = storage;
+    if (allocation_) RMFree(allocation_);
+    allocation_ = storage;
+    ptr_ = storage ? static_cast<T*>(storage) : stack_;
     size_ = n;
     return true;
   }
@@ -46,6 +47,7 @@ class SmallBuf {
 
  private:
   T stack_[InlineCap]{};
+  void* allocation_ = nullptr;
   T* ptr_ = stack_;
   size_t size_ = 0;
 };
