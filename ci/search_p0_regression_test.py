@@ -165,6 +165,60 @@ class CheckedReplies:
         actual = self.run(*args)
         assert actual == expected, (self.command, self.protocol, args, actual, expected)
 
+    def expect_error(self, args, message, dispatched=False):
+        try:
+            self.run(*args, dispatched=dispatched)
+        except redis.ResponseError as exc:
+            assert str(exc) == message, (self.command, self.protocol, args, exc)
+        else:
+            raise AssertionError(f"{self.command} accepted {args}")
+
+
+def check_search_options(client, admin, protocol, asynchronous):
+    search = CheckedReplies(client, admin, protocol, asynchronous, "FT.SEARCH")
+    profile = CheckedReplies(client, admin, protocol, asynchronous, "FT.PROFILE")
+    prefix = ("SEARCH", "LIMITED", "QUERY")
+    # Repeated lists append. SORTBY without a direction must leave the next option intact.
+    options = ("shared", "INFIELDS", 1, "title", "INFIELDS", 1, "note", "INKEYS", 1, "d1", "INKEYS", 1, "d2",
+               "FILTER", "rank", "-inf", "2", "FILTER", "rank", "(1", "+inf", "SORTBY", "rank",
+               "SLOP", 0, "iNoRdEr", "NOCONTENT", "LIMIT", 0, 1)
+    search.expect(options, [1, b"d2"], [{b"id": b"d2"}])
+    assert profile.run(*prefix, *options, dispatched=False)[0] == [b"d2"]
+    search.expect(("*", "INKEYS", 0, "NOCONTENT"), [0], [])
+    search.expect(("shared", "INFIELDS", 0, "NOCONTENT", "SORTBY", "rank"), [2, b"d1", b"d2"],
+                  [{b"id": b"d1"}, {b"id": b"d2"}])
+    # Inner options stop at a top-level keyword, even when a value itself looks like one.
+    search.expect(("shared", "SLOP", 1000000, "SUMMARIZE", "FIELDS", 1, "title", "LEN", 1000000,
+                   "SEPARATOR", "LIMIT", "FRAGS", 1024, "HIGHLIGHT", "FIELDS", 1, "note", "TAGS", "[", "]",
+                   "RETURN", 3, "note", "AS", "hit", "SORTBY", "rank", "DESC", "LIMIT", 0, 1),
+                  [2, b"d2", [b"hit", b"[shared]"]], [{b"id": b"d2", b"extra_attributes": {b"hit": b"[shared]"}}])
+
+    errors = [
+        (("INKEYS", 2**63 - 1, "d1"), "not enough INKEYS keys"),
+        (("INFIELDS", -1), "INFIELDS count must be a non-negative integer"),
+        (("SLOP", 1000001), "SLOP must be an integer in [0, 1000000]"),
+        (("HIGHLIGHT", "FIELDS", 2, "title"), "not enough HIGHLIGHT FIELDS"),
+        (("HIGHLIGHT", "TAGS", "<b>"), "HIGHLIGHT TAGS requires open and close tags"),
+        (("SUMMARIZE", "FIELDS", -1), "SUMMARIZE FIELDS count must be non-negative"),
+        (("SUMMARIZE", "LEN", 0, "INVALID"), "SUMMARIZE LEN must be an integer in [1, 1000000]"),
+        (("SUMMARIZE", "FRAGS", 1025), "SUMMARIZE FRAGS must be an integer in [1, 1024]"),
+        (("SUMMARIZE", "SEPARATOR"), "SUMMARIZE SEPARATOR requires value"),
+        (("FILTER", "rank", "(", "2"), "FILTER invalid numeric bounds"),
+        (("FILTER", "rank", 0, "nan"), "FILTER invalid numeric bounds"),
+        (("GEOFILTER", "loc", 181, 90, 0, "bad"), "GEOFILTER invalid numeric values"),
+        (("GEOFILTER", "loc", -180, -90, 0, "bad"), "GEOFILTER unknown unit, expected m|km|mi|ft"),
+        (("DIALECT", 5), "DIALECT must be an integer in [1, 4]"),
+    ]
+    for opts, message in errors:
+        search.expect_error(("*", *opts), message)
+        profile.expect_error((*prefix, "*", *opts), message)
+    for command in ("FT.EXPLAIN", "FT.EXPLAINCLI"):
+        explain = CheckedReplies(client, admin, protocol, asynchronous, command)
+        direct = explain.run("shared", dispatched=False)
+        assert explain.run("$q", "DIALECT", 2, "PARAMS", 2, "q", "shared", dispatched=False) == direct
+        explain.expect_error(("*", "PARAMS", 0, "LIMIT", -1, 0), "unknown explain option")
+        explain.expect_error(("*", "DIALECT", 5), "DIALECT must be an integer in [1, 4]")
+
 
 def check_search_replies(client, admin, protocol, vector, payload, asynchronous):
     replies = CheckedReplies(client, admin, protocol, asynchronous, "FT.SEARCH")
@@ -300,12 +354,7 @@ def check_hybrid_replies(client, admin, protocol, vector, payload, asynchronous)
         ((*text, "VSIM", "@v", "$q", "FILTER", "@title:[1 2]", *params), "field is not a NUMERIC field", True),
     ]
     for args, message, dispatched in errors:
-        try:
-            replies.run(*args, dispatched=dispatched)
-        except redis.ResponseError as exc:
-            assert str(exc) == message, (protocol, args, exc)
-        else:
-            raise AssertionError(f"Missing hybrid error for {args}")
+        replies.expect_error(args, message, dispatched)
 
 
 def test_search_replies(search_so: str, workdir: str) -> None:
@@ -327,6 +376,7 @@ def test_search_replies(search_so: str, workdir: str) -> None:
                     admin.execute_command("FT.CONFIG", "SET", "ASYNC_MIN_DOCS", int(asynchronous))
                     for protocol in (2, 3):
                         with node_client(host="127.0.0.1", port=port, protocol=protocol, socket_timeout=5) as client:
+                            check_search_options(client, admin, protocol, asynchronous)
                             check_search_replies(client, admin, protocol, vector, payload, asynchronous)
                             check_hybrid_replies(client, admin, protocol, vector, payload, asynchronous)
             finally:

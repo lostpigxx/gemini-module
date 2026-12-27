@@ -703,12 +703,34 @@ static void ReplyWithDocFields(ValkeyModuleCtx* ctx, const Document* doc, const 
 namespace {
 using SearchParams = std::unordered_map<std::string, std::string>;
 
+const char* SetScorer(SearchOptions& opts, std::string_view sname) {
+  if (MatchArg(sname, "BM25") || MatchArg(sname, "BM25STD")) {
+    opts.scorer = ScorerType::kBm25;
+    opts.scorer_name = "BM25";
+  } else if (MatchArg(sname, "TFIDF")) {
+    opts.scorer = ScorerType::kTfIdf;
+    opts.scorer_name = "TFIDF";
+  } else if (MatchArg(sname, "TFIDF.DOCNORM")) {
+    opts.scorer = ScorerType::kTfIdfDocNorm;
+    opts.scorer_name = "TFIDF.DOCNORM";
+  } else if (MatchArg(sname, "DISMAX")) {
+    opts.scorer = ScorerType::kDismax;
+    opts.scorer_name = "DISMAX";
+  } else if (MatchArg(sname, "DOCSCORE")) {
+    opts.scorer = ScorerType::kDocScore;
+    opts.scorer_name = "DOCSCORE";
+  } else {
+    return "ERR unknown SCORER";
+  }
+  return nullptr;
+}
+
 // Borrow argv on the command thread only. The caller consumes the keyword,
 // then the reader consumes its values. Discard the request on the first error.
 struct SearchArguments {
   ValkeyModuleString** argv;
   int argc;
-  int& pos;
+  int pos;
 
   bool Has(int count = 1) const { return argc - pos >= count; }
   std::string_view Next() { return ArgView(argv[pos++]); }
@@ -779,305 +801,216 @@ struct SearchArguments {
 
   const char* Scorer(SearchOptions& opts) {
     if (!Has()) return "ERR SCORER requires a name";
-    auto sname = Next();
-    if (MatchArg(sname, "BM25") || MatchArg(sname, "BM25STD")) {
-      opts.scorer = ScorerType::kBm25;
-      opts.scorer_name = "BM25";
-    } else if (MatchArg(sname, "TFIDF")) {
-      opts.scorer = ScorerType::kTfIdf;
-      opts.scorer_name = "TFIDF";
-    } else if (MatchArg(sname, "TFIDF.DOCNORM")) {
-      opts.scorer = ScorerType::kTfIdfDocNorm;
-      opts.scorer_name = "TFIDF.DOCNORM";
-    } else if (MatchArg(sname, "DISMAX")) {
-      opts.scorer = ScorerType::kDismax;
-      opts.scorer_name = "DISMAX";
-    } else if (MatchArg(sname, "DOCSCORE")) {
-      opts.scorer = ScorerType::kDocScore;
-      opts.scorer_name = "DOCSCORE";
-    } else {
-      return "ERR unknown SCORER";
+    return SetScorer(opts, Next());
+  }
+
+  const char* BoundedInteger(int& out, int min, int max, const char* missing, const char* invalid) {
+    if (!Has()) return missing;
+    long long value = 0;
+    if (!Integer(value) || value < min || value > max) return invalid;
+    out = static_cast<int>(value);
+    return nullptr;
+  }
+
+  // Append repeated lists. Check the full count before allocating or reading any name.
+  const char* Names(std::vector<std::string>& names, const char* missing, const char* invalid, const char* truncated) {
+    if (!Has()) return missing;
+    long long count = 0;
+    if (!Integer(count) || count < 0) return invalid;
+    if (count > argc - pos) return truncated;
+    for (; count > 0; --count) names.emplace_back(Next());
+    return nullptr;
+  }
+};
+
+// Both SEARCH and HYBRID accept these switches without consuming a value.
+bool SetReplyFlag(std::string_view keyword, SearchOptions& opts) {
+  if (MatchArg(keyword, "NOCONTENT"))
+    opts.nocontent = true;
+  else if (MatchArg(keyword, "WITHSCORES"))
+    opts.withscores = true;
+  else if (MatchArg(keyword, "WITHPAYLOADS"))
+    opts.withpayloads = true;
+  else if (MatchArg(keyword, "EXPLAINSCORE"))
+    opts.explainscore = true;
+  else
+    return false;
+  return true;
+}
+
+// Consume sub-options only when their keyword matches. The next top-level
+// keyword stays on the cursor. All values kept by the request own their bytes.
+struct SearchOptionParser {
+  SearchArguments args;
+  SearchOptions& opts;
+  SearchParams& params;
+
+  const char* SortBy() {
+    if (!args.Has()) return "ERR SORTBY requires field";
+    opts.sortby_field = args.Next();
+    opts.has_sortby = true;
+    if (args.Take("ASC"))
+      opts.sortby_desc = false;
+    else if (args.Take("DESC"))
+      opts.sortby_desc = true;
+    return nullptr;
+  }
+
+  const char* Highlight() {
+    opts.has_highlight = true;
+    if (args.Take("FIELDS")) {
+      if (const char* error =
+              args.Names(opts.highlight_fields, "ERR HIGHLIGHT FIELDS requires count",
+                         "ERR HIGHLIGHT FIELDS count must be non-negative", "ERR not enough HIGHLIGHT FIELDS"))
+        return error;
+    }
+    if (!args.Take("TAGS")) return nullptr;
+    if (!args.Has(2)) return "ERR HIGHLIGHT TAGS requires open and close tags";
+    opts.highlight_open = args.Next();
+    opts.highlight_close = args.Next();
+    return nullptr;
+  }
+
+  const char* Summarize() {
+    opts.has_summarize = true;
+    if (args.Take("FIELDS")) {
+      if (const char* error =
+              args.Names(opts.summarize_fields, "ERR SUMMARIZE FIELDS requires count",
+                         "ERR SUMMARIZE FIELDS count must be non-negative", "ERR not enough SUMMARIZE FIELDS"))
+        return error;
+    }
+    while (args.Has()) {
+      const char* error = nullptr;
+      if (args.Take("FRAGS")) {
+        error = args.BoundedInteger(opts.summarize_frags, 1, 1024, "ERR SUMMARIZE FRAGS requires value",
+                                    "ERR SUMMARIZE FRAGS must be an integer in [1, 1024]");
+      } else if (args.Take("LEN")) {
+        error = args.BoundedInteger(opts.summarize_len, 1, 1000000, "ERR SUMMARIZE LEN requires value",
+                                    "ERR SUMMARIZE LEN must be an integer in [1, 1000000]");
+      } else if (args.Take("SEPARATOR")) {
+        if (!args.Has()) return "ERR SUMMARIZE SEPARATOR requires value";
+        opts.summarize_separator = args.Next();
+      } else {
+        break;
+      }
+      if (error) return error;
+    }
+    return nullptr;
+  }
+
+  // GEOFILTER historically uses strtod, unlike the Valkey reader for fusion weights.
+  bool GeoNumber(double& value) {
+    std::string token(args.Next());
+    char* end = nullptr;
+    value = std::strtod(token.c_str(), &end);
+    return *end == '\0' && std::isfinite(value);
+  }
+
+  const char* GeoFilter() {
+    if (!args.Has(5)) return "ERR GEOFILTER requires field lon lat radius unit";
+    opts.geofilter_field = args.Next();
+    if (!GeoNumber(opts.geofilter_lon) || !GeoNumber(opts.geofilter_lat) || !GeoNumber(opts.geofilter_radius) ||
+        std::abs(opts.geofilter_lon) > 180.0 || std::abs(opts.geofilter_lat) > 90.0 || opts.geofilter_radius < 0)
+      return "ERR GEOFILTER invalid numeric values";
+    if (!ParseGeoUnit(std::string(args.Next()), opts.geofilter_unit))
+      return "ERR GEOFILTER unknown unit, expected m|km|mi|ft";
+    opts.has_geofilter = true;
+    return nullptr;
+  }
+
+  const char* NumericFilter() {
+    if (!args.Has(3)) return "ERR FILTER requires field min max";
+    SearchOptions::NumericFilterOpt filter;
+    filter.field = args.Next();
+    if (!ParseNumericBound(args.Next(), filter.min, filter.min_exclusive) ||
+        !ParseNumericBound(args.Next(), filter.max, filter.max_exclusive))
+      return "ERR FILTER invalid numeric bounds";
+    opts.numeric_filters.push_back(std::move(filter));
+    return nullptr;
+  }
+
+  const char* InFields() {
+    opts.has_infields = true;
+    return args.Names(opts.infields, "ERR INFIELDS requires count", "ERR INFIELDS count must be a non-negative integer",
+                      "ERR not enough INFIELDS fields");
+  }
+
+  const char* InKeys() {
+    // INKEYS 0 is an explicit restriction to an empty set.
+    opts.has_inkeys = true;
+    return args.Names(opts.inkeys, "ERR INKEYS requires count", "ERR INKEYS count must be a non-negative integer",
+                      "ERR not enough INKEYS keys");
+  }
+
+  const char* Slop() {
+    opts.has_slop = true;
+    return args.BoundedInteger(opts.slop, 0, 1000000, "ERR SLOP requires value",
+                               "ERR SLOP must be an integer in [0, 1000000]");
+  }
+
+  const char* Language() {
+    if (!args.Has()) return "ERR LANGUAGE requires value";
+    opts.language = args.Next();
+    opts.has_language = true;
+    return nullptr;
+  }
+
+  const char* Flag(std::string_view keyword) {
+    if (MatchArg(keyword, "WITHSORTKEYS"))
+      opts.withsortkeys = true;
+    else if (MatchArg(keyword, "VERBATIM"))
+      opts.verbatim = true;
+    else if (MatchArg(keyword, "NOSTOPWORDS"))
+      opts.nostopwords = true;
+    else if (MatchArg(keyword, "INORDER"))
+      opts.inorder = true;
+    else
+      return "ERR unknown search option";
+    return nullptr;
+  }
+
+  const char* Option(std::string_view keyword, bool explain) {
+    if (MatchArg(keyword, "PARAMS")) return args.Params(params);
+    if (MatchArg(keyword, "DIALECT")) return args.Dialect(opts, "ERR DIALECT must be an integer in [1, 4]");
+    if (explain) return "ERR unknown explain option";
+
+    if (MatchArg(keyword, "LIMIT")) return args.Limit(opts);
+    if (MatchArg(keyword, "RETURN")) return args.ReturnFields(opts);
+    if (MatchArg(keyword, "SORTBY")) return SortBy();
+    if (SetReplyFlag(keyword, opts)) return nullptr;
+    if (MatchArg(keyword, "INKEYS")) return InKeys();
+    if (MatchArg(keyword, "INFIELDS")) return InFields();
+    if (MatchArg(keyword, "FILTER")) return NumericFilter();
+    if (MatchArg(keyword, "GEOFILTER")) return GeoFilter();
+    if (MatchArg(keyword, "SLOP")) return Slop();
+    if (MatchArg(keyword, "LANGUAGE")) return Language();
+    if (MatchArg(keyword, "HIGHLIGHT")) return Highlight();
+    if (MatchArg(keyword, "SUMMARIZE")) return Summarize();
+    if (MatchArg(keyword, "SCORER")) return args.Scorer(opts);
+    if (MatchArg(keyword, "TIMEOUT")) return args.Timeout(opts);
+    return Flag(keyword);
+  }
+
+  const char* Parse(bool explain) {
+    opts.timeout_ms = GetQueryTimeoutMs(gemini_search::ClusterManager::Instance().IsClusterScatterEnabled());
+    if (const char* error = SetScorer(opts, GetDefaultScorerName())) return error;
+    while (args.Has()) {
+      if (const char* error = Option(args.Next(), explain)) return error;
     }
     return nullptr;
   }
 };
 }  // namespace
 
-// FT.SEARCH <index> <query> [PARAMS ...] [RETURN ...] [SORTBY ...] [LIMIT ...]
+// FT.SEARCH and PROFILE SEARCH use the full grammar. Both EXPLAIN variants
+// accept only PARAMS and DIALECT. Reply once and discard all options on error.
 static bool ParseSearchOptions(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int arg_i, int argc,
-                               SearchOptions& opts, std::unordered_map<std::string, std::string>& params,
-                               bool explain = false) {
-  auto Error = [&](const char* msg) {
-    ValkeyModule_ReplyWithError(ctx, msg);
+                               SearchOptions& opts, SearchParams& params, bool explain = false) {
+  SearchOptionParser parser{{argv, argc, arg_i}, opts, params};
+  if (const char* error = parser.Parse(explain)) {
+    ValkeyModule_ReplyWithError(ctx, error);
     return false;
-  };
-  opts.timeout_ms = GetQueryTimeoutMs(
-      gemini_search::ClusterManager::Instance().IsClusterScatterEnabled());
-  opts.scorer_name = GetDefaultScorerName();
-  if (opts.scorer_name == "TFIDF") opts.scorer = ScorerType::kTfIdf;
-  else if (opts.scorer_name == "TFIDF.DOCNORM") opts.scorer = ScorerType::kTfIdfDocNorm;
-  else if (opts.scorer_name == "DISMAX") opts.scorer = ScorerType::kDismax;
-  else if (opts.scorer_name == "DOCSCORE") opts.scorer = ScorerType::kDocScore;
-  else opts.scorer = ScorerType::kBm25;
-
-  SearchArguments args{argv, argc, arg_i};
-  while (arg_i < argc) {
-    auto kw = ArgView(argv[arg_i]);
-    if (explain && !MatchArg(kw, "PARAMS") && !MatchArg(kw, "DIALECT")) return Error("ERR unknown explain option");
-
-    if (MatchArg(kw, "PARAMS")) {
-      ++arg_i;
-      if (const char* error = args.Params(params)) return Error(error);
-    } else if (MatchArg(kw, "RETURN")) {
-      ++arg_i;
-      if (const char* error = args.ReturnFields(opts)) return Error(error);
-    } else if (MatchArg(kw, "SORTBY")) {
-      arg_i++;
-      if (arg_i >= argc) {
-        return Error("ERR SORTBY requires field");
-      }
-      opts.sortby_field = std::string(ArgView(argv[arg_i]));
-      opts.has_sortby = true;
-      arg_i++;
-      if (arg_i < argc) {
-        auto dir = ArgView(argv[arg_i]);
-        if (MatchArg(dir, "ASC")) {
-          opts.sortby_desc = false;
-          arg_i++;
-        } else if (MatchArg(dir, "DESC")) {
-          opts.sortby_desc = true;
-          arg_i++;
-        }
-      }
-    } else if (MatchArg(kw, "LIMIT")) {
-      ++arg_i;
-      if (const char* error = args.Limit(opts)) return Error(error);
-    } else if (MatchArg(kw, "NOCONTENT")) {
-      opts.nocontent = true;
-      arg_i++;
-    } else if (MatchArg(kw, "WITHSCORES")) {
-      opts.withscores = true;
-      arg_i++;
-    } else if (MatchArg(kw, "VERBATIM")) {
-      opts.verbatim = true;
-      arg_i++;
-    } else if (MatchArg(kw, "NOSTOPWORDS")) {
-      opts.nostopwords = true;
-      arg_i++;
-    } else if (MatchArg(kw, "INFIELDS")) {
-      arg_i++;
-      if (arg_i >= argc) {
-        return Error("ERR INFIELDS requires count");
-      }
-      long long inf_count = 0;
-      bool valid = ValkeyModule_StringToLongLong(argv[arg_i], &inf_count) == VALKEYMODULE_OK;
-      arg_i++;
-      if (!valid || inf_count < 0) {
-        return Error("ERR INFIELDS count must be a non-negative integer");
-      }
-      opts.has_infields = true;
-      for (long f = 0; f < inf_count; f++) {
-        if (arg_i >= argc) {
-          return Error("ERR not enough INFIELDS fields");
-        }
-        opts.infields.emplace_back(ArgView(argv[arg_i]));
-        arg_i++;
-      }
-    } else if (MatchArg(kw, "INKEYS")) {
-      arg_i++;
-      if (arg_i >= argc) {
-        return Error("ERR INKEYS requires count");
-      }
-      long long ink_count = 0;
-      bool valid = ValkeyModule_StringToLongLong(argv[arg_i], &ink_count) == VALKEYMODULE_OK;
-      arg_i++;
-      if (!valid || ink_count < 0) {
-        return Error("ERR INKEYS count must be a non-negative integer");
-      }
-      opts.has_inkeys = true;
-      for (long k = 0; k < ink_count; k++) {
-        if (arg_i >= argc) {
-          return Error("ERR not enough INKEYS keys");
-        }
-        opts.inkeys.emplace_back(ArgView(argv[arg_i]));
-        arg_i++;
-      }
-    } else if (MatchArg(kw, "SLOP")) {
-      arg_i++;
-      if (arg_i >= argc) {
-        return Error("ERR SLOP requires value");
-      }
-      long long slop_val = 0;
-      if (ValkeyModule_StringToLongLong(argv[arg_i], &slop_val) != VALKEYMODULE_OK ||
-          slop_val < 0 || slop_val > 1000000) {
-        return Error("ERR SLOP must be an integer in [0, 1000000]");
-      }
-      opts.slop = static_cast<int>(slop_val);
-      opts.has_slop = true;
-      arg_i++;
-    } else if (MatchArg(kw, "INORDER")) {
-      opts.inorder = true;
-      arg_i++;
-    } else if (MatchArg(kw, "LANGUAGE")) {
-      arg_i++;
-      if (arg_i >= argc) {
-        return Error("ERR LANGUAGE requires value");
-      }
-      opts.language = std::string(ArgView(argv[arg_i]));
-      opts.has_language = true;
-      arg_i++;
-    } else if (MatchArg(kw, "TIMEOUT")) {
-      ++arg_i;
-      if (const char* error = args.Timeout(opts)) return Error(error);
-    } else if (MatchArg(kw, "DIALECT")) {
-      ++arg_i;
-      if (const char* error = args.Dialect(opts, "ERR DIALECT must be an integer in [1, 4]")) return Error(error);
-    } else if (MatchArg(kw, "HIGHLIGHT")) {
-      opts.has_highlight = true;
-      arg_i++;
-      if (arg_i < argc && MatchArg(ArgView(argv[arg_i]), "FIELDS")) {
-        arg_i++;
-        if (arg_i >= argc) return Error("ERR HIGHLIGHT FIELDS requires count");
-        long long hf_count = 0;
-        bool valid = ValkeyModule_StringToLongLong(argv[arg_i], &hf_count) == VALKEYMODULE_OK;
-        arg_i++;
-        if (!valid || hf_count < 0)
-          return Error("ERR HIGHLIGHT FIELDS count must be non-negative");
-        for (long hf = 0; hf < hf_count; hf++) {
-          if (arg_i >= argc) return Error("ERR not enough HIGHLIGHT FIELDS");
-          opts.highlight_fields.emplace_back(ArgView(argv[arg_i]));
-          arg_i++;
-        }
-      }
-      if (arg_i < argc && MatchArg(ArgView(argv[arg_i]), "TAGS")) {
-        arg_i++;
-        if (arg_i + 1 >= argc)
-          return Error("ERR HIGHLIGHT TAGS requires open and close tags");
-        opts.highlight_open = std::string(ArgView(argv[arg_i]));
-        arg_i++;
-        opts.highlight_close = std::string(ArgView(argv[arg_i]));
-        arg_i++;
-      }
-    } else if (MatchArg(kw, "SUMMARIZE")) {
-      opts.has_summarize = true;
-      arg_i++;
-      if (arg_i < argc && MatchArg(ArgView(argv[arg_i]), "FIELDS")) {
-        arg_i++;
-        if (arg_i >= argc) return Error("ERR SUMMARIZE FIELDS requires count");
-        long long sf_count = 0;
-        bool valid = ValkeyModule_StringToLongLong(argv[arg_i], &sf_count) == VALKEYMODULE_OK;
-        arg_i++;
-        if (!valid || sf_count < 0)
-          return Error("ERR SUMMARIZE FIELDS count must be non-negative");
-        for (long sf = 0; sf < sf_count; sf++) {
-          if (arg_i >= argc) return Error("ERR not enough SUMMARIZE FIELDS");
-          opts.summarize_fields.emplace_back(ArgView(argv[arg_i]));
-          arg_i++;
-        }
-      }
-      while (arg_i < argc) {
-        auto sub = ArgView(argv[arg_i]);
-        if (MatchArg(sub, "FRAGS")) {
-          arg_i++;
-          if (arg_i >= argc) return Error("ERR SUMMARIZE FRAGS requires value");
-          long long value = 0;
-          if (ValkeyModule_StringToLongLong(argv[arg_i], &value) != VALKEYMODULE_OK || value < 1 || value > 1024) {
-            return Error("ERR SUMMARIZE FRAGS must be an integer in [1, 1024]");
-          }
-          opts.summarize_frags = static_cast<int>(value);
-          arg_i++;
-        } else if (MatchArg(sub, "LEN")) {
-          arg_i++;
-          if (arg_i >= argc) return Error("ERR SUMMARIZE LEN requires value");
-          long long value = 0;
-          if (ValkeyModule_StringToLongLong(argv[arg_i], &value) != VALKEYMODULE_OK || value < 1 || value > 1000000) {
-            return Error("ERR SUMMARIZE LEN must be an integer in [1, 1000000]");
-          }
-          opts.summarize_len = static_cast<int>(value);
-          arg_i++;
-        } else if (MatchArg(sub, "SEPARATOR")) {
-          arg_i++;
-          if (arg_i >= argc) return Error("ERR SUMMARIZE SEPARATOR requires value");
-          opts.summarize_separator = std::string(ArgView(argv[arg_i]));
-          arg_i++;
-        } else {
-          break;
-        }
-      }
-    } else if (MatchArg(kw, "GEOFILTER")) {
-      arg_i++;
-      if (arg_i + 4 >= argc) {
-        return Error("ERR GEOFILTER requires field lon lat radius unit");
-      }
-      opts.geofilter_field = std::string(ArgView(argv[arg_i]));
-      arg_i++;
-      char* ep1 = nullptr;
-      char* ep2 = nullptr;
-      char* ep3 = nullptr;
-      std::string lon_s(ArgView(argv[arg_i]));
-      opts.geofilter_lon = std::strtod(lon_s.c_str(), &ep1);
-      arg_i++;
-      std::string lat_s(ArgView(argv[arg_i]));
-      opts.geofilter_lat = std::strtod(lat_s.c_str(), &ep2);
-      arg_i++;
-      std::string rad_s(ArgView(argv[arg_i]));
-      opts.geofilter_radius = std::strtod(rad_s.c_str(), &ep3);
-      arg_i++;
-      if (*ep1 != '\0' || *ep2 != '\0' || *ep3 != '\0' ||
-          !std::isfinite(opts.geofilter_lon) || !std::isfinite(opts.geofilter_lat) ||
-          !std::isfinite(opts.geofilter_radius) ||
-          opts.geofilter_lon < -180.0 || opts.geofilter_lon > 180.0 ||
-          opts.geofilter_lat < -90.0 || opts.geofilter_lat > 90.0 ||
-          opts.geofilter_radius < 0) {
-        return Error("ERR GEOFILTER invalid numeric values");
-      }
-      std::string unit_s(ArgView(argv[arg_i]));
-      if (!ParseGeoUnit(unit_s, opts.geofilter_unit)) {
-        return Error("ERR GEOFILTER unknown unit, expected m|km|mi|ft");
-      }
-      opts.has_geofilter = true;
-      arg_i++;
-    } else if (MatchArg(kw, "FILTER")) {
-      arg_i++;
-      if (arg_i + 2 >= argc) {
-        return Error("ERR FILTER requires field min max");
-      }
-      SearchOptions::NumericFilterOpt nf;
-      nf.field = std::string(ArgView(argv[arg_i++]));
-      auto ParseBound = [](std::string_view sv, double& val, bool& excl) -> bool {
-        std::string s(sv);
-        if (!s.empty() && s[0] == '(') {
-          excl = true;
-          s = s.substr(1);
-        }
-        if (s == "-inf") { val = -std::numeric_limits<double>::infinity(); return true; }
-        if (s == "+inf" || s == "inf") { val = std::numeric_limits<double>::infinity(); return true; }
-        char* ep = nullptr;
-        val = std::strtod(s.c_str(), &ep);
-        return ep != s.c_str() && *ep == '\0' && !std::isnan(val);
-      };
-      if (!ParseBound(ArgView(argv[arg_i++]), nf.min, nf.min_exclusive) ||
-          !ParseBound(ArgView(argv[arg_i++]), nf.max, nf.max_exclusive)) {
-        return Error("ERR FILTER invalid numeric bounds");
-      }
-      opts.numeric_filters.push_back(std::move(nf));
-    } else if (MatchArg(kw, "WITHSORTKEYS")) {
-      opts.withsortkeys = true;
-      arg_i++;
-    } else if (MatchArg(kw, "WITHPAYLOADS")) {
-      opts.withpayloads = true;
-      arg_i++;
-    } else if (MatchArg(kw, "EXPLAINSCORE")) {
-      opts.explainscore = true;
-      arg_i++;
-    } else if (MatchArg(kw, "SCORER")) {
-      ++arg_i;
-      if (const char* error = args.Scorer(opts)) return Error(error);
-    } else {
-      return Error("ERR unknown search option");
-    }
   }
-
   return true;
 }
 
@@ -3050,21 +2983,11 @@ struct HybridParser {
     auto& opts = request.opts;
     if (MatchArg(keyword, "COMBINE")) return Combine();
     if (MatchArg(keyword, "PARAMS")) return args.Params(request.params);
-    if (MatchArg(keyword, "RETURN")) return args.ReturnFields(opts);
-    if (MatchArg(keyword, "LIMIT")) return args.Limit(opts);
     if (MatchArg(keyword, "TIMEOUT")) return args.Timeout(opts);
     if (MatchArg(keyword, "DIALECT")) return args.Dialect(opts, "ERR DIALECT must be an integer between 1 and 4");
-    if (MatchArg(keyword, "WITHSCORES"))
-      opts.withscores = true;
-    else if (MatchArg(keyword, "EXPLAINSCORE"))
-      opts.explainscore = true;
-    else if (MatchArg(keyword, "NOCONTENT"))
-      opts.nocontent = true;
-    else if (MatchArg(keyword, "WITHPAYLOADS"))
-      opts.withpayloads = true;
-    else
-      return "ERR unknown FT.HYBRID option";
-    return nullptr;
+    if (MatchArg(keyword, "RETURN")) return args.ReturnFields(opts);
+    if (MatchArg(keyword, "LIMIT")) return args.Limit(opts);
+    return SetReplyFlag(keyword, opts) ? nullptr : "ERR unknown FT.HYBRID option";
   }
 
   const char* Parse() {
@@ -3352,8 +3275,7 @@ int FtHybridCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   HybridRequest request;
   const bool scatter = gemini_search::ClusterManager::Instance().IsClusterScatterEnabled();
   request.opts.timeout_ms = GetQueryTimeoutMs(scatter);
-  int pos = 2;
-  HybridParser parser{{argv, argc, pos}, request};
+  HybridParser parser{{argv, argc, 2}, request};
   if (const char* error = parser.Parse()) return ValkeyModule_ReplyWithError(ctx, error);
 
   TouchIndex(*entry_ptr);
