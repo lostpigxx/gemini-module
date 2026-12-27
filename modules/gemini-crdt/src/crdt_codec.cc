@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 
+#include "crdt_validation.h"
 #include "crdt_writer_refs.h"
 #include "gemini_binary.h"
 
@@ -255,8 +256,10 @@ class Canon {
 // ---------------------------------------------------------------------------
 
 struct Refs {
-  std::vector<bool> sites;
-  std::vector<bool> writers;
+  // As in the encoder, a tombstone chain can mark the same writer many
+  // times. ReadTables checks the 1 KiB site and 64 KiB writer limits first.
+  std::vector<uint8_t> sites;
+  std::vector<uint8_t> writers;
   const WriterTable* t = nullptr;
 
   void Writer(uint32_t w) {
@@ -541,67 +544,25 @@ bool ReadPayload(gemini::BinReader* r, Refs* refs, CrdtState* st) {
   return false;
 }
 
-bool ValidGenPair(uint64_t write_gen, uint64_t folded_gen) {
-  if (write_gen > kMaxGeneration || folded_gen > kMaxGeneration) return false;
-  return folded_gen == 0 || (folded_gen < kMaxGeneration && write_gen >= folded_gen + 1);
-}
-
-// A null base denotes a complete state (STATE or full DELTA). A peer delta
-// may also refer to its base, even for a folded reset.
-bool Covered(const CausalContext& range, const CausalContext* base, const Dot& dot) {
-  return range.Contains(dot) || (base && base->Contains(dot));
-}
-
-// A local event has an explicit but empty base. Merge checks its observations
-// against the receiving replica. Its own events still have to be in range.
-bool ValidObservation(const CrdtState& st, const CausalContext* base, const Dot& dot) {
-  return (base && base->Empty()) || Covered(st.ctx, base, dot);
-}
-
-// Only a folded reset can use the base for its event dot. Ordinary reset
-// events and slot updates must be present in the transmitted range itself.
-bool CheckCounterDomain(const CrdtState& st, const CausalContext* base, const CounterState& c) {
-  if (c.folded.active) {
-    if (st.folded_gen == 0) return false;
-    if (c.folded.reset_gen > 0) {
-      if (c.folded.reset_gen != st.folded_gen) return false;
-      if (!Covered(st.ctx, base, c.folded.rdot)) return false;
-      if (st.tables.Writer(c.folded.rdot.writer).gen < st.folded_gen + 1) return false;
-    }
-  }
-  for (const auto& [w, slot] : c.slots) {
-    if (st.tables.Writer(w).gen < st.folded_gen || !st.ctx.Contains(w, slot.t)) return false;
-  }
-  for (const auto& [w, offset] : c.bases) {
-    const auto generation = st.tables.Writer(w).gen;
-    if (generation < st.folded_gen || st.tables.Writer(offset.rdot.writer).gen < generation) return false;
-    if (!st.ctx.Contains(offset.rdot) || !ValidObservation(st, base, Dot{w, offset.obs_t})) return false;
-  }
-  return true;
-}
-
 bool CheckDomain(const CrdtState& st, const CausalContext* base = nullptr) {
   if (!base && !st.ctx.Includes(st.gc_floor)) return false;
   if (const CounterState* counter = st.Counter()) {
-    if (!CheckCounterDomain(st, base, *counter)) return false;
+    if (!validation::CheckCounterDomain(st, base, *counter)) return false;
   } else if (const MapState* map = st.Map()) {
     for (const auto& [field, value] : map->fields) {
-      if (!CheckCounterDomain(st, base, value.counter)) return false;
+      if (!validation::CheckCounterDomain(st, base, value.counter)) return false;
     }
   }
-  std::vector<Dot> store;
-  st.CollectStoreDots(&store);
-  for (const Dot& d : store) {
-    if (!st.ctx.Contains(d)) return false;
+  // ReadRegs enforces strict order, and ReadPayload built the reverse indexes.
+  // Use those indexes directly instead of copying and sorting the store again.
+  if (const auto* reg = st.Reg(); reg && reg->entries.size() == 1) {
+    const Dot live = reg->entries.front().dot;
+    return st.ctx.Contains(live) &&
+           !validation::TombstoneError(st, base, [live](const Dot& dot) { return live == dot; });
   }
-  std::sort(store.begin(), store.end());
-  for (const auto& [r, dr] : st.tombstones) {
-    if (!st.ctx.Contains(r) || (!base && st.gc_floor.Contains(r))) return false;
-    for (const Dot& x : dr) {
-      if (std::binary_search(store.begin(), store.end(), x) || !ValidObservation(st, base, x)) return false;
-    }
-  }
-  return true;
+  bool covered = true;
+  ForEachStoreDot(st, [&](const Dot& dot) { covered = covered && st.ctx.Contains(dot); });
+  return covered && !validation::TombstoneError(st, base, [&](const Dot& dot) { return st.HasStoreDot(dot); });
 }
 
 bool Disjoint(const CausalContext& a, const CausalContext& b) {
@@ -734,7 +695,7 @@ CrdtErr DecodeState(std::string_view data, CrdtObject* out) {
   if (!ReadTables(&r, &out->tables, &refs)) return CrdtErr::kInvalidPayload;
   if (!r.ReadU64(&out->binding)) return CrdtErr::kInvalidPayload;
   if (!r.ReadVarint(&out->write_gen) || !r.ReadVarint(&out->folded_gen)) return CrdtErr::kInvalidPayload;
-  if (!ValidGenPair(out->write_gen, out->folded_gen)) return CrdtErr::kInvalidPayload;
+  if (validation::GenerationError(out->write_gen, out->folded_gen)) return CrdtErr::kInvalidPayload;
   if (!ReadCtx(&r, &refs, &out->ctx)) return CrdtErr::kInvalidPayload;
   if (!ReadCtx(&r, &refs, &out->gc_floor)) return CrdtErr::kInvalidPayload;
   if (!ReadPeers(&r, &refs, &out->peers)) return CrdtErr::kInvalidPayload;
@@ -766,7 +727,7 @@ CrdtErr DecodeDelta(std::string_view data, Delta* out) {
   out->origin = static_cast<int64_t>(origin_plus_1) - 1;
   if (out->origin >= 0) refs.sites[static_cast<size_t>(out->origin)] = true;
   if (!r.ReadVarint(&st.write_gen) || !r.ReadVarint(&st.folded_gen)) return CrdtErr::kInvalidPayload;
-  if (!ValidGenPair(st.write_gen, st.folded_gen)) return CrdtErr::kInvalidPayload;
+  if (validation::GenerationError(st.write_gen, st.folded_gen)) return CrdtErr::kInvalidPayload;
   if (!ReadCtx(&r, &refs, &out->base)) return CrdtErr::kInvalidPayload;
   if (!ReadCtx(&r, &refs, &st.ctx)) return CrdtErr::kInvalidPayload;
   if (out->full && !ReadCtx(&r, &refs, &st.gc_floor)) return CrdtErr::kInvalidPayload;
@@ -789,7 +750,7 @@ CrdtErr DecodeContext(std::string_view data, ContextMsg* out) {
   Refs refs;
   if (!ReadTables(&r, &out->tables, &refs)) return CrdtErr::kInvalidPayload;
   if (!r.ReadVarint(&out->write_gen) || !r.ReadVarint(&out->folded_gen)) return CrdtErr::kInvalidPayload;
-  if (!ValidGenPair(out->write_gen, out->folded_gen)) return CrdtErr::kInvalidPayload;
+  if (validation::GenerationError(out->write_gen, out->folded_gen)) return CrdtErr::kInvalidPayload;
   if (!ReadCtx(&r, &refs, &out->ctx)) return CrdtErr::kInvalidPayload;
   if (!r.AtEnd()) return CrdtErr::kInvalidPayload;
   if (!refs.All()) return CrdtErr::kInvalidPayload;
