@@ -265,6 +265,21 @@ test_assert "Blocking Q.DEQUEUE wakeup replicates deterministically to replica" 
   assert_digest_match $mfd $rfd bq "blocked dequeue PSYNC"
 }
 
+test_assert "Q.DEQUEUE replays inline cleanup without a claim and binary workers on later claims" {
+  set t 4000000000000
+  set key q_claim_psync
+  redis_command $mfd Q.ENQUEUE $key p ID old NOW $t
+  redis_command $mfd Q.CANCEL $key old NOW $t
+  set empty [redis_command $mfd Q.DEQUEUE $key MAX_COMPLETED 0 NOW $t]
+  if {[llength $empty] || [kv_get [redis_command $mfd Q.INFO $key] cancelled] != 0} { error "expected cleanup only" }
+  assert_digest_match $mfd $rfd $key "cleanup-only dequeue"
+  foreach job {seed next} {
+    redis_command $mfd Q.ENQUEUE $key data ID $job NOW $t
+    redis_command $mfd Q.DEQUEUE $key WORKER "w\x00$job" LEASE_TTL 5000 COUNT 65 NOW $t
+    assert_digest_match $mfd $rfd $key "$job lease and worker"
+  }
+}
+
 test_assert "Full DB DEBUG DIGEST matches between Master and Replica" {
   AssertReplicaCaughtUp $mfd $rfd
   set md [redis_command $mfd DEBUG DIGEST]

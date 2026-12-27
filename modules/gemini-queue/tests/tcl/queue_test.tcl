@@ -425,6 +425,95 @@ test_assert "DAG Diamond workflow and ON_DEP_FAIL cascade" {
   assert_eq [kv_get [redis_command $fd Q.GET q_dag2 CI] state] "READY" "CI is READY"
 }
 
+test_assert "Q.DEQUEUE rejects invalid options in order before opening the key" {
+  redis_command $fd SET q_bad_type text
+  redis_command $fd Q.ENQUEUE q_valid p
+  set digest [redis_command $fd DEBUG DIGEST-VALUE q_valid]
+  foreach {options expected} {
+    {COUNT}                         {ERR invalid COUNT}
+    {COUNT 0 COUNT 1}               {ERR invalid COUNT}
+    {COUNT 10001 WORKER}            {ERR invalid COUNT}
+    {LEASE_SEED 1}                  {ERR syntax error in Q.DEQUEUE}
+    {WORKER}                        {ERR missing WORKER value}
+    {LEASE_TTL 0}                   {ERR invalid LEASE_TTL}
+    {BLOCK -1}                      {ERR invalid BLOCK timeout}
+    {BLOCK 31536000001}             {ERR invalid BLOCK timeout}
+    {MAX_COMPLETED 10000001}        {ERR invalid MAX_COMPLETED}
+    {NOW}                           {ERR invalid NOW}
+    {NOW bad COUNT 0}               {ERR invalid NOW}
+    {WORKER w bogus}                {ERR syntax error in Q.DEQUEUE}
+  } {
+    foreach key {q_valid q_bad_type q_missing} {
+      assert_true {[catch {redis_command $fd Q.DEQUEUE $key {*}$options} msg]} "reject $options"
+      assert_eq $msg $expected "$key $options"
+    }
+  }
+  assert_true {[catch {redis_command $fd Q.DEQUEUE q_bad_type COUNT 2} msg] && [string match "WRONGTYPE*" $msg]}
+  assert_eq [redis_command $fd DEBUG DIGEST-VALUE q_valid] $digest "invalid options did not lease a job"
+  assert_eq [redis_command $fd EXISTS q_missing] 0
+  redis_command $fd DEL q_bad_type q_valid
+}
+
+test_assert "Q.DEQUEUE single, inline and larger batches preserve every view" {
+  set t 4000000000000
+  for {set i 1} {$i <= 130} {incr i} {
+    redis_command $fd Q.ENQUEUE q_views payload$i NOW $t
+  }
+  set i 0
+  foreach count {1 64 65} {
+    set jobs [redis_command $fd Q.DEQUEUE q_views COUNT $count NOW $t]
+    assert_eq [llength $jobs] $count
+    foreach job $jobs {
+      incr i
+      assert_eq [kv_get $job id] j$i
+      assert_eq [kv_get $job payload] payload$i
+    }
+  }
+  redis_command $fd DEL q_views
+}
+
+test_assert "Q.DEQUEUE direct and resumed claims apply the same clock, batch, worker and retention" {
+  set t 4000000000000
+  set worker "owner\x00[string repeat x 90]"
+  set options [list count 10000 COUNT 2 WORKER old worker $worker LEASE_TTL 1 lease_ttl 37 \
+    MAX_COMPLETED 10000000 max_completed 0 NOW 0 now [expr {$t+10}]]
+  foreach mode {direct resumed} {
+    set key q_claim_$mode
+    redis_command $fd Q.ENQUEUE $key p ID stale NOW $t
+    redis_command $fd Q.CANCEL $key stale NOW $t
+    redis_command $fd Q.ENQUEUE $key a ID first PRIORITY 3 NOW $t
+    redis_command $fd Q.ENQUEUE $key b ID second NOW $t
+    redis_command $fd Q.ENQUEUE $key c ID due DELAY 10 PRIORITY 7 NOW $t
+    if {$mode eq "direct"} {
+      set jobs [redis_command $fd Q.DEQUEUE $key {*}$options]
+    } else {
+      redis_command $fd Q.PAUSE $key
+      set waiter [redis_connect 127.0.0.1 $port]
+      set client [redis_command $waiter CLIENT ID]
+      redis_send_raw $waiter Q.DEQUEUE $key BLOCK 31536000000 BLOCK 3000 {*}$options
+      for {set retry 0} {$retry < 100} {incr retry} {
+        if {[regexp {flags=[^ ]*b} [redis_command $fd CLIENT LIST ID $client]]} break
+        after 10
+      }
+      assert_true {$retry < 100} "consumer actually blocked"
+      redis_command $fd Q.RESUME $key
+      set jobs [lindex [redis_read_reply_typed $waiter] 1]
+      close $waiter
+    }
+    assert_eq [llength $jobs] 2 "$mode count"
+    foreach job $jobs id {due first} {
+      assert_eq [kv_get $job id] $id "$mode promotion and priority"
+      assert_eq [kv_get $job lease_expire_at_ms] [expr {$t+47}] "$mode deadline"
+      assert_eq [kv_get [redis_command $fd Q.GET $key $id] worker_id] $worker "$mode binary worker"
+    }
+    set first_id [kv_get [lindex $jobs 0] lease_id]
+    assert_true {$first_id > 1 && [kv_get [lindex $jobs 1] lease_id] == $first_id + 1} "$mode lease sequence"
+    assert_eq [kv_get [redis_command $fd Q.INFO $key] cancelled] 0 "$mode terminal eviction"
+    assert_eq [kv_get [redis_command $fd Q.GET $key second] state] READY "$mode remaining job"
+    redis_command $fd DEL $key
+  }
+}
+
 # 7. Blocking Q.DEQUEUE (timeout, wakeup via ENQUEUE, wakeup via DAG ACK, wakeup via timer, MULTI/EXEC)
 test_assert "Q.DEQUEUE BLOCK timeout, ENQUEUE/ACK/Timer wakeups, and MULTI non-blocking" {
   # Timeout returns empty
