@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
-#include <cstring>
 #include <strings.h>
 #include <string_view>
 
@@ -307,7 +306,7 @@ static int CmdMerge(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   SmallBuf<const TdigestSketch*> sources;
   if (!gemini_bloom::ReadMergeSources(ctx, *args, GetSketch, sources)) return VALKEYMODULE_OK;
 
-  auto* key = ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE);
+  auto* key = ValkeyModule_OpenKey(ctx, args->destination, VALKEYMODULE_READ | VALKEYMODULE_WRITE);
   TdigestSketch* dest = nullptr;
   if (ValkeyModule_KeyType(key) != VALKEYMODULE_KEYTYPE_EMPTY) {
     dest = GetSketch(key);
@@ -366,13 +365,7 @@ static int CmdLoadchunk(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int arg
 
 // --- Command Registration ---
 int RegisterTdigestCommands(ValkeyModuleCtx* ctx) {
-  struct CmdEntry {
-    const char* name;
-    ValkeyModuleCmdFunc handler;
-    const char* flags;
-  };
-
-  CmdEntry commands[] = {
+  static constexpr gemini_bloom::SketchCommand commands[] = {
       {"TDIGEST.CREATE", CmdCreate, "write deny-oom"},
       {"TDIGEST.ADD", CmdAdd, "write deny-oom"},
       {"TDIGEST.QUANTILE", CmdQuery<double, ParseQuantile, &TdigestSketch::Quantile>, "readonly"},
@@ -385,46 +378,10 @@ int RegisterTdigestCommands(ValkeyModuleCtx* ctx) {
       {"TDIGEST.MIN", CmdBound<&TdigestSketch::Min>, "readonly"},
       {"TDIGEST.MAX", CmdBound<&TdigestSketch::Max>, "readonly"},
       {"TDIGEST.RESET", CmdReset, "write deny-oom"},
-      {"TDIGEST.MERGE", CmdMerge, "write deny-oom getkeys-api"},
+      gemini_bloom::MergeCommand("TDIGEST.MERGE", CmdMerge),
       {"TDIGEST.INFO", CmdInfo, "readonly"},
       {"TDIGEST.LOADCHUNK", CmdLoadchunk, "write deny-oom"},
   };
 
-  for (auto& cmd : commands) {
-    int fk = (std::strcmp(cmd.name, "TDIGEST.MERGE") == 0) ? 0 : 1;
-    if (ValkeyModule_CreateCommand(ctx, cmd.name, cmd.handler, cmd.flags, fk, fk, fk) == VALKEYMODULE_ERR) {
-      return VALKEYMODULE_ERR;
-    }
-  }
-
-  // Redis 7 dynamic KeySpecs for TDIGEST.MERGE:
-  //   TDIGEST.MERGE dest numKeys src1 [src2 ...] [COMPRESSION c] [OVERRIDE]
-  ValkeyModuleCommand* mergeCmd = ValkeyModule_GetCommand(ctx, "TDIGEST.MERGE");
-  if (mergeCmd) {
-    static ValkeyModuleCommandKeySpec kMergeKeySpecs[3] = {};
-    kMergeKeySpecs[0].flags = VALKEYMODULE_CMD_KEY_RW | VALKEYMODULE_CMD_KEY_UPDATE;
-    kMergeKeySpecs[0].begin_search_type = VALKEYMODULE_KSPEC_BS_INDEX;
-    kMergeKeySpecs[0].bs.index.pos = 1;
-    kMergeKeySpecs[0].find_keys_type = VALKEYMODULE_KSPEC_FK_RANGE;
-    kMergeKeySpecs[0].fk.range.lastkey = 0;
-    kMergeKeySpecs[0].fk.range.keystep = 1;
-    kMergeKeySpecs[0].fk.range.limit = 0;
-
-    kMergeKeySpecs[1].flags = VALKEYMODULE_CMD_KEY_RO | VALKEYMODULE_CMD_KEY_ACCESS;
-    kMergeKeySpecs[1].begin_search_type = VALKEYMODULE_KSPEC_BS_INDEX;
-    kMergeKeySpecs[1].bs.index.pos = 2;
-    kMergeKeySpecs[1].find_keys_type = VALKEYMODULE_KSPEC_FK_KEYNUM;
-    kMergeKeySpecs[1].fk.keynum.keynumidx = 0;
-    kMergeKeySpecs[1].fk.keynum.firstkey = 1;
-    kMergeKeySpecs[1].fk.keynum.keystep = 1;
-
-    ValkeyModuleCommandInfo info = {};
-    info.version = VALKEYMODULE_COMMAND_INFO_VERSION;
-    info.arity = -4;
-    info.key_specs = kMergeKeySpecs;
-    if (ValkeyModule_SetCommandInfo(mergeCmd, &info) == VALKEYMODULE_ERR) {
-      return VALKEYMODULE_ERR;
-    }
-  }
-  return VALKEYMODULE_OK;
+  return gemini_bloom::RegisterSketchCommands(ctx, commands);
 }
