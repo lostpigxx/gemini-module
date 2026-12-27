@@ -1,4 +1,6 @@
 """Regression checks for CI false positives and isolation. No live server required."""
+from contextlib import ExitStack
+import errno
 import importlib
 from pathlib import Path
 import signal
@@ -675,6 +677,77 @@ class RunnerTest(unittest.TestCase):
         result = subprocess.run(["tclsh", str(Path(__file__).with_name("replication_test.tcl"))],
                                 text=True, capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_crdt_fixed_port_base_must_fit_four_listeners(self):
+        for base in ("0", "-1", "65533"):
+            with self.subTest(base=base), patch.dict(crdt.os.environ, GEMINI_TEST_PORT_BASE=base):
+                with self.assertRaisesRegex(ValueError, "GEMINI_TEST_PORT_BASE"):
+                    crdt.server_port_base()
+
+    def test_crdt_fixed_port_can_be_reserved_after_shutdown(self):
+        with socket.socket() as previous:
+            previous.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            previous.bind(("127.0.0.1", 0))
+            previous.listen()
+            endpoint = previous.getsockname()
+            with socket.create_connection(endpoint, timeout=1) as client:
+                previous.accept()[0].close()
+                self.assertEqual(client.recv(1), b"")  # Server side enters TIME_WAIT.
+        with ExitStack() as stack:
+            reservation = crdt.reserve_port(stack, endpoint[1])
+            self.assertEqual(reservation.getsockname(), endpoint)
+            # A second reservation also sets SO_REUSEADDR. It must fail, not take a different port.
+            with self.assertRaises(OSError) as error:
+                crdt.reserve_port(stack, endpoint[1])
+            self.assertEqual(error.exception.errno, errno.EADDRINUSE)
+
+    def test_crdt_reserves_pending_listeners_until_launch(self):
+        pending, logs = set(), []
+
+        def track(factory, field):
+            def create(*args, **kwargs):
+                obj = factory(*args, **kwargs)
+                pending.add(getattr(obj, field))
+                return obj
+            return create
+
+        def launch(cmd, stdout, stderr):
+            logs.append(stdout)
+            if "--port" in cmd:
+                port = int(cmd[cmd.index("--port") + 1])
+            elif "--listen" in cmd:
+                port = int(cmd[cmd.index("--listen") + 1].split(":")[1])
+            else:
+                port = None
+            if port is not None:
+                pending.remove(port)
+                with socket.socket() as child:
+                    child.bind(("127.0.0.1", port))
+            for reserved in pending:
+                with socket.socket() as probe, self.assertRaises(OSError) as error:
+                    probe.bind(("127.0.0.1", reserved))
+                self.assertEqual(error.exception.errno, errno.EADDRINUSE)
+            if "--listen" in cmd:
+                raise RuntimeError("injected at HTTP launch")
+            proc = Mock(pid=123)
+            proc.poll.return_value = None
+            return proc
+
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.dict(crdt.os.environ, GEMINI_TEST_PORT_BASE=""),
+              patch.object(sys, "argv", ["soak", __file__]),
+              patch.object(crdt, "find_server_bin", return_value="valkey-server"),
+              patch.object(crdt.tempfile, "mkdtemp", return_value=directory),
+              patch.object(crdt, "Server", side_effect=track(crdt.Server, "port")),
+              patch.object(crdt, "Syncers", side_effect=track(crdt.Syncers, "http_port")),
+              patch.object(crdt, "RespClient") as client,
+              patch.object(crdt.subprocess, "Popen", side_effect=launch)):
+            client.return_value.execute.return_value = b"process_id:123\r\nloading:0\r\n"
+            with self.assertRaisesRegex(RuntimeError, "injected at HTTP launch"):
+                crdt.main()
+        self.assertFalse(pending)
+        self.assertEqual(len(logs), 7)
+        self.assertTrue(all(log.closed for log in logs))
 
     def test_port_reservation_survives_probe_close(self):
         reserved = cluster_ports(6) + cluster_ports(6)
