@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Queue dequeue claims
+
+- Share Q.DEQUEUE job selection, lease handling and deterministic replay between immediate and blocked consumers.
+  Preserve option errors, worker IDs and the explicit clock across wakeups.
+
 ### Bloom T-Digest centroid rebuilds
 
 - Separate the in-place sweep over sorted observations from validation and storage. Batch flushes, merges and
