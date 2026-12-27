@@ -194,6 +194,67 @@ TEST(TdigestWire, RejectsChunkWithTrailingGarbage) {
   if (loaded) DestroySketch(loaded);
 }
 
+// Feed both readers the same state, including an unaligned LOADCHUNK payload.
+// Reserializing checks the separate arrays, their order and all bookkeeping.
+static void ExpectTdigestLoad(TdigestSketch& source, bool valid) {
+  const size_t bytes = TdigestComputeChunkSize(source);
+  std::vector<char> chunk(bytes + 1);
+  ASSERT_EQ(TdigestSerializeChunk(source, chunk.data() + 1), bytes);
+
+  auto check = [&](TdigestSketch* loaded, const char* path) {
+    SCOPED_TRACE(path);
+    EXPECT_EQ(loaded != nullptr, valid);
+    if (!loaded) return;
+    std::vector<char> restored(TdigestComputeChunkSize(*loaded) + 1);
+    TdigestSerializeChunk(*loaded, restored.data() + 1);
+    EXPECT_EQ(restored, chunk);
+    FreeTdigest(loaded);
+  };
+  check(TdigestRdbRoundTrip(&source, kTdigestEncVerCurrent), "RDB");
+  check(TdigestDeserializeChunk(chunk.data() + 1, bytes), "LOADCHUNK");
+}
+
+TEST(TdigestRdb, BothReadersDistinguishSortedCentroidsFromUnsortedBuffer) {
+  auto source = TdigestSketch::Create(100.0);
+  ASSERT_TRUE(source && source->AllocateForLoad(2, 2));
+  source->AppendCentroidForLoad(4.0, 2.0);
+  source->AppendCentroidForLoad(4.0, 1.0);
+  source->AppendBufferedForLoad(9.0, 2.0);
+  source->AppendBufferedForLoad(1.0, 3.0);
+  source->SetBookkeepingForLoad(3.0, 5.0, 1.0, 9.0, (1ULL << 32) + 1);
+  ExpectTdigestLoad(*source, true);
+
+  auto& last = source->GetCentroidArray()[1];
+  last.mean = 3.0;
+  ExpectTdigestLoad(*source, false);
+  last.mean = 4.0;
+  auto& buffered = source->GetBufferArray()[1];
+  buffered.mean = std::nan("");
+  ExpectTdigestLoad(*source, false);
+  buffered.mean = 1.0;
+  buffered.weight = 0.0;
+  source->SetBookkeepingForLoad(3.0, 2.0, 1.0, 9.0, 1);
+  ExpectTdigestLoad(*source, false);
+}
+
+TEST(TdigestRdb, BothReadersCheckEachWeightSumWithTolerance) {
+  auto source = TdigestSketch::Create(100.0);
+  ASSERT_TRUE(source && source->AllocateForLoad(1, 1));
+  source->AppendCentroidForLoad(1.0, 4.000002);
+  source->AppendBufferedForLoad(2.0, 2e-6);
+  // Merged weight uses the relative tolerance. Buffered weight is exactly
+  // at the absolute tolerance, then one representable step outside it.
+  source->SetBookkeepingForLoad(4.0, 1e-6, 1.0, 2.0, 1);
+  ExpectTdigestLoad(*source, true);
+  source->GetBufferArray()[0].weight = std::nextafter(2e-6, 1.0);
+  ExpectTdigestLoad(*source, false);
+  source->GetBufferArray()[0].weight = 1e-6;
+  source->SetBookkeepingForLoad(4.0, 0.0, 1.0, 2.0, 1);
+  ExpectTdigestLoad(*source, false);
+  source->SetBookkeepingForLoad(3.0, 1e-6, 1.0, 2.0, 1);
+  ExpectTdigestLoad(*source, false);
+}
+
 // ==================================================================
 // RDB: field validation on the raw stream
 // ==================================================================
@@ -313,7 +374,7 @@ TEST(TdigestRdb, RejectsMinGreaterThanMax) {
 
 TEST(TdigestRdb, RejectsShortCentroidBlob) {
   CustomTdigestFields f;
-  f.mergedWeight = 5.0;
+  f.mergedWeight = 2.0;
   f.numCentroids = 2;
   f.rawMin = 1.0;
   f.rawMax = 2.0;
@@ -325,7 +386,7 @@ TEST(TdigestRdb, RejectsShortCentroidBlob) {
 
 TEST(TdigestRdb, RejectsLongCentroidBlob) {
   CustomTdigestFields f;
-  f.mergedWeight = 5.0;
+  f.mergedWeight = 2.0;
   f.numCentroids = 2;
   f.rawMin = 1.0;
   f.rawMax = 2.0;
@@ -337,7 +398,7 @@ TEST(TdigestRdb, RejectsLongCentroidBlob) {
 
 TEST(TdigestRdb, RejectsShortBufferBlob) {
   CustomTdigestFields f;
-  f.unmergedWeight = 3.0;
+  f.unmergedWeight = 2.0;
   f.numBuffered = 2;
   f.rawMin = 1.0;
   f.rawMax = 2.0;
@@ -366,25 +427,43 @@ TEST(TdigestRdb, AcceptsConsistentPopulatedSketch) {
   DestroySketch(loaded);
 }
 
-// Narrowing-cast bypass: a malicious/corrupt RDB writes (2^32 + N) for a
-// uint32 field. ReadTdigestSketch must reject values exceeding UINT32_MAX
-// outright rather than silently truncating via static_cast<uint32_t>.
-TEST(TdigestRdb, RejectsNumCentroidsHighBitBypass) {
+// Both arrays contain one valid point. Truncating the high count to one
+// would otherwise let either field pass validation.
+TEST(TdigestRdb, RejectsHighCountBitsInEitherArray) {
+  const TdigestSketch::Centroid point{1.0, 1.0};
+  for (bool merged : {true, false}) {
+    SCOPED_TRACE(merged);
+    MockRdbStream stream;
+    auto* io = stream.IO();
+    Mock_SaveDouble(io, 100.0);
+    for (int i = 0; i < 4; ++i) Mock_SaveDouble(io, 1.0);
+    Mock_SaveUnsigned(io, 0);
+    const uint64_t oversized = (1ULL << 32) + 1;
+    Mock_SaveUnsigned(io, merged ? oversized : 1);
+    Mock_SaveStringBuffer(io, reinterpret_cast<const char*>(&point), sizeof(point));
+    Mock_SaveUnsigned(io, merged ? 1 : oversized);
+    Mock_SaveStringBuffer(io, reinterpret_cast<const char*>(&point), sizeof(point));
+
+    stream.Rewind();
+    auto* loaded = RdbLoadTdigest(io, kTdigestEncVerCurrent);
+    EXPECT_EQ(loaded, nullptr);
+    FreeTdigest(loaded);
+  }
+}
+
+TEST(TdigestRdb, RejectsTruncationAtEveryByte) {
+  auto source = TdigestSketch::Create(100.0);
+  ASSERT_TRUE(source && source->Add(1.0) && source->Compress() && source->Add(2.0));
   MockRdbStream stream;
-  auto* io = stream.IO();
-
-  Mock_SaveDouble(io, 100.0);
-  Mock_SaveDouble(io, 0.0);
-  Mock_SaveDouble(io, 0.0);
-  Mock_SaveDouble(io, 0.0);
-  Mock_SaveDouble(io, 0.0);
-  Mock_SaveUnsigned(io, 0);
-  Mock_SaveUnsigned(io, (1ULL << 32) + 1);  // numCentroids with high bits set
-
-  stream.Rewind();
-  auto* loaded = static_cast<TdigestSketch*>(RdbLoadTdigest(stream.IO(), kTdigestEncVerCurrent));
-  EXPECT_EQ(loaded, nullptr);
-  if (loaded) DestroySketch(loaded);
+  RdbSaveTdigest(stream.IO(), &*source);
+  while (!stream.buf.empty()) {
+    stream.buf.pop_back();
+    SCOPED_TRACE(stream.buf.size());
+    stream.Rewind();
+    auto* loaded = RdbLoadTdigest(stream.IO(), kTdigestEncVerCurrent);
+    EXPECT_EQ(loaded, nullptr);
+    FreeTdigest(loaded);
+  }
 }
 
 TEST(TdigestRdb, RejectsCentroidWithNonPositiveWeight) {

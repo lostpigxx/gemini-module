@@ -8,27 +8,84 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <new>
+#include <optional>
+#include <utility>
 
-// --- Field validation ---
-// Rejects states that would cause UB (divide-by-zero, out-of-bounds) or
-// silent corruption, whether coming from RDB load or LOADCHUNK.
+// Both readers use the packed LOADCHUNK header as a local value. RDB decodes
+// its variable-width counts separately, before narrowing them to 32 bits.
+#pragma pack(push, 1)
+struct TdigestWireHeader {
+  double compression;
+  double mergedWeight;
+  double unmergedWeight;
+  double rawMin;
+  double rawMax;
+  uint64_t numCompressions;
+  uint32_t numCentroids;
+  uint32_t numBuffered;
+};
+#pragma pack(pop)
 
-static bool ValidateTdigestFields(double compression, uint64_t numCentroids, uint64_t numBuffered,
-                                   double mergedWeight, double unmergedWeight, double rawMin, double rawMax) {
-  if (!std::isfinite(compression) || compression < kTdigestMinCompression ||
-      compression > kTdigestMaxCompression) {
+static uint64_t CentroidBytes(uint32_t count) {
+  return static_cast<uint64_t>(count) * sizeof(TdigestSketch::Centroid);
+}
+
+static bool ValidateTdigestFields(const TdigestWireHeader& hdr) {
+  if (!std::isfinite(hdr.compression) || hdr.compression < kTdigestMinCompression ||
+      hdr.compression > kTdigestMaxCompression) {
     return false;
   }
-  if (numCentroids > kTdigestMaxCentroids || numBuffered > kTdigestMaxCentroids) return false;
-  if (!std::isfinite(mergedWeight) || mergedWeight < 0.0) return false;
-  if (!std::isfinite(unmergedWeight) || unmergedWeight < 0.0) return false;
-  bool empty = (mergedWeight + unmergedWeight) == 0.0;
-  if (empty) {
-    if (numCentroids != 0 || numBuffered != 0) return false;
-  } else {
-    if (!std::isfinite(rawMin) || !std::isfinite(rawMax) || rawMin > rawMax) return false;
+  if (hdr.numCentroids > kTdigestMaxCentroids || hdr.numBuffered > kTdigestMaxCentroids) return false;
+  if (!std::isfinite(hdr.mergedWeight) || hdr.mergedWeight < 0.0) return false;
+  if (!std::isfinite(hdr.unmergedWeight) || hdr.unmergedWeight < 0.0) return false;
+  if (hdr.mergedWeight + hdr.unmergedWeight == 0.0) {
+    return hdr.numCentroids == 0 && hdr.numBuffered == 0;
   }
-  return true;
+  return std::isfinite(hdr.rawMin) && std::isfinite(hdr.rawMax) && hdr.rawMin <= hdr.rawMax;
+}
+
+enum class TdigestPart { kMerged, kBuffered };
+
+// The caller has checked the byte length and reserved space in a temporary
+// sketch. Only merged centroids must be ordered. Discard the sketch on failure.
+static bool LoadTdigestPoints(TdigestSketch& sketch, TdigestPart part, const char* bytes, uint32_t count,
+                              double expectedWeight) {
+  if ((count == 0) != (expectedWeight == 0.0)) return false;
+  double sum = 0.0;
+  double prevMean = -std::numeric_limits<double>::infinity();
+  for (uint32_t i = 0; i < count; ++i) {
+    TdigestSketch::Centroid c{};
+    std::memcpy(&c, bytes + static_cast<size_t>(i) * sizeof(c), sizeof(c));
+    if (!std::isfinite(c.mean) || !std::isfinite(c.weight) || c.weight <= 0.0) return false;
+    sum += c.weight;
+    if (part == TdigestPart::kMerged) {
+      if (c.mean < prevMean) return false;
+      prevMean = c.mean;
+      sketch.AppendCentroidForLoad(c.mean, c.weight);
+    } else {
+      sketch.AppendBufferedForLoad(c.mean, c.weight);
+    }
+  }
+  return std::isfinite(sum) && std::fabs(sum - expectedWeight) <= 1e-6 * std::max(1.0, expectedWeight);
+}
+
+// Both input arrays are borrowed. Only a complete, validated sketch escapes
+// the local owner, and the caller releases it with FreeTdigest.
+static TdigestSketch* RestoreTdigest(const TdigestWireHeader& hdr, const char* centroids, const char* buffered) {
+  if (!ValidateTdigestFields(hdr)) return nullptr;
+  auto sketch = TdigestSketch::Create(hdr.compression);
+  if (!sketch || !sketch->AllocateForLoad(hdr.numCentroids, hdr.numBuffered)) return nullptr;
+  if (!LoadTdigestPoints(*sketch, TdigestPart::kMerged, centroids, hdr.numCentroids, hdr.mergedWeight) ||
+      !LoadTdigestPoints(*sketch, TdigestPart::kBuffered, buffered, hdr.numBuffered, hdr.unmergedWeight)) {
+    return nullptr;
+  }
+  sketch->SetBookkeepingForLoad(hdr.mergedWeight, hdr.unmergedWeight, hdr.rawMin, hdr.rawMax, hdr.numCompressions);
+
+  auto* storage = RMAlloc(sizeof(TdigestSketch));
+  if (!storage) return nullptr;
+  return new (storage) TdigestSketch(std::move(*sketch));
 }
 
 // --- TdigestSketch RDB serialization ---
@@ -53,122 +110,40 @@ static void WriteTdigestSketch(const TdigestSketch& sketch, RdbWriter& w) {
             static_cast<uint64_t>(sketch.NumBuffered()) * sizeof(TdigestSketch::Centroid));
 }
 
+struct RdbTdigestBlob {
+  uint32_t count;
+  std::unique_ptr<char, decltype(ValkeyModule_Free)> bytes;
+};
+
+static std::optional<RdbTdigestBlob> ReadTdigestBlob(RdbReader& r) {
+  const uint64_t count = r.GetUint();
+  if (!r.Ok() || count > UINT32_MAX) return std::nullopt;
+
+  auto [data, len] = r.GetBlob();
+  RdbTdigestBlob blob{static_cast<uint32_t>(count), {data, ValkeyModule_Free}};
+  if (!r.Ok() || len != CentroidBytes(blob.count) || (len && !data)) return std::nullopt;
+  return blob;
+}
+
 static TdigestSketch* ReadTdigestSketch(RdbReader& r) {
-  double compression = r.GetFloat();
-  double mergedWeight = r.GetFloat();
-  double unmergedWeight = r.GetFloat();
-  double rawMin = r.GetFloat();
-  double rawMax = r.GetFloat();
-  uint64_t numCompressions = r.GetUint();
-  uint64_t rawNumCentroids = r.GetUint();
+  TdigestWireHeader hdr{};
+  hdr.compression = r.GetFloat();
+  hdr.mergedWeight = r.GetFloat();
+  hdr.unmergedWeight = r.GetFloat();
+  hdr.rawMin = r.GetFloat();
+  hdr.rawMax = r.GetFloat();
+  hdr.numCompressions = r.GetUint();
 
-  if (!r.Ok()) return nullptr;
-  if (rawNumCentroids > UINT32_MAX) return nullptr;
-
-  auto [centroidBuf, centroidBufLen] = r.GetBlob();
-  if (!r.Ok()) {
-    if (centroidBuf) ValkeyModule_Free(centroidBuf);
-    return nullptr;
-  }
-  uint64_t rawNumBuffered = r.GetUint();
-  if (!r.Ok() || rawNumBuffered > UINT32_MAX) {
-    if (centroidBuf) ValkeyModule_Free(centroidBuf);
-    return nullptr;
-  }
-  auto [bufferBuf, bufferBufLen] = r.GetBlob();
-  if (!r.Ok()) {
-    if (centroidBuf) ValkeyModule_Free(centroidBuf);
-    if (bufferBuf) ValkeyModule_Free(bufferBuf);
-    return nullptr;
-  }
-
-  if (static_cast<uint64_t>(centroidBufLen) != rawNumCentroids * sizeof(TdigestSketch::Centroid) ||
-      static_cast<uint64_t>(bufferBufLen) != rawNumBuffered * sizeof(TdigestSketch::Centroid) ||
-      !ValidateTdigestFields(compression, rawNumCentroids, rawNumBuffered, mergedWeight, unmergedWeight,
-                              rawMin, rawMax)) {
-    if (centroidBuf) ValkeyModule_Free(centroidBuf);
-    if (bufferBuf) ValkeyModule_Free(bufferBuf);
-    return nullptr;
-  }
-
-  auto maybeSketch = TdigestSketch::Create(compression);
-  if (!maybeSketch) {
-    if (centroidBuf) ValkeyModule_Free(centroidBuf);
-    if (bufferBuf) ValkeyModule_Free(bufferBuf);
-    return nullptr;
-  }
-  if (!maybeSketch->AllocateForLoad(static_cast<uint32_t>(rawNumCentroids),
-                                     static_cast<uint32_t>(rawNumBuffered))) {
-    if (centroidBuf) ValkeyModule_Free(centroidBuf);
-    if (bufferBuf) ValkeyModule_Free(bufferBuf);
-    return nullptr;
-  }
-
-  double sumMerged = 0.0;
-  double prevMean = -std::numeric_limits<double>::infinity();
-  for (uint64_t i = 0; i < rawNumCentroids; i++) {
-    TdigestSketch::Centroid c{};
-    std::memcpy(&c, centroidBuf + i * sizeof(TdigestSketch::Centroid), sizeof(c));
-    if (!std::isfinite(c.mean) || !std::isfinite(c.weight) || c.weight <= 0.0 || c.mean < prevMean) {
-      if (centroidBuf) ValkeyModule_Free(centroidBuf);
-      if (bufferBuf) ValkeyModule_Free(bufferBuf);
-      return nullptr;
-    }
-    prevMean = c.mean;
-    sumMerged += c.weight;
-    maybeSketch->AppendCentroidForLoad(c.mean, c.weight);
-  }
-  double sumBuffered = 0.0;
-  for (uint64_t i = 0; i < rawNumBuffered; i++) {
-    TdigestSketch::Centroid c{};
-    std::memcpy(&c, bufferBuf + i * sizeof(TdigestSketch::Centroid), sizeof(c));
-    if (!std::isfinite(c.mean) || !std::isfinite(c.weight) || c.weight <= 0.0) {
-      if (centroidBuf) ValkeyModule_Free(centroidBuf);
-      if (bufferBuf) ValkeyModule_Free(bufferBuf);
-      return nullptr;
-    }
-    sumBuffered += c.weight;
-    maybeSketch->AppendBufferedForLoad(c.mean, c.weight);
-  }
-  if (centroidBuf) ValkeyModule_Free(centroidBuf);
-  if (bufferBuf) ValkeyModule_Free(bufferBuf);
-
-  if (!std::isfinite(sumMerged) || !std::isfinite(sumBuffered)) return nullptr;
-  if ((rawNumCentroids == 0 && mergedWeight != 0.0) || (rawNumCentroids > 0 && mergedWeight == 0.0)) {
-    return nullptr;
-  }
-  if ((rawNumBuffered == 0 && unmergedWeight != 0.0) || (rawNumBuffered > 0 && unmergedWeight == 0.0)) {
-    return nullptr;
-  }
-  if (rawNumCentroids > 0 && std::fabs(sumMerged - mergedWeight) > 1e-6 * std::max(1.0, mergedWeight)) {
-    return nullptr;
-  }
-  if (rawNumBuffered > 0 && std::fabs(sumBuffered - unmergedWeight) > 1e-6 * std::max(1.0, unmergedWeight)) {
-    return nullptr;
-  }
-
-  maybeSketch->SetBookkeepingForLoad(mergedWeight, unmergedWeight, rawMin, rawMax, numCompressions);
-
-  auto* sketch = static_cast<TdigestSketch*>(RMAlloc(sizeof(TdigestSketch)));
-  if (!sketch) return nullptr;
-  new (sketch) TdigestSketch(std::move(*maybeSketch));
-  return sketch;
+  auto centroids = ReadTdigestBlob(r);
+  if (!centroids) return nullptr;
+  auto buffered = ReadTdigestBlob(r);
+  if (!buffered) return nullptr;
+  hdr.numCentroids = centroids->count;
+  hdr.numBuffered = buffered->count;
+  return RestoreTdigest(hdr, centroids->bytes.get(), buffered->bytes.get());
 }
 
 // --- LOADCHUNK wire format ---
-
-#pragma pack(push, 1)
-struct TdigestWireHeader {
-  double compression;
-  double mergedWeight;
-  double unmergedWeight;
-  double rawMin;
-  double rawMax;
-  uint64_t numCompressions;
-  uint32_t numCentroids;
-  uint32_t numBuffered;
-};
-#pragma pack(pop)
 
 size_t TdigestComputeChunkSize(const TdigestSketch& sketch) {
   return sizeof(TdigestWireHeader) +
@@ -208,79 +183,15 @@ size_t TdigestSerializeChunk(const TdigestSketch& sketch, void* output) {
 
 TdigestSketch* TdigestDeserializeChunk(const void* data, size_t length) {
   if (length < sizeof(TdigestWireHeader)) return nullptr;
-
   TdigestWireHeader hdr{};
   std::memcpy(&hdr, data, sizeof(hdr));
-  const char* cursor = static_cast<const char*>(data) + sizeof(TdigestWireHeader);
-  size_t remaining = length - sizeof(TdigestWireHeader);
 
-  if (!ValidateTdigestFields(hdr.compression, hdr.numCentroids, hdr.numBuffered, hdr.mergedWeight,
-                              hdr.unmergedWeight, hdr.rawMin, hdr.rawMax)) {
-    return nullptr;
-  }
-
-  size_t centroidBytes = static_cast<size_t>(hdr.numCentroids) * sizeof(TdigestSketch::Centroid);
-  if (remaining < centroidBytes) return nullptr;
-  const char* centroidPtr = cursor;
-  cursor += centroidBytes;
-  remaining -= centroidBytes;
-
-  size_t bufferBytes = static_cast<size_t>(hdr.numBuffered) * sizeof(TdigestSketch::Centroid);
-  if (remaining < bufferBytes) return nullptr;
-  const char* bufferPtr = cursor;
-  cursor += bufferBytes;
-  remaining -= bufferBytes;
-
-  if (remaining != 0) return nullptr;
-
-  auto maybeSketch = TdigestSketch::Create(hdr.compression);
-  if (!maybeSketch) return nullptr;
-  if (!maybeSketch->AllocateForLoad(hdr.numCentroids, hdr.numBuffered)) return nullptr;
-
-  double sumMerged = 0.0;
-  double prevMean = -std::numeric_limits<double>::infinity();
-  for (uint32_t i = 0; i < hdr.numCentroids; i++) {
-    TdigestSketch::Centroid c{};
-    std::memcpy(&c, centroidPtr + static_cast<size_t>(i) * sizeof(c), sizeof(c));
-    if (!std::isfinite(c.mean) || !std::isfinite(c.weight) || c.weight <= 0.0 || c.mean < prevMean) {
-      return nullptr;
-    }
-    prevMean = c.mean;
-    sumMerged += c.weight;
-    maybeSketch->AppendCentroidForLoad(c.mean, c.weight);
-  }
-  double sumBuffered = 0.0;
-  for (uint32_t i = 0; i < hdr.numBuffered; i++) {
-    TdigestSketch::Centroid c{};
-    std::memcpy(&c, bufferPtr + static_cast<size_t>(i) * sizeof(c), sizeof(c));
-    if (!std::isfinite(c.mean) || !std::isfinite(c.weight) || c.weight <= 0.0) {
-      return nullptr;
-    }
-    sumBuffered += c.weight;
-    maybeSketch->AppendBufferedForLoad(c.mean, c.weight);
-  }
-
-  if (!std::isfinite(sumMerged) || !std::isfinite(sumBuffered)) return nullptr;
-  if ((hdr.numCentroids == 0 && hdr.mergedWeight != 0.0) || (hdr.numCentroids > 0 && hdr.mergedWeight == 0.0)) {
-    return nullptr;
-  }
-  if ((hdr.numBuffered == 0 && hdr.unmergedWeight != 0.0) || (hdr.numBuffered > 0 && hdr.unmergedWeight == 0.0)) {
-    return nullptr;
-  }
-  if (hdr.numCentroids > 0 && std::fabs(sumMerged - hdr.mergedWeight) > 1e-6 * std::max(1.0, hdr.mergedWeight)) {
-    return nullptr;
-  }
-  if (hdr.numBuffered > 0 && std::fabs(sumBuffered - hdr.unmergedWeight) > 1e-6 * std::max(1.0, hdr.unmergedWeight)) {
-    return nullptr;
-  }
-
-  maybeSketch->SetBookkeepingForLoad(hdr.mergedWeight, hdr.unmergedWeight, hdr.rawMin, hdr.rawMax,
-                                      hdr.numCompressions);
-
-  auto* sketch = static_cast<TdigestSketch*>(RMAlloc(sizeof(TdigestSketch)));
-  if (!sketch) return nullptr;
-  new (sketch) TdigestSketch(std::move(*maybeSketch));
-  return sketch;
+  // Compute in 64 bits and reject truncation or trailing bytes before
+  // splitting the contiguous payload into its two borrowed arrays.
+  const uint64_t centroidBytes = CentroidBytes(hdr.numCentroids);
+  if (length - sizeof(hdr) != centroidBytes + CentroidBytes(hdr.numBuffered)) return nullptr;
+  const auto* centroids = static_cast<const char*>(data) + sizeof(hdr);
+  return RestoreTdigest(hdr, centroids, centroids + centroidBytes);
 }
 
 // --- Module type callbacks ---
