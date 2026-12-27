@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Bloom and Cuckoo filter creation and transfer
+
+- Share filter creation, memory checks and key ownership for explicit reserves, first writes and chunk imports.
+  Keep separate option limits, layer formats, Cuckoo item counts, Bloom events and replicated cleanup of failed loads.
+
 ### Bloom sketch merges
 
 - Share source counting, key discovery and argument storage for CMS.MERGE and TDIGEST.MERGE. Preserve CMS weight
