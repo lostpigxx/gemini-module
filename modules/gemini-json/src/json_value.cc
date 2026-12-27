@@ -1594,6 +1594,17 @@ size_t JsonValue::MemoryUsage() const {
   return total;
 }
 
+// Both comparison modes require an exact match between integer nodes.
+static bool SameIntegerValue(const JsonValue* a, const JsonValue* b) {
+  if (a->IsUnsigned() != b->IsUnsigned()) return false;
+  return a->IsUnsigned() ? a->GetUnsigned() == b->GetUnsigned() : a->GetInteger() == b->GetInteger();
+}
+
+// Compact integer arrays contain only signed int64_t values in both comparison modes.
+static bool SameIntegerArray(const JsonValue* a, const JsonValue* b, uint32_t n) {
+  return std::memcmp(a->IntArrayData(), b->IntArrayData(), static_cast<size_t>(n) * sizeof(int64_t)) == 0;
+}
+
 static bool SameDoubleValue(double a, double b) {
   return a == b && std::signbit(a) == std::signbit(b);
 }
@@ -1604,9 +1615,7 @@ static bool SameNumericArray(const JsonValue* packed, const JsonValue* other, ui
   const bool integers = packed->IsIntArray();
   if (other->IsTypedArray()) {
     if (integers != other->IsIntArray()) return false;
-    if (integers) {
-      return std::memcmp(packed->IntArrayData(), other->IntArrayData(), static_cast<size_t>(n) * sizeof(int64_t)) == 0;
-    }
+    if (integers) return SameIntegerArray(packed, other, n);
     const double* values = packed->DoubleArrayData();
     return std::equal(values, values + n, other->DoubleArrayData(), SameDoubleValue);
   }
@@ -1633,8 +1642,7 @@ static bool SameTypedAtDepth(const JsonValue* a, const JsonValue* b, int depth) 
     case JsonType::kBool:
       return a->GetBool() == b->GetBool();
     case JsonType::kInteger:
-      if (a->IsUnsigned() != b->IsUnsigned()) return false;
-      return a->IsUnsigned() ? a->GetUnsigned() == b->GetUnsigned() : a->GetInteger() == b->GetInteger();
+      return SameIntegerValue(a, b);
     case JsonType::kNumber:
       return SameDoubleValue(a->GetNumber(), b->GetNumber());
     case JsonType::kString:
@@ -1668,8 +1676,7 @@ bool SameTypedJsonValue(const JsonValue* a, const JsonValue* b) {
 }
 
 static bool NumbersEqual(double a, double b) {
-  if (std::isnan(a) && std::isnan(b)) return true;
-  return a == b;
+  return a == b || (std::isnan(a) && std::isnan(b));
 }
 
 std::optional<int64_t> JsonValue::ExactInt64(double d) {
@@ -1692,130 +1699,101 @@ bool JsonValue::UintEqualsDouble(uint64_t u, double d) {
   return static_cast<uint64_t>(d) == u;
 }
 
+// DeepEqual permits numeric type changes only when the values match exactly.
+// Compare integers in their original domain, including the unsigned range.
+static bool EqualToDouble(const JsonValue& value, double number) {
+  if (value.Type() == JsonType::kNumber) return NumbersEqual(value.GetNumber(), number);
+  if (!value.IsInteger()) return false;
+  return value.IsUnsigned() ? JsonValue::UintEqualsDouble(value.GetUnsigned(), number)
+                            : JsonValue::IntEqualsDouble(value.GetInteger(), number);
+}
+
+static bool EqualToInteger(const JsonValue& value, int64_t integer) {
+  if (value.Type() == JsonType::kNumber) return JsonValue::IntEqualsDouble(integer, value.GetNumber());
+  return value.IsInteger() && !value.IsUnsigned() && value.GetInteger() == integer;
+}
+
+// Compare a typed numeric array with boxed or inline values. ArrayGet must
+// only be used on the ordinary array to avoid changing the storage layout.
+static bool DeepEqualMixedArray(const JsonValue* packed, const JsonValue* other, uint32_t n) {
+  if (packed->IsIntArray()) {
+    const auto* integers = packed->IntArrayData();
+    for (uint32_t i = 0; i < n; ++i) {
+      const auto* value = other->ArrayGet(i);
+      if (!value || !EqualToInteger(*value, integers[i])) return false;
+    }
+  } else {
+    const auto* numbers = packed->DoubleArrayData();
+    for (uint32_t i = 0; i < n; ++i) {
+      const auto* value = other->ArrayGet(i);
+      if (!value || !EqualToDouble(*value, numbers[i])) return false;
+    }
+  }
+  return true;
+}
+
+static bool DeepEqualDepth(const JsonValue* a, const JsonValue* b, int depth, EvalBudget* budget);
+
+static bool DeepEqualArrays(const JsonValue* a, const JsonValue* b, int depth, EvalBudget* budget) {
+  const uint32_t n = a->ArrayLen();
+  if (n != b->ArrayLen()) return false;
+  if (n == 0) return true;
+  const bool a_typed = a->IsTypedArray();
+  const bool b_typed = b->IsTypedArray();
+  // Typed comparisons charge the whole range even on a first-element miss.
+  if (budget && (a_typed || b_typed) && !budget->Charge(n)) return false;
+  if (a->IsIntArray() && b->IsIntArray()) return SameIntegerArray(a, b, n);
+  if (a->IsDoubleArray() && b->IsDoubleArray()) {
+    const auto* values = a->DoubleArrayData();
+    return std::equal(values, values + n, b->DoubleArrayData(), NumbersEqual);
+  }
+  if (a_typed && b_typed) {
+    if (!a->IsIntArray()) std::swap(a, b);
+    const auto* ints = a->IntArrayData();
+    return std::equal(ints, ints + n, b->DoubleArrayData(), JsonValue::IntEqualsDouble);
+  }
+  if (a_typed) return DeepEqualMixedArray(a, b, n);
+  if (b_typed) return DeepEqualMixedArray(b, a, n);
+  for (uint32_t i = 0; i < n; ++i) {
+    if (!DeepEqualDepth(a->ArrayGet(i), b->ArrayGet(i), depth + 1, budget)) return false;
+  }
+  return true;
+}
+
 static bool DeepEqualDepth(const JsonValue* a, const JsonValue* b, int depth, EvalBudget* budget) {
   if (budget && !budget->Charge()) return false;
   if (!a || !b || depth > kMaxJsonDepth) return false;
   if (a == b) return true;
 
-  if (a->Type() == JsonType::kInteger && b->Type() == JsonType::kInteger) {
-    if (a->IsUnsigned() != b->IsUnsigned()) return false;
-    return a->IsUnsigned() ? (a->GetUnsigned() == b->GetUnsigned())
-                           : (a->GetInteger() == b->GetInteger());
+  if (a->IsInteger() && b->IsInteger()) return SameIntegerValue(a, b);
+  if (a->Type() != b->Type()) {
+    if (a->Type() == JsonType::kNumber) return EqualToDouble(*b, a->GetNumber());
+    if (b->Type() == JsonType::kNumber) return EqualToDouble(*a, b->GetNumber());
+    return false;
   }
-  if (a->Type() == JsonType::kInteger && b->Type() == JsonType::kNumber) {
-    return a->IsUnsigned() ? JsonValue::UintEqualsDouble(a->GetUnsigned(), b->GetNumber())
-                           : JsonValue::IntEqualsDouble(a->GetInteger(), b->GetNumber());
-  }
-  if (a->Type() == JsonType::kNumber && b->Type() == JsonType::kInteger) {
-    return b->IsUnsigned() ? JsonValue::UintEqualsDouble(b->GetUnsigned(), a->GetNumber())
-                           : JsonValue::IntEqualsDouble(b->GetInteger(), a->GetNumber());
-  }
-
-  if (a->Type() != b->Type()) return false;
 
   switch (a->Type()) {
     case JsonType::kNull:
       return true;
     case JsonType::kBool:
       return a->GetBool() == b->GetBool();
-    case JsonType::kInteger:
-      return a->GetInteger() == b->GetInteger();
     case JsonType::kNumber:
       return NumbersEqual(a->GetNumber(), b->GetNumber());
     case JsonType::kString:
       if (budget && !budget->Charge(a->GetString().size() / 64)) return false;
       return a->GetString() == b->GetString();
-    case JsonType::kArray: {
-      uint32_t n = a->ArrayLen();
-      if (n != b->ArrayLen()) return false;
-      if (budget && (a->IsTypedArray() || b->IsTypedArray()) && !budget->Charge(n)) return false;
-      if (a->IsIntArray() && b->IsIntArray()) {
-        return n == 0 || std::memcmp(a->IntArrayData(), b->IntArrayData(),
-                                     static_cast<size_t>(n) * sizeof(int64_t)) == 0;
-      }
-      if (a->IsDoubleArray() && b->IsDoubleArray()) {
-        const double* da = a->DoubleArrayData();
-        const double* db = b->DoubleArrayData();
-        for (uint32_t i = 0; i < n; i++) {
-          if (!NumbersEqual(da[i], db[i])) return false;
-        }
-        return true;
-      }
-      if (a->IsTypedArray() || b->IsTypedArray()) {
-        for (uint32_t i = 0; i < n; i++) {
-          bool a_int = a->IsIntArray();
-          bool a_dbl = a->IsDoubleArray();
-          bool b_int = b->IsIntArray();
-          bool b_dbl = b->IsDoubleArray();
-          if (a_int && b_dbl) {
-            if (!JsonValue::IntEqualsDouble(a->IntArrayData()[i], b->DoubleArrayData()[i])) return false;
-          } else if (a_dbl && b_int) {
-            if (!JsonValue::IntEqualsDouble(b->IntArrayData()[i], a->DoubleArrayData()[i])) return false;
-          } else if (a_int) {
-            const JsonValue* bv = b->ArrayGet(i);
-            if (!bv) return false;
-            if (bv->Type() == JsonType::kInteger) {
-              if (bv->IsUnsigned() || a->IntArrayData()[i] != bv->GetInteger()) return false;
-            } else if (bv->Type() == JsonType::kNumber) {
-              if (!JsonValue::IntEqualsDouble(a->IntArrayData()[i], bv->GetNumber())) return false;
-            } else {
-              return false;
-            }
-          } else if (a_dbl) {
-            const JsonValue* bv = b->ArrayGet(i);
-            if (!bv) return false;
-            if (bv->Type() == JsonType::kNumber) {
-              if (!NumbersEqual(a->DoubleArrayData()[i], bv->GetNumber())) return false;
-            } else if (bv->Type() == JsonType::kInteger) {
-              bool eq = bv->IsUnsigned()
-                            ? JsonValue::UintEqualsDouble(bv->GetUnsigned(), a->DoubleArrayData()[i])
-                            : JsonValue::IntEqualsDouble(bv->GetInteger(), a->DoubleArrayData()[i]);
-              if (!eq) return false;
-            } else {
-              return false;
-            }
-          } else if (b_int) {
-            const JsonValue* av = a->ArrayGet(i);
-            if (!av) return false;
-            if (av->Type() == JsonType::kInteger) {
-              if (av->IsUnsigned() || av->GetInteger() != b->IntArrayData()[i]) return false;
-            } else if (av->Type() == JsonType::kNumber) {
-              if (!JsonValue::IntEqualsDouble(b->IntArrayData()[i], av->GetNumber())) return false;
-            } else {
-              return false;
-            }
-          } else {
-            const JsonValue* av = a->ArrayGet(i);
-            if (!av) return false;
-            if (av->Type() == JsonType::kNumber) {
-              if (!NumbersEqual(av->GetNumber(), b->DoubleArrayData()[i])) return false;
-            } else if (av->Type() == JsonType::kInteger) {
-              bool eq = av->IsUnsigned()
-                            ? JsonValue::UintEqualsDouble(av->GetUnsigned(), b->DoubleArrayData()[i])
-                            : JsonValue::IntEqualsDouble(av->GetInteger(), b->DoubleArrayData()[i]);
-              if (!eq) return false;
-            } else {
-              return false;
-            }
-          }
-        }
-        return true;
-      }
-      for (uint32_t i = 0; i < n; i++) {
-        if (!DeepEqualDepth(a->ArrayGet(i), b->ArrayGet(i), depth + 1, budget)) return false;
-      }
-      return true;
-    }
-    case JsonType::kObject: {
+    case JsonType::kArray:
+      return DeepEqualArrays(a, b, depth, budget);
+    case JsonType::kObject:
       if (a->ObjectLen() != b->ObjectLen()) return false;
-      for (uint32_t i = 0; i < a->ObjectLen(); i++) {
-        auto* other_val = b->ObjectGet(a->ObjectKeyAt(i));
-        if (!other_val || !DeepEqualDepth(a->ObjectValueAt(i), other_val, depth + 1, budget)) return false;
+      for (uint32_t i = 0; i < a->ObjectLen(); ++i) {
+        const auto* other = b->ObjectGet(a->ObjectKeyAt(i));
+        if (!other || !DeepEqualDepth(a->ObjectValueAt(i), other, depth + 1, budget)) return false;
       }
       return true;
-    }
+    default:
+      return false;
   }
-  return false;
 }
 
 bool JsonValue::DeepEqual(const JsonValue* other, EvalBudget* budget) const {

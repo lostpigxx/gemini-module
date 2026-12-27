@@ -1,4 +1,8 @@
 #include <gtest/gtest.h>
+
+#include <limits>
+
+#include "json_parse.h"
 #include "json_value.h"
 
 TEST(JsonValueTest, CreateNull) {
@@ -316,6 +320,15 @@ TEST(JsonValueTest, DeepEqualLargeIntPrecision) {
   EXPECT_FALSE(a->DeepEqual(b));
   EXPECT_TRUE(b->DeepEqual(c));
 
+  auto* negative = JsonValue::CreateInteger(-1);
+  auto* positive = JsonValue::CreateUnsigned(UINT64_MAX);
+  EXPECT_FALSE(negative->DeepEqual(positive));
+  EXPECT_FALSE(positive->DeepEqual(negative));
+  EXPECT_FALSE(SameTypedJsonValue(negative, positive));
+  EXPECT_FALSE(SameTypedJsonValue(positive, negative));
+  JsonValue::Destroy(negative);
+  JsonValue::Destroy(positive);
+
   auto* max_i = JsonValue::CreateInteger(INT64_MAX);
   auto* max_i_minus_1 = JsonValue::CreateInteger(INT64_MAX - 1);
   auto* max_d = JsonValue::CreateNumber(static_cast<double>(INT64_MAX)); // rounds to 2^63
@@ -372,7 +385,7 @@ TEST(JsonValueTest, MergeEqualityPreservesNumericArrayStorageInBothDirections) {
   }
 }
 
-TEST(JsonValueTest, MergeEqualityStopsAtTheDepthLimit) {
+TEST(JsonValueTest, EqualityStopsAtTheDepthLimit) {
   auto wrap = [](JsonValue* child) {
     auto* array = JsonValue::CreateArray();
     EXPECT_TRUE(array->ArrayAppend(child));
@@ -385,9 +398,84 @@ TEST(JsonValueTest, MergeEqualityStopsAtTheDepthLimit) {
     b = wrap(b);
   }
   EXPECT_TRUE(SameTypedJsonValue(a, b));
+  EXPECT_TRUE(a->DeepEqual(b));
   a = wrap(a);
   b = wrap(b);
   EXPECT_FALSE(SameTypedJsonValue(a, b));
+  EXPECT_FALSE(a->DeepEqual(b));
+  JsonValue::Destroy(a);
+  JsonValue::Destroy(b);
+}
+
+TEST(JsonValueTest, DeepEqualChargesCompactArraysBeforeComparingAnyElement) {
+  for (auto json : {"[1,2,3]", "[1.0,2.0,3.0]"}) {
+    auto* packed = JsonParse(json).value;
+    ASSERT_TRUE(packed && packed->IsTypedArray());
+    const auto bytes = packed->MemoryUsage();
+    auto* boxed = packed->CloneBoxedNumbers();
+    ASSERT_NE(boxed, nullptr);
+    for (bool equal : {true, false}) {
+      if (!equal) ASSERT_TRUE(boxed->ArrayReplace(0, JsonValue::CreateNull()));
+      for (bool reverse : {true, false}) {
+        auto* a = reverse ? packed : boxed;
+        auto* b = reverse ? boxed : packed;
+        EvalBudget exact;
+        exact.steps = 4;
+        EXPECT_EQ(a->DeepEqual(b, &exact), equal);
+        EXPECT_FALSE(exact.exhausted);
+        EXPECT_EQ(exact.steps, 0u);
+        EvalBudget short_budget;
+        short_budget.steps = 3;
+        EXPECT_FALSE(a->DeepEqual(b, &short_budget));
+        EXPECT_TRUE(short_budget.exhausted);
+        EXPECT_EQ(short_budget.steps, 2u);
+        EXPECT_TRUE(packed->IsTypedArray());
+        EXPECT_EQ(packed->MemoryUsage(), bytes);
+      }
+    }
+    JsonValue::Destroy(boxed);
+    JsonValue::Destroy(packed);
+  }
+}
+
+TEST(JsonValueTest, DeepEqualStopsChargingAtFirstMismatch) {
+  struct Case {
+    const char* left;
+    const char* right;
+    size_t steps;
+  };
+  const Case cases[] = {
+      {"[1,2]", "[1]", 1},
+      {"[false,2]", "[true,2]", 2},
+      {R"({"a":1})", R"({"b":1})", 1},
+      {R"({"a":[1,2]})", R"({"a":[1,3]})", 4},
+  };
+  for (const auto& test : cases) {
+    auto* a = JsonParse(test.left).value;
+    auto* b = JsonParse(test.right).value;
+    ASSERT_TRUE(a && b);
+    EvalBudget budget;
+    budget.steps = test.steps;
+    EXPECT_FALSE(a->DeepEqual(b, &budget));
+    EXPECT_EQ(budget.steps, 0u);
+    EXPECT_FALSE(budget.exhausted);
+    JsonValue::Destroy(a);
+    JsonValue::Destroy(b);
+  }
+}
+
+TEST(JsonValueTest, DeepEqualUsesTheSameFloatingRulesAcrossLayouts) {
+  const double values[] = {std::numeric_limits<double>::quiet_NaN(), -0.0};
+  auto* a = JsonValue::CreateDoubleArrayFrom(values, 2);
+  auto* b = JsonValue::CreateDoubleArrayFrom(values, 2);
+  ASSERT_TRUE(a && b);
+  b->DoubleArrayDataMut()[1] = 0.0;
+  EXPECT_TRUE(a->DeepEqual(b));
+  ASSERT_TRUE(b->EnsureBoxedArray());
+  EXPECT_TRUE(a->DeepEqual(b));
+  EXPECT_TRUE(b->DeepEqual(a));
+  ASSERT_TRUE(a->EnsureBoxedArray());
+  EXPECT_TRUE(a->DeepEqual(b));
   JsonValue::Destroy(a);
   JsonValue::Destroy(b);
 }
