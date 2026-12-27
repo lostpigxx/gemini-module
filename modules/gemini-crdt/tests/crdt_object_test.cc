@@ -874,6 +874,85 @@ TEST(CrdtObjectTest, SmallVecInlineAndPeersOnlyMergeDataChangedFlag) {
 // GMCD v2: Two-Phase Generation Folding / Writer Reclamation
 // ---------------------------------------------------------------------------
 
+TEST(CrdtObjectTest, FoldDistinguishesStoreAndTombstoneWritersFromContextOnlyWriters) {
+  for (CrdtType type : {CrdtType::kSet, CrdtType::kMvReg, CrdtType::kMap}) {
+    SCOPED_TRACE(static_cast<int>(type));
+    CrdtObject obj;
+    obj.InitPayload(type);
+    obj.write_gen = 2;
+    auto add = [&](std::string_view site, uint64_t gen) {
+      Dot dot{obj.tables.InternWriter(site, gen, 1), 1};
+      obj.ctx.AddDot(dot);
+      return dot;
+    };
+    // Deliberately use non-canonical site order so the retained writer IDs change.
+    const Dot live = add("z", 0);
+    const Dot removed = add("c", 0);
+    const Dot remover = add("a", 0);
+    const Dot obsolete = add("d", 0);
+    add("b", 1);
+    if (obj.Set()) obj.AddSetDot("v", live);
+    if (obj.Reg()) obj.AddRegEntry(live, "v");
+    if (obj.Map()) obj.AddMapRegEntry("f", live, "v");
+    obj.tombstones[remover].push_back(removed);
+    obj.gc_floor.AddDot(obsolete);
+    auto& peer = obj.peers[obj.tables.InternSite("peer")];
+    peer.ctx.AddDot(obsolete);
+    peer.write_gen = 2;
+    std::string why;
+    ASSERT_TRUE(obj.CheckInvariants(&why)) << why;
+    EXPECT_EQ(obj.ReclaimableWritersBelow(0), 0u);
+    ASSERT_EQ(obj.ReclaimableWritersBelow(1), 1u);
+
+    // Compaction keeps context references. Folding can retire them below the boundary.
+    const auto before = StateBytes(obj);
+    EXPECT_EQ(obj.CompactTables(), 0u);
+    EXPECT_EQ(StateBytes(obj), before);
+    const auto old = obj.tables.FindWriter("d", 0, 1);
+    ASSERT_GE(old, 0);
+    std::vector<uint32_t> remap;
+    bool changed = false;
+    EXPECT_EQ(obj.ApplyFold(1, &changed, &remap), 1u);
+    EXPECT_TRUE(changed);
+    ASSERT_EQ(remap.size(), 5u);
+    EXPECT_EQ(remap[old], CrdtState::kDropWriter);
+    EXPECT_EQ(obj.tables.WriterCount(), 4u);
+    EXPECT_EQ(obj.tables.FindWriter("d", 0, 1), -1);
+    EXPECT_GE(obj.tables.FindWriter("b", 1, 1), 0);
+    EXPECT_TRUE(obj.gc_floor.Empty());
+    ASSERT_EQ(obj.peers.size(), 1u);
+    EXPECT_TRUE(obj.peers.begin()->second.ctx.Empty());
+    EXPECT_EQ(obj.peers.begin()->second.write_gen, 2u);
+    EXPECT_EQ(obj.ReclaimableWritersBelow(1), 0u);
+    EXPECT_TRUE(obj.CheckInvariants(&why)) << why;
+  }
+}
+
+TEST(CrdtObjectTest, ReclamationCountsResetReferencesForBothCounterLocations) {
+  for (CrdtType type : {CrdtType::kCounter, CrdtType::kMap}) {
+    SCOPED_TRACE(static_cast<int>(type));
+    CrdtObject obj;
+    obj.InitPayload(type);
+    obj.write_gen = 3;
+    obj.folded_gen = 1;
+    auto writer = [&](uint64_t gen, uint64_t id) {
+      auto w = obj.tables.InternWriter("dc", gen, id);
+      obj.ctx.AddDot(Dot{w, 1});
+      return w;
+    };
+    auto& counter = obj.Counter() ? *obj.Counter() : obj.Map()->fields[RmString("f")].counter;
+    counter.slots[writer(1, 1)] = CounterSlot{2, 0, 1, 1};
+    const auto observed = writer(1, 2);
+    counter.bases[observed] = CounterBase{1, 0, 1, 1, Dot{writer(2, 3), 1}};
+    counter.folded = FoldedCounter{true, 0, 1, Dot{writer(2, 4), 1}};
+    writer(2, 5);  // No payload reference.
+    std::string why;
+    ASSERT_TRUE(obj.CheckInvariants(&why)) << why;
+    EXPECT_EQ(obj.ReclaimableWritersBelow(2), 0u);
+    EXPECT_EQ(obj.ReclaimableWritersBelow(3), 1u);
+  }
+}
+
 TEST(CrdtObjectTest, V2WriterReclamationAcrossAllTypesAndMapDeletedCounter) {
   // 1. Counter: 20 restarts across 2 sites -> fold gen 0 -> 0 writers in ctx, value preserved,
   //    then subsequent writes and CLEAR work cleanly.

@@ -4,6 +4,8 @@
 #include <map>
 #include <set>
 
+#include "crdt_writer_refs.h"
+
 namespace gemini_crdt {
 
 namespace {
@@ -563,13 +565,7 @@ void CrdtState::AddMapRegEntry(std::string_view field, const Dot& d, std::string
 }
 
 void CrdtState::CollectStoreDots(std::vector<Dot>* out) const {
-  if (const SetState* s = Set()) {
-    for (const auto& [d, m] : s->by_dot) out->push_back(d);
-  } else if (const RegisterState* r = Reg()) {
-    for (const auto& e : r->entries) out->push_back(e.dot);
-  } else if (const MapState* m = Map()) {
-    for (const auto& [d, f] : m->by_dot) out->push_back(d);
-  }
+  ForEachStoreDot(*this, [&](const Dot& dot) { out->push_back(dot); });
 }
 
 void CrdtState::CollectStoreDotsInRange(uint32_t writer, uint64_t lo, uint64_t hi, std::vector<Dot>* out) const {
@@ -1349,51 +1345,74 @@ size_t CrdtState::CompactTombstones(size_t max_tombstones, CausalContext* effect
   return ApplyFloor(floor, effective, changed);
 }
 
-size_t CrdtState::CompactTables(std::vector<uint32_t>* remap_out) {
-  std::vector<bool> wused(tables.WriterCount(), false);
-  std::vector<bool> sused(tables.SiteCount(), false);
-  auto use_w = [&](uint32_t w) {
-    if (w < wused.size()) {
-      wused[w] = true;
-      sused[tables.Writer(w).site] = true;
-    }
+namespace {
+
+// Folding can retire context-only writers. Table compaction must additionally
+// preserve every writer still named by a local, GC or peer context.
+std::vector<uint8_t> RetainedWriters(const CrdtState& state) {
+  // One byte per writer avoids read-modify-write on repeated marks (at most 64 KiB).
+  std::vector<uint8_t> keep(state.tables.WriterCount(), 0);
+  auto mark = [&](uint32_t w) {
+    if (w < keep.size()) keep[w] = true;
   };
+  ForEachPayloadWriter(state, mark);
+  ForEachTombstoneWriter(state.tombstones, mark);
+  return keep;
+}
+
+void RemapRegisterEntries(RmVector<RegEntry>& entries, const std::vector<uint32_t>& wmap) {
+  for (auto& entry : entries) entry.dot.writer = wmap[entry.dot.writer];
+  std::sort(entries.begin(), entries.end(), [](const RegEntry& a, const RegEntry& b) { return a.dot < b.dot; });
+}
+
+// Payload dots still refer to the old table. Remap them before replacing it,
+// rebuilding secondary indexes only for types that own one.
+void RemapPayload(CrdtState& state, const std::vector<uint32_t>& wmap) {
+  if (auto* c = state.Counter()) {
+    RemapCounter(c, wmap);
+  } else if (auto* set = state.Set()) {
+    for (auto& [member, dots] : set->members) {
+      for (Dot& dot : dots) dot.writer = wmap[dot.writer];
+      std::sort(dots.begin(), dots.end());
+    }
+    state.RebuildIndexes();
+  } else if (auto* reg = state.Reg()) {
+    RemapRegisterEntries(reg->entries, wmap);
+  } else if (auto* map = state.Map()) {
+    for (auto& [field, value] : map->fields) {
+      RemapRegisterEntries(value.regs, wmap);
+      RemapCounter(&value.counter, wmap);
+    }
+    state.RebuildIndexes();
+  }
+}
+
+}  // namespace
+
+size_t CrdtState::CompactTables(std::vector<uint32_t>* remap_out) {
+  auto wused = RetainedWriters(*this);
+  std::vector<bool> sused(tables.SiteCount(), false);
   auto use_ctx = [&](const CausalContext& c) {
     for (const auto& [w, list] : c.Writers()) {
-      if (!list.empty()) use_w(w);
+      if (!list.empty() && w < wused.size()) wused[w] = true;
     }
   };
-  auto use_counter = [&](const CounterState& c) {
-    if (c.folded.active && c.folded.reset_gen > 0) use_w(c.folded.rdot.writer);
-    for (const auto& [w, s] : c.slots) use_w(w);
-    for (const auto& [w, b] : c.bases) {
-      use_w(w);
-      use_w(b.rdot.writer);
-    }
-  };
-
   use_ctx(ctx);
   use_ctx(gc_floor);
-  for (auto it = peers.begin(); it != peers.end();) {
-    if (it->second.Empty()) {
-      it = peers.erase(it);
-    } else {
-      sused[it->first] = true;
-      use_ctx(it->second.ctx);
-      ++it;
-    }
+  for (const auto& [site, peer] : peers) {
+    if (peer.Empty()) continue;
+    sused[site] = true;
+    use_ctx(peer.ctx);
   }
-  for (const auto& [r, dr] : tombstones) {
-    use_w(r.writer);
-    for (const Dot& x : dr) use_w(x.writer);
+
+  std::vector<uint32_t> kept_writers;
+  for (uint32_t w = 0; w < wused.size(); ++w) {
+    if (!wused[w]) continue;
+    sused[tables.Writer(w).site] = true;
+    kept_writers.push_back(w);
   }
-  std::vector<Dot> store;
-  CollectStoreDots(&store);
-  for (const Dot& d : store) use_w(d.writer);
-  if (const CounterState* c = Counter()) use_counter(*c);
-  if (const MapState* m = Map()) {
-    for (const auto& [f, fs] : m->fields) use_counter(fs.counter);
-  }
+  std::sort(kept_writers.begin(), kept_writers.end(),
+            [&](uint32_t a, uint32_t b) { return tables.CompareWriters(a, b) < 0; });
 
   std::vector<uint32_t> kept_sites;
   for (uint32_t s = 0; s < sused.size(); ++s) {
@@ -1401,13 +1420,6 @@ size_t CrdtState::CompactTables(std::vector<uint32_t>* remap_out) {
   }
   std::sort(kept_sites.begin(), kept_sites.end(),
             [&](uint32_t a, uint32_t b) { return tables.SiteName(a) < tables.SiteName(b); });
-
-  std::vector<uint32_t> kept_writers;
-  for (uint32_t w = 0; w < wused.size(); ++w) {
-    if (wused[w]) kept_writers.push_back(w);
-  }
-  std::sort(kept_writers.begin(), kept_writers.end(),
-            [&](uint32_t a, uint32_t b) { return tables.CompareWriters(a, b) < 0; });
 
   const size_t dropped = tables.WriterCount() - kept_writers.size();
   WriterTable new_tables;
@@ -1442,27 +1454,7 @@ size_t CrdtState::CompactTables(std::vector<uint32_t>* remap_out) {
   }
   tombstones = std::move(new_tombs);
 
-  if (CounterState* c = Counter()) {
-    RemapCounter(c, wmap);
-  } else if (SetState* s = Set()) {
-    for (auto& [member, dots] : s->members) {
-      for (Dot& d : dots) d.writer = wmap[d.writer];
-      std::sort(dots.begin(), dots.end());
-    }
-    RebuildIndexes();
-  } else if (RegisterState* r = Reg()) {
-    for (auto& e : r->entries) e.dot.writer = wmap[e.dot.writer];
-    std::sort(r->entries.begin(), r->entries.end(),
-              [](const RegEntry& a, const RegEntry& b) { return a.dot < b.dot; });
-  } else if (MapState* m = Map()) {
-    for (auto& [field, fs] : m->fields) {
-      for (auto& e : fs.regs) e.dot.writer = wmap[e.dot.writer];
-      std::sort(fs.regs.begin(), fs.regs.end(), [](const RegEntry& a, const RegEntry& b) { return a.dot < b.dot; });
-      RemapCounter(&fs.counter, wmap);
-    }
-    RebuildIndexes();
-  }
-
+  RemapPayload(*this, wmap);
   tables = std::move(new_tables);
   if (remap_out) *remap_out = std::move(wmap);
   return dropped;
@@ -1528,26 +1520,7 @@ size_t CrdtState::WritersInGen(uint64_t g) const {
 
 size_t CrdtState::ReclaimableWritersBelow(uint64_t g) const {
   if (g == 0) return 0;
-  std::vector<bool> keep(tables.WriterCount(), false);
-  std::vector<Dot> store;
-  CollectStoreDots(&store);
-  for (const Dot& d : store) keep[d.writer] = true;
-  for (const auto& [r, dr] : tombstones) {
-    keep[r.writer] = true;
-    for (const Dot& x : dr) keep[x.writer] = true;
-  }
-  auto mark_counter = [&](const CounterState& c) {
-    if (c.folded.active && c.folded.reset_gen > 0) keep[c.folded.rdot.writer] = true;
-    for (const auto& [w, s] : c.slots) keep[w] = true;
-    for (const auto& [w, b] : c.bases) {
-      keep[w] = true;
-      keep[b.rdot.writer] = true;
-    }
-  };
-  if (const CounterState* c = Counter()) mark_counter(*c);
-  if (const MapState* m = Map()) {
-    for (const auto& [f, fs] : m->fields) mark_counter(fs.counter);
-  }
+  const auto keep = RetainedWriters(*this);
   size_t n = 0;
   for (const auto& [w, list] : ctx.Writers()) {
     if (!list.empty() && tables.Writer(w).gen < g && !keep[w]) ++n;
@@ -1574,27 +1547,7 @@ size_t CrdtState::ApplyFold(uint64_t target_folded_gen, bool* changed, std::vect
     EraseEmptyFields();
   }
 
-  std::vector<bool> keep(tables.WriterCount(), false);
-  std::vector<Dot> store;
-  CollectStoreDots(&store);
-  for (const Dot& d : store) keep[d.writer] = true;
-  for (const auto& [r, dr] : tombstones) {
-    keep[r.writer] = true;
-    for (const Dot& x : dr) keep[x.writer] = true;
-  }
-  auto mark_counter = [&](const CounterState& c) {
-    if (c.folded.active && c.folded.reset_gen > 0) keep[c.folded.rdot.writer] = true;
-    for (const auto& [w, s] : c.slots) keep[w] = true;
-    for (const auto& [w, b] : c.bases) {
-      keep[w] = true;
-      keep[b.rdot.writer] = true;
-    }
-  };
-  if (const CounterState* c = Counter()) mark_counter(*c);
-  if (const MapState* m = Map()) {
-    for (const auto& [f, fs] : m->fields) mark_counter(fs.counter);
-  }
-
+  const auto keep = RetainedWriters(*this);
   size_t reclaimed = 0;
   for (uint32_t w = 0; w < tables.WriterCount(); ++w) {
     if (tables.Writer(w).gen >= target_folded_gen || keep[w]) continue;

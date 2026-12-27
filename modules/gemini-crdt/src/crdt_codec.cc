@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 
+#include "crdt_writer_refs.h"
 #include "gemini_binary.h"
 
 namespace gemini_crdt {
@@ -42,34 +43,16 @@ class Canon {
     sused_[t_.Writer(w).site] = true;
   }
   void UseSite(uint32_t s) { sused_[s] = true; }
-  void UseDot(const Dot& d) { UseWriter(d.writer); }
   void UseCtx(const CausalContext& c) {
     for (const auto& [w, list] : c.Writers()) {
       if (!list.empty()) UseWriter(w);
     }
   }
-  void UseCounter(const CounterState& c) {
-    if (c.folded.active && c.folded.reset_gen > 0) UseDot(c.folded.rdot);
-    for (const auto& [w, s] : c.slots) UseWriter(w);
-    for (const auto& [w, b] : c.bases) {
-      UseWriter(w);
-      UseDot(b.rdot);
-    }
-  }
   void UsePayload(const CrdtState& st) {
-    std::vector<Dot> dots;
-    st.CollectStoreDots(&dots);
-    for (const Dot& d : dots) UseDot(d);
-    if (const CounterState* c = st.Counter()) UseCounter(*c);
-    if (const MapState* m = st.Map()) {
-      for (const auto& [f, fs] : m->fields) UseCounter(fs.counter);
-    }
+    ForEachPayloadWriter(st, [&](uint32_t w) { UseWriter(w); });
   }
   void UseTombstones(const TombstoneMap& tm) {
-    for (const auto& [r, dr] : tm) {
-      UseDot(r);
-      for (const Dot& x : dr) UseDot(x);
-    }
+    ForEachTombstoneWriter(tm, [&](uint32_t w) { UseWriter(w); });
   }
   void UsePeers(const PeerMap& pm) {
     for (const auto& [s, p] : pm) {
