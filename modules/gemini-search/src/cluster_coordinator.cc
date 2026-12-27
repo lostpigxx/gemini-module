@@ -1,5 +1,6 @@
 #include "cluster_coordinator.h"
 #include "search_internal.h"
+#include "search_reply.h"
 
 #include <algorithm>
 #include <atomic>
@@ -662,16 +663,10 @@ struct SearchShardEndpoint {
 
 constexpr int kMaxSlotMovedRetries = 16;
 
-struct ClusterSearchFinalRow {
-  std::string doc_id;
-  double score = 0.0;
-  std::string sort_str;
+struct ClusterSearchFinalRow : FetchedSearchRow {
+  bool fetched = false;
   bool has_yield_dist = false;
   double yield_dist = 0;
-  bool fetched = false;
-  bool has_payload = false;
-  std::string payload;
-  std::vector<std::pair<std::string, std::string>> fields;
 };
 
 struct ClusterSearchContext {
@@ -726,163 +721,10 @@ int ClusterSearchReplyCallback(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv
     return ValkeyModule_ReplyWithError(ctx, sctx.error_msg.c_str());
   }
 
-  if (sctx.count_only) {
-    if (IsResp3Client(ctx)) {
-      ValkeyModule_ReplyWithMap(ctx, 3);
-      ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
-      ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(sctx.global_total));
-      ValkeyModule_ReplyWithSimpleString(ctx, "results");
-      ValkeyModule_ReplyWithArray(ctx, 0);
-      ValkeyModule_ReplyWithSimpleString(ctx, "warning");
-      ValkeyModule_ReplyWithArray(ctx, 0);
-    } else {
-      ValkeyModule_ReplyWithArray(ctx, 1);
-      ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(sctx.global_total));
-    }
-    return VALKEYMODULE_OK;
-  }
+  if (sctx.count_only) return ReplySearchCount(ctx, static_cast<long long>(sctx.global_total));
 
-  const auto& plan = sctx.plan;
-  long returned = static_cast<long>(sctx.final_rows.size());
-  long long total_hits = static_cast<long long>(
-      std::max<uint64_t>(sctx.global_total, sctx.final_rows.size()));
-
-  if (plan.is_knn) {
-    if (IsResp3Client(ctx)) {
-      ValkeyModule_ReplyWithMap(ctx, 3);
-      ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
-      ValkeyModule_ReplyWithLongLong(ctx, total_hits);
-      ValkeyModule_ReplyWithSimpleString(ctx, "results");
-      ValkeyModule_ReplyWithArray(ctx, returned);
-      for (const auto& row : sctx.final_rows) {
-        long doc_pairs = 1 + (plan.withpayloads ? 1 : 0) + (plan.nocontent ? 0 : 1);
-        ValkeyModule_ReplyWithMap(ctx, doc_pairs);
-        ValkeyModule_ReplyWithSimpleString(ctx, "id");
-        ValkeyModule_ReplyWithStringBuffer(ctx, row.doc_id.data(), row.doc_id.size());
-        if (plan.withpayloads) {
-          ValkeyModule_ReplyWithSimpleString(ctx, "payload");
-          if (row.has_payload) {
-            ValkeyModule_ReplyWithStringBuffer(ctx, row.payload.data(), row.payload.size());
-          } else {
-            ValkeyModule_ReplyWithNull(ctx);
-          }
-        }
-        if (!plan.nocontent) {
-          ValkeyModule_ReplyWithSimpleString(ctx, "extra_attributes");
-          ValkeyModule_ReplyWithMap(ctx, static_cast<long>(row.fields.size()));
-          for (const auto& [k, v] : row.fields) {
-            ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-            ValkeyModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
-          }
-        }
-      }
-      ValkeyModule_ReplyWithSimpleString(ctx, "warning");
-      ValkeyModule_ReplyWithArray(ctx, 0);
-      return VALKEYMODULE_OK;
-    }
-    long mult = 1 + (plan.withpayloads ? 1 : 0) + (plan.nocontent ? 0 : 1);
-    ValkeyModule_ReplyWithArray(ctx, 1 + returned * mult);
-    ValkeyModule_ReplyWithLongLong(ctx, total_hits);
-    for (const auto& row : sctx.final_rows) {
-      ValkeyModule_ReplyWithStringBuffer(ctx, row.doc_id.data(), row.doc_id.size());
-      if (plan.withpayloads) {
-        if (row.has_payload) {
-          ValkeyModule_ReplyWithStringBuffer(ctx, row.payload.data(), row.payload.size());
-        } else {
-          ValkeyModule_ReplyWithNull(ctx);
-        }
-      }
-      if (!plan.nocontent) {
-        ValkeyModule_ReplyWithArray(ctx, static_cast<long>(row.fields.size()) * 2);
-        for (const auto& [k, v] : row.fields) {
-          ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-          ValkeyModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
-        }
-      }
-    }
-    return VALKEYMODULE_OK;
-  }
-
-  bool emit_sortkey = !plan.withscores && plan.withsortkeys && plan.has_sortby;
-  if (IsResp3Client(ctx)) {
-    ValkeyModule_ReplyWithMap(ctx, 3);
-    ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
-    ValkeyModule_ReplyWithLongLong(ctx, total_hits);
-    ValkeyModule_ReplyWithSimpleString(ctx, "results");
-    ValkeyModule_ReplyWithArray(ctx, returned);
-    for (const auto& row : sctx.final_rows) {
-      long doc_pairs = 1 + (plan.withscores ? 1 : 0) + (emit_sortkey ? 1 : 0) +
-                       (plan.withpayloads ? 1 : 0) + (plan.nocontent ? 0 : 1);
-      ValkeyModule_ReplyWithMap(ctx, doc_pairs);
-      ValkeyModule_ReplyWithSimpleString(ctx, "id");
-      ValkeyModule_ReplyWithStringBuffer(ctx, row.doc_id.data(), row.doc_id.size());
-      if (plan.withscores) {
-        ValkeyModule_ReplyWithSimpleString(ctx, "score");
-        ValkeyModule_ReplyWithDouble(ctx, row.score);
-      }
-      if (emit_sortkey) {
-        ValkeyModule_ReplyWithSimpleString(ctx, "sortkey");
-        ValkeyModule_ReplyWithStringBuffer(ctx, row.sort_str.data(), row.sort_str.size());
-      }
-      if (plan.withpayloads) {
-        ValkeyModule_ReplyWithSimpleString(ctx, "payload");
-        if (row.has_payload) {
-          ValkeyModule_ReplyWithStringBuffer(ctx, row.payload.data(), row.payload.size());
-        } else {
-          ValkeyModule_ReplyWithNull(ctx);
-        }
-      }
-      if (!plan.nocontent) {
-        ValkeyModule_ReplyWithSimpleString(ctx, "extra_attributes");
-        ValkeyModule_ReplyWithMap(ctx, static_cast<long>(row.fields.size()));
-        for (const auto& [k, v] : row.fields) {
-          ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-          ValkeyModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
-        }
-      }
-    }
-    ValkeyModule_ReplyWithSimpleString(ctx, "warning");
-    ValkeyModule_ReplyWithArray(ctx, 0);
-    return VALKEYMODULE_OK;
-  }
-  long mult = 1 + (plan.withscores ? 1 : 0) + (emit_sortkey ? 1 : 0) +
-              (plan.withpayloads ? 1 : 0) + (plan.nocontent ? 0 : 1);
-  ValkeyModule_ReplyWithArray(ctx, 1 + returned * mult);
-  ValkeyModule_ReplyWithLongLong(ctx, total_hits);
-
-  for (const auto& row : sctx.final_rows) {
-    ValkeyModule_ReplyWithStringBuffer(ctx, row.doc_id.data(), row.doc_id.size());
-    if (plan.withscores) {
-      std::string score_str = std::to_string(row.score);
-      if (plan.explainscore) {
-        ValkeyModule_ReplyWithArray(ctx, 2);
-        ValkeyModule_ReplyWithStringBuffer(ctx, score_str.data(), score_str.size());
-        std::string expl = plan.scorer_name + "(score=" + score_str + ")";
-        ValkeyModule_ReplyWithArray(ctx, 1);
-        ValkeyModule_ReplyWithStringBuffer(ctx, expl.data(), expl.size());
-      } else {
-        ValkeyModule_ReplyWithStringBuffer(ctx, score_str.data(), score_str.size());
-      }
-    }
-    if (emit_sortkey) {
-      ValkeyModule_ReplyWithStringBuffer(ctx, row.sort_str.data(), row.sort_str.size());
-    }
-    if (plan.withpayloads) {
-      if (row.has_payload) {
-        ValkeyModule_ReplyWithStringBuffer(ctx, row.payload.data(), row.payload.size());
-      } else {
-        ValkeyModule_ReplyWithNull(ctx);
-      }
-    }
-    if (!plan.nocontent) {
-      ValkeyModule_ReplyWithArray(ctx, static_cast<long>(row.fields.size()) * 2);
-      for (const auto& [k, v] : row.fields) {
-        ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-        ValkeyModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
-      }
-    }
-  }
-  return VALKEYMODULE_OK;
+  const auto total = static_cast<long long>(std::max<uint64_t>(sctx.global_total, sctx.final_rows.size()));
+  return ReplyFetchedSearch(ctx, sctx.plan, sctx.plan.is_knn, total, sctx.final_rows);
 }
 
 int ClusterSearchTimeoutCallback(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*argc*/) {
@@ -1064,7 +906,7 @@ void FinishSearchMerge(const std::shared_ptr<ClusterSearchContext>& sctx) {
         ClusterSearchFinalRow row;
         row.doc_id = std::move(w.doc_id);
         row.score = w.score;
-        row.sort_str = std::move(w.sort_str);
+        row.sort_key = std::move(w.sort_str);
         row.has_yield_dist = w.has_yield_dist;
         row.yield_dist = w.yield_dist;
         sctx->final_rows.push_back(std::move(row));

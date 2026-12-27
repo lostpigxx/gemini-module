@@ -4,6 +4,7 @@
 #include "cluster_topology.h"
 #include "search_arguments.h"
 #include "search_internal.h"
+#include "search_reply.h"
 #include "search_shard_read.h"
 #include "hybrid_fusion.h"
 #include "query_parser.h"
@@ -1083,23 +1084,6 @@ static void SortScorePage(std::vector<ScoredResult>& scored_results, const Searc
   }
 }
 
-// LIMIT 0 0 has no rows to encode, even when score or payload flags are set.
-static int ReplySearchCount(ValkeyModuleCtx* ctx, long long total) {
-  if (IsResp3Client(ctx)) {
-    ValkeyModule_ReplyWithMap(ctx, 3);
-    ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
-    ValkeyModule_ReplyWithLongLong(ctx, total);
-    ValkeyModule_ReplyWithSimpleString(ctx, "results");
-    ValkeyModule_ReplyWithArray(ctx, 0);
-    ValkeyModule_ReplyWithSimpleString(ctx, "warning");
-    ValkeyModule_ReplyWithArray(ctx, 0);
-  } else {
-    ValkeyModule_ReplyWithArray(ctx, 1);
-    ValkeyModule_ReplyWithLongLong(ctx, total);
-  }
-  return VALKEYMODULE_OK;
-}
-
 // A worker reports "timeout", while the blocked-client callback uses "timed out".
 // ON_TIMEOUT RETURN sends the same one-element array on both protocols.
 static int ReplySearchTimeout(ValkeyModuleCtx* ctx, const char* error) {
@@ -1418,96 +1402,12 @@ std::string PaginateSearch(const IndexEntry& entry, const SearchRequest& request
   return {};
 }
 
-void ReplySearchScore(ValkeyModuleCtx* ctx, const SearchOptions& opts, double score, bool resp3) {
-  if (resp3) {
-    ValkeyModule_ReplyWithSimpleString(ctx, "score");
-    ValkeyModule_ReplyWithDouble(ctx, score);
-    return;
-  }
-  const auto value = std::to_string(score);
-  if (opts.explainscore) ValkeyModule_ReplyWithArray(ctx, 2);
-  ValkeyModule_ReplyWithCString(ctx, value.c_str());
-  if (opts.explainscore) {
-    const std::string explanation = opts.scorer_name + "(score=" + value + ")";
-    ValkeyModule_ReplyWithArray(ctx, 1);
-    ValkeyModule_ReplyWithCString(ctx, explanation.c_str());
-  }
-}
-
-bool EmitSearchSortKey(const SearchOptions& opts, bool knn) {
-  return !knn && !opts.withscores && opts.withsortkeys && opts.has_sortby;
-}
-
-// Both reply paths write the same row envelope. Synchronous fields are read
-// under the index lock. Worker fields are owned by the blocked-client holder.
-class SearchReply {
- public:
-  SearchReply(ValkeyModuleCtx* ctx, const SearchOptions& opts, bool knn, long long total, long returned)
-      : ctx_(ctx),
-        opts_(opts),
-        resp3_(IsResp3Client(ctx)),
-        scores_(!knn && opts.withscores),
-        sortkeys_(EmitSearchSortKey(opts, knn)),
-        width_(1 + scores_ + sortkeys_ + opts.withpayloads + !opts.nocontent) {
-    if (resp3_) {
-      ValkeyModule_ReplyWithMap(ctx_, 3);
-      ValkeyModule_ReplyWithSimpleString(ctx_, "total_results");
-      ValkeyModule_ReplyWithLongLong(ctx_, total);
-      ValkeyModule_ReplyWithSimpleString(ctx_, "results");
-      ValkeyModule_ReplyWithArray(ctx_, returned);
-    } else {
-      ValkeyModule_ReplyWithArray(ctx_, 1 + returned * width_);
-      ValkeyModule_ReplyWithLongLong(ctx_, total);
-    }
-  }
-
-  bool IsResp3() const { return resp3_; }
-
-  void BeginRow(const std::string& id, double score, const std::string& sort_key, bool has_payload,
-                std::string_view payload) const {
-    if (resp3_) {
-      ValkeyModule_ReplyWithMap(ctx_, width_);
-      ValkeyModule_ReplyWithSimpleString(ctx_, "id");
-    }
-    ValkeyModule_ReplyWithStringBuffer(ctx_, id.data(), id.size());
-    if (scores_) ReplySearchScore(ctx_, opts_, score, resp3_);
-    if (sortkeys_) {
-      if (resp3_) ValkeyModule_ReplyWithSimpleString(ctx_, "sortkey");
-      ValkeyModule_ReplyWithStringBuffer(ctx_, sort_key.data(), sort_key.size());
-    }
-    if (opts_.withpayloads) {
-      if (resp3_) ValkeyModule_ReplyWithSimpleString(ctx_, "payload");
-      if (has_payload)
-        ValkeyModule_ReplyWithStringBuffer(ctx_, payload.data(), payload.size());
-      else
-        ValkeyModule_ReplyWithNull(ctx_);
-    }
-    if (resp3_ && !opts_.nocontent) ValkeyModule_ReplyWithSimpleString(ctx_, "extra_attributes");
-  }
-
-  int Finish() const {
-    if (resp3_) {
-      ValkeyModule_ReplyWithSimpleString(ctx_, "warning");
-      ValkeyModule_ReplyWithArray(ctx_, 0);
-    }
-    return VALKEYMODULE_OK;
-  }
-
- private:
-  ValkeyModuleCtx* ctx_;
-  const SearchOptions& opts_;
-  bool resp3_;
-  bool scores_;
-  bool sortkeys_;
-  long width_;
-};
-
 // Borrow the matching distance only while visiting a row. KNN always supplies
 // one, whereas a vector range can be just one branch of a larger expression.
 template <class Visitor>
 void VisitSearchPage(const IndexEntry& entry, const SearchRequest& request, const SearchPage& page, Visitor visit) {
   const auto& opts = request.opts;
-  const bool sortkeys = EmitSearchSortKey(opts, request.parsed.has_knn);
+  const bool sortkeys = gemini_search::EmitSearchSortKey(opts, request.parsed.has_knn);
   const bool need_doc = !opts.nocontent || opts.withpayloads || sortkeys;
   auto emit = [&](const std::string& id, double score, const float* distance) {
     const auto* doc = need_doc ? entry.doc_store.Get(id) : nullptr;
@@ -1533,7 +1433,7 @@ int ReplyLocalPage(ValkeyModuleCtx* ctx, const IndexEntry& entry, const SearchRe
                    const SearchPage& page) {
   const auto& opts = request.opts;
   const bool knn = request.parsed.has_knn;
-  SearchReply reply(ctx, opts, knn, static_cast<long long>(page.total), static_cast<long>(page.Size()));
+  gemini_search::SearchReply reply(ctx, opts, knn, static_cast<long long>(page.total), static_cast<long>(page.Size()));
   const auto distance_name = SearchDistanceName(request.parsed, page);
   // Preserve legacy KNN highlighting: only synchronous RESP2 uses query terms.
   const SearchTerms empty;
@@ -1576,21 +1476,12 @@ int RunSynchronousSearch(ValkeyModuleCtx* ctx, const IndexEntry& entry, SearchRe
       ValkeyModule_ReplyWithLongLong(ctx, total);
       return VALKEYMODULE_OK;
     }
-    return ReplySearchCount(ctx, total);
+    return gemini_search::ReplySearchCount(ctx, total);
   }
   error = PaginateSearch(entry, request, page);
   if (!error.empty()) return ValkeyModule_ReplyWithError(ctx, error.c_str());
   return ReplyLocalPage(ctx, entry, request, page);
 }
-
-struct AsyncSearchRow {
-  std::string doc_id;
-  double score = 0;
-  std::string sort_key;
-  bool has_payload = false;
-  std::string payload;
-  std::vector<std::pair<std::string, std::string>> fields;
-};
 
 struct AsyncSearchContext {
   std::mutex mu;
@@ -1600,7 +1491,7 @@ struct AsyncSearchContext {
   std::string error;
   long long total_count = 0;
   SearchOptions opts;
-  std::vector<AsyncSearchRow> rows;
+  std::vector<gemini_search::FetchedSearchRow> rows;
 };
 
 void StoreSearchPage(const IndexEntry& entry, const SearchRequest& request, const SearchPage& page,
@@ -1640,18 +1531,8 @@ void StoreSearchPage(const IndexEntry& entry, const SearchRequest& request, cons
 
 int ReplyAsyncSearch(ValkeyModuleCtx* ctx, const AsyncSearchContext& result) {
   if (!result.error.empty()) return ReplySearchError(ctx, result.error);
-  if (CountOnly(result.opts)) return ReplySearchCount(ctx, result.total_count);
-  SearchReply reply(ctx, result.opts, result.knn, result.total_count, static_cast<long>(result.rows.size()));
-  for (const auto& row : result.rows) {
-    reply.BeginRow(row.doc_id, row.score, row.sort_key, row.has_payload, row.payload);
-    if (result.opts.nocontent) continue;
-    ReplyWithMapOrArray(ctx, static_cast<long>(row.fields.size()));
-    for (const auto& [key, value] : row.fields) {
-      ValkeyModule_ReplyWithStringBuffer(ctx, key.data(), key.size());
-      ValkeyModule_ReplyWithStringBuffer(ctx, value.data(), value.size());
-    }
-  }
-  return reply.Finish();
+  if (CountOnly(result.opts)) return gemini_search::ReplySearchCount(ctx, result.total_count);
+  return gemini_search::ReplyFetchedSearch(ctx, result.opts, result.knn, result.total_count, result.rows);
 }
 
 // Only owned result data survives this function. Release the index lock and
@@ -3085,7 +2966,7 @@ struct AsyncHybridContext {
 };
 
 int ReplyHybridTimeout(ValkeyModuleCtx* ctx, const char* message) {
-  if (IsOnTimeoutReturn()) return ReplySearchCount(ctx, 0);
+  if (IsOnTimeoutReturn()) return gemini_search::ReplySearchCount(ctx, 0);
   return ValkeyModule_ReplyWithError(ctx, message);
 }
 

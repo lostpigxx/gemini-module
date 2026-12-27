@@ -782,6 +782,49 @@ def make_unit_vec(dim: int, seed: int) -> bytes:
     return struct.pack(f"<{dim}f", *vals)
 
 
+def check_cluster_search_replies(resp2, resp3, vector: bytes) -> None:
+    # Assert the wire contract independently of the standalone encoder.
+    def expect(args, flat, rows):
+        command = ("FT.SEARCH", "p68_hash", *args)
+        got = resp2.execute_command(*command)
+        assert got == flat, (args[0], got)
+        got = resp3.execute_command(*command)
+        assert got == {b"total_results": flat[0], b"results": rows, b"warning": []}, (args[0], got)
+        return got[b"results"]
+
+    flags = ("SORTBY", "sku", "ASC", "WITHSORTKEYS", "WITHPAYLOADS")
+    score = ("WITHSCORES", "SCORER", "DOCSCORE", "EXPLAINSCORE")
+    first, sku = b"p68h:0001", b"sku_boo_0001"
+    expect(("*", *flags, *score, "LIMIT", 0, 0), [2000], [])
+    expect(("@price:[-5 -1]", *flags), [0], [])
+    expect(("*", *flags, "NOCONTENT", "LIMIT", 0, 1), [2000, first, sku, None],
+           [{b"id": first, b"sortkey": sku, b"payload": None}])
+    hits = expect(("*", *flags, *score, "RETURN", 3, "sku", "AS", "code", "LIMIT", 0, 1),
+                  [2000, first, [b"1.000000", [b"DOCSCORE(score=1.000000)"]], None, [b"code", sku]],
+                  [{b"id": first, b"score": 1.0, b"payload": None, b"extra_attributes": {b"code": sku}}])
+    assert isinstance(hits[0][b"score"], float), hits
+
+    # KNN suppresses both row-level scores and sort keys. Its distance is a projected field.
+    knn = ("*=>[KNN 1 @v_flat $v AS d]", "PARAMS", 2, "v", vector, *flags)
+    doc = b"p68h:0042"
+    expect((*knn, "NOCONTENT"), [1, doc, None], [{b"id": doc, b"payload": None}])
+    fields = [b"d", b"0.000000", b"__score_explanation", b"DOCSCORE(score=0.000000)"]
+    expect((*knn, *score, "RETURN", 1, "d"), [1, doc, None, fields],
+           [{b"id": doc, b"payload": None, b"extra_attributes": dict(zip(fields[::2], fields[1::2]))}])
+
+    for client in (resp2, resp3):
+        # PROFILE reports IDs and per-shard statistics, even when search asks for row metadata.
+        ids, stats = client.execute_command("FT.PROFILE", "p68_hash", "SEARCH", "QUERY", "*", *flags, "LIMIT", 0, 1)
+        info = kv_list_to_dict(stats)
+        assert ids == [first] and info[b"total_docs"] == 2000 and len(info[b"shards"]) == 3, (ids, info)
+        try:
+            client.execute_command("FT.SEARCH", "p68_hash", "@title:[1 2]", "LIMIT", 0, 0)
+        except ResponseError as exc:
+            assert "cluster shard query failed" in str(exc) and "field is not a NUMERIC field" in str(exc), exc
+        else:
+            raise AssertionError("A failed shard query returned a count")
+
+
 def test_search_cluster_phase68_golden_parity(
     rc: RedisCluster,
     nodes: list[redis.Redis],
@@ -1006,6 +1049,8 @@ def test_search_cluster_phase68_golden_parity(
         qv42 = saved_v128[42]
         qv777 = saved_v128[777]
         qv768 = saved_v768[17]
+        with node_client(protocol=3, host="127.0.0.1", port=ports[2]) as peer3:
+            check_cluster_search_replies(nodes_raw[2], peer3, qv42)
 
         for label, options in [
             ("numeric", ["FILTER", "price", "(100", "500"]),
