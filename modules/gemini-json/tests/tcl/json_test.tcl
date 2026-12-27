@@ -284,6 +284,62 @@ test_error "JSON.SET non-root on empty key" {
   r JSON.SET newkey $.a 1
 } {ERR*root*}
 
+test_assert "JSON.SET checks path, value and option before key type" {
+  r SET set_wrong plain
+  foreach {path value option expected} {
+    {} ? bad {ERR empty path}
+    $  ? bad {ERR unexpected character}
+    .  1 bad {ERR syntax error}
+    .  1 XX  WRONGTYPE*
+  } {
+    if {![catch {r JSON.SET set_wrong $path $value $option} err] || ![string match $expected $err]} {
+      error "Expected $expected for $path $value $option, got $err"
+    }
+  }
+  if {[r GET set_wrong] ne "plain"} { error "Failed SET replaced a string key" }
+  r DEL set_wrong
+}
+
+test_assert "JSON.SET conditions distinguish missing keys, null leaves and root replacement" {
+  foreach {root child new} {$ $.v $.new . .v .new} {
+    r DEL set_cond
+    if {[r JSON.SET set_cond $child 1 xx] ne "(nil)" ||
+        ![catch {r JSON.SET set_cond $child 1 NX} err] || $err ne "ERR new objects must be created at the root"} {
+      error "Missing key condition failed at $child"
+    }
+    if {[r JSON.SET set_cond $root {{"v":null}} nX] ne "OK"} { error "NX did not create the key" }
+    r PEXPIRE set_cond 60000
+    set expiry [r PEXPIRETIME set_cond]
+    if {[r JSON.SET set_cond $root 0 NX] ne "(nil)" || [r JSON.SET set_cond $child 0 NX] ne "(nil)" ||
+        [r JSON.SET set_cond $new 0 XX] ne "(nil)" || [r JSON.GET set_cond] ne {{"v":null}}} {
+      error "Unmet conditions changed the document at $root"
+    }
+    if {[r JSON.SET set_cond $child 1 xX] ne "OK" || [r JSON.SET set_cond $new 2 NX] ne "OK" ||
+        [r JSON.GET set_cond] ne {{"v":1,"new":2}} || [r PEXPIRETIME set_cond] != $expiry} {
+      error "Child updates changed the expiry or missed a target at $child"
+    }
+    if {[r JSON.SET set_cond $root 3 XX] ne "OK" || [r JSON.GET set_cond] ne "3" || [r PTTL set_cond] != -1} {
+      error "Root replacement did not clear the expiry at $root"
+    }
+  }
+  r DEL set_cond
+}
+
+test_assert "JSON.SET treats a lazily expired document as missing" {
+  r DEBUG SET-ACTIVE-EXPIRE 0
+  set failed [catch {
+    r JSON.SET set_expired $ {{"v":1}}
+    r PEXPIRE set_expired 1
+    after 5
+    if {[r JSON.SET set_expired .v 2 XX] ne "(nil)" || [r JSON.SET set_expired $ 3 NX] ne "OK"} {
+      error "SET matched a document past its deadline"
+    }
+  } err]
+  r DEBUG SET-ACTIVE-EXPIRE 1
+  r DEL set_expired
+  if {$failed} { error $err }
+}
+
 puts "\n=== JSON.DEL ==="
 
 test "JSON.DEL nested key" {
@@ -620,6 +676,28 @@ test_assert "JSON.MSET rejects an uncreatable path atomically and preserves chil
   if {[r JSON.GET atomic_path .a] != 1} { error "partial MSET" }
   r JSON.MSET atomic_path .a 2 atomic_path .b 4
   if {[r PTTL atomic_path] <= 0 || [r JSON.GET atomic_path .b] != 4} { error "missing TTL or value" }
+}
+
+test_assert "JSON.SET and JSON.MSET agree on missing leaves and MSET rolls back earlier writes" {
+  set doc {{"rows":[{},{}]}}
+  set deep "[string repeat {[} 126]1[string repeat {]} 126]"
+  foreach prefix {{JSON.SET} {JSON.MSET set_first . 2}} {
+    r JSON.SET set_first . 1
+    r JSON.SET set_leaf $ $doc
+    foreach {path value expected} [list .a.b 1 "(nil)" {$.rows[2]} 1 "ERR array index out of range" \
+                                      {$.rows[*].a.b} 1 "ERR wrong static path" \
+                                      {$.rows[*].v} $deep "ERR maximum nesting depth exceeded"] {
+      set failed [catch {r {*}$prefix set_leaf $path $value} reply]
+      if {$failed != [string match "ERR *" $expected] || $reply ne $expected ||
+          [r JSON.GET set_first] ne "1" || [r JSON.GET set_leaf] ne $doc} {
+        error "$prefix $path returned $reply or partially committed"
+      }
+    }
+    if {[r {*}$prefix set_leaf {$.rows[*].v} 3] ne "OK" || [r JSON.GET set_leaf] ne {{"rows":[{"v":3},{"v":3}]}}} {
+      error "$prefix did not insert into all object parents"
+    }
+  }
+  r DEL set_first set_leaf
 }
 
 test_assert "JSONPath reply wrappers preserve depth-128 leaves and parser errors have ERR prefix" {

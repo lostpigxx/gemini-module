@@ -24,6 +24,8 @@
 
 // --- Helpers ---
 
+using OwnedJsonValue = std::unique_ptr<JsonValue, decltype(&JsonValue::Destroy)>;
+
 static JsonValue* GetJsonValue(ValkeyModuleKey* key) {
   auto* type = ValkeyModule_ModuleTypeGetType(key);
   if (type != JsonModuleType && type != JsonAlternateType) return nullptr;
@@ -119,27 +121,25 @@ static void ReplyWithJsonValue(ValkeyModuleCtx* ctx, const JsonValue* val,
   ValkeyModule_ReplyWithStringBuffer(ctx, json.data(), json.size());
 }
 
-// Replace value at a path match location and return the stored live JsonValue*.
-// Note: CompactObj/InlineArray may move `new_val`'s payload inline and free `new_val`,
-// so callers must use the returned pointer rather than `new_val` after this call.
-static JsonValue* SetAtMatch(PathMatch& m, JsonValue* new_val) {
-  if (!m.parent) return nullptr;
-
+// A successful store consumes new_val, possibly moving it into an inline
+// slot. On failure the caller retains ownership.
+static bool StoreAtMatch(const PathMatch& m, JsonValue* new_val) {
+  if (!m.parent) return false;
   if (m.parent->IsObject() && m.has_object_key) {
-    if (!m.parent->ObjectSet(m.object_key.c_str(),
-                             static_cast<uint32_t>(m.object_key.size()), new_val)) {
-      return nullptr;
-    }
-    return m.parent->ObjectGet(m.object_key);
+    return m.parent->ObjectSet(m.object_key.data(), static_cast<uint32_t>(m.object_key.size()), new_val);
   }
   if (m.parent->IsArray() && m.array_index >= 0) {
-    auto idx = static_cast<uint32_t>(m.array_index);
-    if (idx < m.parent->ArrayLen()) {
-      if (!m.parent->ArrayReplace(idx, new_val)) return nullptr;
-      return m.parent->ArrayGet(idx);
-    }
+    return m.parent->ArrayReplace(static_cast<uint32_t>(m.array_index), new_val);
   }
-  return nullptr;
+  return false;
+}
+
+// Callers that continue editing need the stored node, since new_val may
+// already have been freed by a compact object or inline array.
+static JsonValue* SetAtMatch(PathMatch& m, JsonValue* new_val) {
+  if (!StoreAtMatch(m, new_val)) return nullptr;
+  if (m.parent->IsObject()) return m.parent->ObjectGet(m.object_key);
+  return m.parent->ArrayGet(static_cast<uint32_t>(m.array_index));
 }
 
 // Delete value at a path match location.
@@ -250,20 +250,23 @@ static void PruneAndSortMatchesForMutation(std::vector<PathMatch>& matches,
   });
 }
 
-enum class UnmatchedSetOutcome : uint8_t {
-  kReturnNull,
-  kErrArrayOutOfRange,
-  kErrWrongStaticPath,
-};
+enum class SetCondition { kAlways, kNX, kXX };
 
-// Shared RedisJSON v8.12.0 path classification when JSON.SET / JSON.MSET
-// finds no matching target and cannot create a leaf key.
-static UnmatchedSetOutcome ClassifyUnmatchedSetPath(const JsonPath& path) {
-  if (!path.is_simple) return UnmatchedSetOutcome::kErrWrongStaticPath;
+static bool SetConditionMet(SetCondition condition, bool exists) {
+  return exists ? condition != SetCondition::kNX : condition != SetCondition::kXX;
+}
+
+// SET and MSET share the failure order after TryCreateAtLeafKey. MSET owns
+// private documents until all paths succeed, so its caller can still roll back.
+static inline int ReplyUnmatchedSetPath(ValkeyModuleCtx* ctx, const JsonPath& path, const EvalBudget& budget,
+                                        bool depth_exceeded) {
+  if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
+  if (depth_exceeded) return ValkeyModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
+  if (!path.is_simple) return ValkeyModule_ReplyWithError(ctx, "ERR wrong static path");
   if (path.segments.size() >= 2 && path.segments.back().type == PathSegType::kIndex) {
-    return UnmatchedSetOutcome::kErrArrayOutOfRange;
+    return ValkeyModule_ReplyWithError(ctx, "ERR array index out of range");
   }
-  return UnmatchedSetOutcome::kReturnNull;
+  return ValkeyModule_ReplyWithNull(ctx);
 }
 
 static size_t CalcDepth(const JsonValue* v, int depth = 0) {
@@ -381,131 +384,120 @@ static bool ReplaceRootKeepingTTL(ValkeyModuleKey* key, JsonValue* new_val) {
   return true;
 }
 
+// A compact parent may free the node during insertion. Hand it over before
+// the store and reclaim it only if the parent rejected the write.
+static bool StoreOwnedAtMatch(const PathMatch& match, OwnedJsonValue& value) {
+  auto* node = value.release();
+  if (StoreAtMatch(match, node)) return true;
+  value.reset(node);
+  return false;
+}
+
+// The leaf helper gives the original node to the last parent only.
+// On any failure that node still belongs to the caller.
+static bool CreateSetLeaf(const JsonPath& path, JsonValue* root, OwnedJsonValue& value, EvalBudget& budget,
+                          bool* depth_exceeded) {
+  auto* node = value.release();
+  if (TryCreateAtLeafKey(path, root, node, budget, depth_exceeded)) return true;
+  value.reset(node);
+  return false;
+}
+
+// Resolve a non-root write against the live document. False means a null or
+// error reply has already been sent. Keep the evaluation budget alive through
+// replacement because it owns temporary views of compact numeric elements.
+static bool SetChildPath(ValkeyModuleCtx* ctx, ValkeyModuleKey* key, JsonValue* root, const JsonPath& path,
+                         SetCondition condition, OwnedJsonValue& value) {
+  if (condition == SetCondition::kNX && !path.is_simple) {
+    ValkeyModule_ReplyWithError(ctx, "ERR wrong static path");
+    return false;
+  }
+  EvalBudget budget;
+  budget.read_only = true;
+  auto matches = EvaluatePath(path, root, budget);
+  if (budget.exhausted) {
+    ValkeyModule_ReplyWithError(ctx, kPathLimit);
+    return false;
+  }
+  if (!SetConditionMet(condition, !matches.empty())) {
+    ValkeyModule_ReplyWithNull(ctx);
+    return false;
+  }
+
+  if (matches.empty()) {
+    bool depth_exceeded = false;
+    if (!CreateSetLeaf(path, root, value, budget, &depth_exceeded)) {
+      ReplyUnmatchedSetPath(ctx, path, budget, depth_exceeded);
+      return false;
+    }
+    return true;
+  }
+
+  PruneAndSortMatchesForMutation(matches);
+  const int depth = static_cast<int>(CalcDepth(value.get()));
+  for (const auto& match : matches) {
+    if (match.depth + depth > kMaxJsonDepth) {
+      ValkeyModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
+      return false;
+    }
+  }
+
+  // A compact parent can consume the node itself. Pass the original last
+  // so every earlier target can still clone its payload.
+  for (size_t i = 0; i < matches.size(); ++i) {
+    OwnedJsonValue next(i + 1 == matches.size() ? value.release() : value->Clone(), JsonValue::Destroy);
+    if (!next) continue;
+    if (!matches[i].parent) {
+      ValkeyModule_ModuleTypeSetValue(key, JsonModuleType, next.release());
+    } else {
+      // SET continues to the other matches if an individual write fails.
+      StoreOwnedAtMatch(matches[i], next);
+    }
+  }
+  return true;
+}
+
 static int CmdSet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc < 4 || argc > 5) return ValkeyModule_WrongArity(ctx);
   ValkeyModule_AutoMemory(ctx);
 
-  JsonPath path;
-  if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
+  const auto* parsed = ParsePathFromArgCached(ctx, argv[2]);
+  if (!parsed) return VALKEYMODULE_OK;
+  OwnedJsonValue value(ParseJsonArg(ctx, argv[3]), JsonValue::Destroy);
+  if (!value) return VALKEYMODULE_OK;
 
-  auto* new_val = ParseJsonArg(ctx, argv[3]);
-  if (!new_val) return VALKEYMODULE_OK;
-
-  bool nx = false, xx = false;
+  SetCondition condition = SetCondition::kAlways;
   if (argc == 5) {
-    auto opt = ArgView(argv[4]);
-    if (MatchArg(opt, "NX")) nx = true;
-    else if (MatchArg(opt, "XX")) xx = true;
-    else {
-      JsonValue::Destroy(new_val);
+    const auto opt = ArgView(argv[4]);
+    if (MatchArg(opt, "NX"))
+      condition = SetCondition::kNX;
+    else if (MatchArg(opt, "XX"))
+      condition = SetCondition::kXX;
+    else
       return ValkeyModule_ReplyWithError(ctx, "ERR syntax error");
-    }
   }
 
-  auto* key = static_cast<ValkeyModuleKey*>(
-    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
-  int key_type = ValkeyModule_KeyType(key);
-
-  if (key_type != VALKEYMODULE_KEYTYPE_EMPTY &&
-      key_type != VALKEYMODULE_KEYTYPE_MODULE) {
-    JsonValue::Destroy(new_val);
+  // Opening a key can trigger expiry callbacks that reenter the path cache.
+  // Only child writes need a path snapshot beyond this point.
+  const bool root_only = IsRootOnlyPath(*parsed);
+  JsonPath path;
+  if (!root_only) path = *parsed;
+  auto* key = static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
+  const int type = ValkeyModule_KeyType(key);
+  auto* root = type == VALKEYMODULE_KEYTYPE_MODULE ? GetJsonValue(key) : nullptr;
+  if (type != VALKEYMODULE_KEYTYPE_EMPTY && !root) {
     return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
   }
 
-  // --- Key already exists ---
-  if (key_type == VALKEYMODULE_KEYTYPE_MODULE) {
-    auto* existing = GetJsonValue(key);
-    if (!existing) {
-      JsonValue::Destroy(new_val);
-      return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-    }
-
-    if (IsRootOnlyPath(path)) {
-      if (nx) {
-        JsonValue::Destroy(new_val);
-        return ValkeyModule_ReplyWithNull(ctx);
-      }
-      ValkeyModule_ModuleTypeSetValue(key, JsonModuleType, new_val);
-      NotifyJsonEvent(ctx, "json.set", argv[1]);
-      ValkeyModule_ReplicateVerbatim(ctx);
-      return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
-    }
-
-    if (nx && !path.is_simple) {
-      JsonValue::Destroy(new_val);
-      return ValkeyModule_ReplyWithError(ctx, "ERR wrong static path");
-    }
-
-    EvalBudget budget;
-    budget.read_only = true;
-    auto matches = EvaluatePath(path, existing, budget);
-    if (budget.exhausted) {
-      JsonValue::Destroy(new_val);
-      return ValkeyModule_ReplyWithError(ctx, kPathLimit);
-    }
-
-    if (nx && !matches.empty()) {
-      JsonValue::Destroy(new_val);
-      return ValkeyModule_ReplyWithNull(ctx);
-    }
-    if (xx && matches.empty()) {
-      JsonValue::Destroy(new_val);
-      return ValkeyModule_ReplyWithNull(ctx);
-    }
-
-    if (!matches.empty()) {
-      PruneAndSortMatchesForMutation(matches);
-      int val_depth = static_cast<int>(CalcDepth(new_val));
-      for (const auto& m : matches) {
-        if (m.depth + val_depth > kMaxJsonDepth) {
-          JsonValue::Destroy(new_val);
-          return ValkeyModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
-        }
-      }
-      for (size_t i = 0; i < matches.size(); i++) {
-        auto* val_to_set = (i == matches.size() - 1) ? new_val : new_val->Clone();
-        if (!val_to_set) continue;
-        if (!matches[i].parent) {
-          ValkeyModule_ModuleTypeSetValue(key, JsonModuleType, val_to_set);
-        } else {
-          SetAtMatch(matches[i], val_to_set);
-        }
-      }
-    } else {
-      bool depth_exceeded = false;
-      if (!TryCreateAtLeafKey(path, existing, new_val, budget, &depth_exceeded)) {
-        JsonValue::Destroy(new_val);
-        if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
-        if (depth_exceeded) {
-          return ValkeyModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
-        }
-        switch (ClassifyUnmatchedSetPath(path)) {
-          case UnmatchedSetOutcome::kErrWrongStaticPath:
-            return ValkeyModule_ReplyWithError(ctx, "ERR wrong static path");
-          case UnmatchedSetOutcome::kErrArrayOutOfRange:
-            return ValkeyModule_ReplyWithError(ctx, "ERR array index out of range");
-          case UnmatchedSetOutcome::kReturnNull:
-            return ValkeyModule_ReplyWithNull(ctx);
-        }
-      }
-    }
-
-    NotifyJsonEvent(ctx, "json.set", argv[1]);
-    ValkeyModule_ReplicateVerbatim(ctx);
-    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+  if (!root || root_only) {
+    if (!SetConditionMet(condition, root != nullptr)) return ValkeyModule_ReplyWithNull(ctx);
+    if (!root_only) return ValkeyModule_ReplyWithError(ctx, "ERR new objects must be created at the root");
+    // A full replacement resets the TTL. Child updates preserve it.
+    ValkeyModule_ModuleTypeSetValue(key, JsonModuleType, value.release());
+  } else if (!SetChildPath(ctx, key, root, path, condition, value)) {
+    return VALKEYMODULE_OK;
   }
 
-  // --- Key is empty ---
-  if (xx) {
-    JsonValue::Destroy(new_val);
-    return ValkeyModule_ReplyWithNull(ctx);
-  }
-  if (!IsRootOnlyPath(path)) {
-    JsonValue::Destroy(new_val);
-    return ValkeyModule_ReplyWithError(ctx, "ERR new objects must be created at the root");
-  }
-
-  ValkeyModule_ModuleTypeSetValue(key, JsonModuleType, new_val);
   NotifyJsonEvent(ctx, "json.set", argv[1]);
   ValkeyModule_ReplicateVerbatim(ctx);
   return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
@@ -751,8 +743,6 @@ static int CmdType(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 }
 
 // --- JSON array commands ---
-
-using OwnedJsonValue = std::unique_ptr<JsonValue, decltype(&JsonValue::Destroy)>;
 
 // The path is borrowed from the parser cache until Resolve. Parsing the
 // remaining command arguments never requests another path. Keyspace callbacks
@@ -1770,10 +1760,9 @@ static int CmdMSet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 
   // Evaluate repeated keys in command order on private roots. Commit once
   // per key only after all paths resolve, without retaining read handles.
-  using Value = std::unique_ptr<JsonValue, decltype(&JsonValue::Destroy)>;
   struct Document {
     ValkeyModuleString* key;
-    Value root{nullptr, JsonValue::Destroy};
+    OwnedJsonValue root{nullptr, JsonValue::Destroy};
     bool replace_root = false;
   };
   std::unordered_map<std::string_view, size_t> index;
@@ -1783,7 +1772,7 @@ static int CmdMSet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   for (int i = 1; i < argc; i += 3) {
     JsonPath path;
     if (!ParsePathFromArg(ctx, argv[i + 1], path)) return VALKEYMODULE_OK;
-    Value value(ParseJsonArg(ctx, argv[i + 2]), JsonValue::Destroy);
+    OwnedJsonValue value(ParseJsonArg(ctx, argv[i + 2]), JsonValue::Destroy);
     if (!value) return VALKEYMODULE_OK;
 
     auto [it, first] = index.emplace(ArgView(argv[i]), docs.size());
@@ -1810,20 +1799,9 @@ static int CmdMSet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
     if (matches.empty()) {
       bool exceeded = false;
-      if (!TryCreateAtLeafKey(path, doc.root.get(), value.get(), budget, &exceeded)) {
-        if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
-        if (exceeded) return ValkeyModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
-        switch (ClassifyUnmatchedSetPath(path)) {
-          case UnmatchedSetOutcome::kErrWrongStaticPath:
-            return ValkeyModule_ReplyWithError(ctx, "ERR wrong static path");
-          case UnmatchedSetOutcome::kErrArrayOutOfRange:
-            return ValkeyModule_ReplyWithError(ctx, "ERR array index out of range");
-          case UnmatchedSetOutcome::kReturnNull:
-            // Roll back all staged documents atomically without committing.
-            return ValkeyModule_ReplyWithNull(ctx);
-        }
+      if (!CreateSetLeaf(path, doc.root.get(), value, budget, &exceeded)) {
+        return ReplyUnmatchedSetPath(ctx, path, budget, exceeded);
       }
-      value.release();
       continue;
     }
     PruneAndSortMatchesForMutation(matches);
@@ -1834,14 +1812,13 @@ static int CmdMSet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
       }
     }
     for (size_t j = 0; j < matches.size(); ++j) {
-      Value next(j + 1 == matches.size() ? value.release() : value->Clone(), JsonValue::Destroy);
+      OwnedJsonValue next(j + 1 == matches.size() ? value.release() : value->Clone(), JsonValue::Destroy);
       if (!next) return ValkeyModule_ReplyWithError(ctx, "ERR out of memory");
       if (!matches[j].parent) {
         doc.root = std::move(next);
         doc.replace_root = true;
-      } else {
-        if (!SetAtMatch(matches[j], next.get())) return ValkeyModule_ReplyWithError(ctx, "ERR failed to set path");
-        next.release();
+      } else if (!StoreOwnedAtMatch(matches[j], next)) {
+        return ValkeyModule_ReplyWithError(ctx, "ERR failed to set path");
       }
     }
   }

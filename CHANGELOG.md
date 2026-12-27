@@ -6,6 +6,10 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### JSON.SET conditional writes
+
+- Check NX and XX consistently for keys and matched paths, and share missing-leaf errors with JSON.MSET.
+
 ### RateLimit snapshot decoding
 
 - Decode complete GMRL v1 records directly from the input and buffer partial records across AOF chunks.
