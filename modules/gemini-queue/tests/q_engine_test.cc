@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <set>
 #include <string>
 #include <vector>
@@ -544,6 +545,145 @@ TEST(QueueEngineTest, FailedEnqueueHasZeroSideEffects) {
   auto r = q.Enqueue(good, 1000, lim);
   ASSERT_EQ(r.err, QErr::kOk);
   EXPECT_EQ(r.job_id, "j1");
+}
+
+TEST(QueueEngineTest, EnqueueKeepsCreationOrderWhenReplayAttachesAnOlderChildLast) {
+  QueueEngine q;
+  const auto lim = DefaultLimits();
+  EnqueueOpts opts;
+  opts.job_id = "first-parent-with-a-long-id";
+  const auto first = opts.job_id;
+  ASSERT_EQ(q.Enqueue(opts, 1000, lim).err, QErr::kOk);
+  opts.job_id = "second-parent-with-a-long-id";
+  const auto second = opts.job_id;
+  ASSERT_EQ(q.Enqueue(opts, 1000, lim).err, QErr::kOk);
+  opts.job_id = "older";
+  opts.depends_on = {first, second};
+  ASSERT_EQ(q.Enqueue(opts, 1000, lim).state, JobState::kPending);
+  auto active = q.Dequeue(2, "w", 0, 1000, lim);
+  ASSERT_EQ(active.size(), 2u);
+  ASSERT_EQ(q.Nack(first, active[0].lease_id, true, "fail", -1, true, 1001, lim).err, QErr::kOk);
+
+  opts.job_id = "younger";
+  opts.depends_on = {second};
+  ASSERT_EQ(q.Enqueue(opts, 1002, lim).state, JobState::kPending);
+  ASSERT_EQ(q.DlqReplayByIds({first, "older"}, 0, 1003, nullptr), 2u);
+  auto retry = q.Dequeue(1, "w", 0, 1004, lim);
+  ASSERT_EQ(retry.size(), 1u);
+  ASSERT_EQ(q.Ack(first, retry[0].lease_id, true, "", 1005, lim).err, QErr::kOk);
+  ASSERT_EQ(q.Ack(second, active[1].lease_id, true, "", 1006, lim).unblocked_ready, 2u);
+  auto children = q.Dequeue(2, "w", 0, 1007, lim);
+  ASSERT_EQ(children.size(), 2u);
+  EXPECT_EQ(children[0].job_id, "older");
+  EXPECT_EQ(children[1].job_id, "younger");
+}
+
+TEST(QueueEngineTest, EnqueueUsesTheFullAutomaticIdRangeAndSkipsOccupiedIds) {
+  QueueEngine q;
+  const auto lim = DefaultLimits();
+  const auto last = std::numeric_limits<uint64_t>::max();
+  q.ResetForDecode(false, 0, last - 1, 0, 0, 0, 0, {});
+  ASSERT_EQ(q.FinalizeDecode(), QErr::kOk);
+  EnqueueOpts explicit_id;
+  explicit_id.job_id = "j0";
+  ASSERT_EQ(q.Enqueue(explicit_id, 1000, lim).err, QErr::kOk);
+  EXPECT_EQ(q.Enqueue({}, 1000, lim).job_id, "j18446744073709551615");
+  EXPECT_EQ(q.NextJobSeq(), last);
+  EXPECT_EQ(q.Enqueue({}, 1000, lim).job_id, "j1");
+  EXPECT_EQ(q.NextJobSeq(), 1u);
+}
+
+TEST(QueueEngineTest, EnqueueChecksDedupAndDependenciesBeforeEviction) {
+  for (bool forced : {false, true}) {
+    SCOPED_TRACE(forced);
+    QueueEngine q;
+    auto lim = DefaultLimits();
+    lim.max_jobs = 2;
+    lim.completed_ttl_ms = 100;
+    EnqueueOpts opts;
+    opts.job_id = "j1";
+    opts.dedup_key = "key";
+    opts.dedup_ttl_ms = 101;
+    ASSERT_EQ(q.Enqueue(opts, 1000, lim).err, QErr::kOk);
+    ASSERT_EQ(q.Cancel("j1", false, 1001, lim).err, QErr::kOk);
+    EnqueueOpts parent;
+    parent.job_id = "parent";
+    ASSERT_EQ(q.Enqueue(parent, 1001, lim).err, QErr::kOk);
+
+    // A hit precedes ID, dependency and capacity checks, but never option validation.
+    opts.depends_on = {"missing"};
+    EXPECT_EQ(q.Enqueue(opts, -101, lim).err, QErr::kInvalidArg);
+    auto hit = q.Enqueue(opts, 1100, lim);
+    ASSERT_TRUE(hit.is_duplicate);
+    EXPECT_EQ(hit.state, JobState::kCancelled);
+    EXPECT_FALSE(hit.became_ready);
+    EXPECT_EQ(q.GetInfo().stats.dedup_hits, 1u);
+
+    // Both the TTL and the terminal expire at 1101. Even forced replay must wait for validation.
+    EXPECT_EQ(q.Enqueue(opts, 1101, lim, true).err, QErr::kJobExists);
+    opts.job_id.clear();
+    opts.depends_on = {"j2"};
+    EXPECT_EQ(q.Enqueue(opts, 1101, lim).err, QErr::kDepCycle);
+    opts.depends_on = {"j1", "parent", "missing"};
+    EXPECT_EQ(q.Enqueue(opts, 1101, lim).err, QErr::kDepNotFound);
+    opts.depends_on = {"j1", "parent", "j1", "parent"};
+    lim.max_jobs = 1;
+    EXPECT_EQ(q.Enqueue(opts, 1101, lim).err, QErr::kMaxJobsExceeded);
+    EXPECT_EQ(q.NextJobSeq(), 0u);
+    EXPECT_EQ(q.NextCreateSeq(), 2u);
+    EXPECT_EQ(q.Counts().cancelled, 1u);
+    EXPECT_EQ(q.GetInfo().dedup_entries, 1u);
+    EXPECT_EQ(q.ParentDependentsVectorSize("parent"), 0u);
+
+    // Primary and replay must resolve the same ID and parents before reusing j1's slot.
+    lim.max_jobs = 2;
+    opts.on_dep_fail = OnDepFail::kIgnore;
+    lim.enforce_max_jobs = !forced;
+    auto result = q.Enqueue(opts, 1101, lim, forced);
+    ASSERT_EQ(result.err, QErr::kOk);
+    EXPECT_EQ(result.job_id, "j2");
+    EXPECT_EQ(result.state, JobState::kPending);
+    EXPECT_EQ(result.evicted_terminals, 1u);
+    EXPECT_FALSE(q.GetJob("j1", nullptr));
+    JobSnapshot job;
+    ASSERT_TRUE(q.GetJob("j2", &job));
+    EXPECT_EQ(job.deps, (std::vector<std::string>{"j1", "parent"}));
+    EXPECT_EQ(job.pending_deps, 1u);
+    EXPECT_EQ(q.ParentDependentsVectorSize("parent"), 1u);
+    EXPECT_EQ(q.Cancel("parent", false, 1102, lim).unblocked_ready, 1u);
+    EXPECT_TRUE(q.Enqueue(opts, 1102, lim).is_duplicate);
+  }
+}
+
+TEST(QueueEngineTest, EnqueueFirstFailedParentWinsAndOnlyTtlSurvivesImmediateDeath) {
+  for (int64_t ttl : {0, 10}) {
+    QueueEngine q;
+    auto lim = DefaultLimits();
+    for (auto id : {"a", "b", "live"}) {
+      EnqueueOpts parent;
+      parent.job_id = id;
+      ASSERT_EQ(q.Enqueue(parent, 1000, lim).err, QErr::kOk);
+    }
+    ASSERT_EQ(q.Cancel("a", false, 1001, lim).err, QErr::kOk);
+    ASSERT_EQ(q.Cancel("b", false, 1001, lim).err, QErr::kOk);
+    EnqueueOpts child;
+    child.depends_on = {"b", "live", "b", "a"};
+    child.dedup_key = "child";
+    child.dedup_ttl_ms = ttl;
+    child.delay_ms = 5;
+    auto result = q.Enqueue(child, 1002, lim);
+    ASSERT_EQ(result.err, QErr::kOk);
+    EXPECT_EQ(result.state, JobState::kDead);
+    EXPECT_FALSE(result.became_ready);
+    JobSnapshot snap;
+    ASSERT_TRUE(q.GetJob(result.job_id, &snap));
+    EXPECT_EQ(snap.last_error, "dependency failed: b");
+    EXPECT_EQ(snap.deps, (std::vector<std::string>{"b", "live", "a"}));
+    EXPECT_EQ(q.ParentDependentsVectorSize("live"), 0u);
+    EXPECT_EQ(q.Stats().dag_cascaded_dead, 1u);
+    EXPECT_EQ(q.GetInfo().dedup_entries, ttl > 0 ? 1u : 0u);
+    EXPECT_EQ(q.Enqueue(child, 1003, lim).is_duplicate, ttl > 0);
+  }
 }
 
 TEST(QueueEngineTest, ReplayedFailedParentDoesNotDoubleDecrementDagChild) {
