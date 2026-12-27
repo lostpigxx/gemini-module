@@ -127,266 +127,97 @@ static bool PrepareReadView(ValkeyModuleCtx* ctx, TdigestSketch*& sketch, std::o
   return true;
 }
 
-// --- TDIGEST.QUANTILE ---
-static int CmdQuantile(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  if (argc < 3) return ValkeyModule_WrongArity(ctx);
+// AutoMemory keeps the borrowed sketch alive until the command returns.
+// Check arity first, then the key, then the query arguments.
+template <class Reply>
+static int WithReadSketch(ValkeyModuleCtx* ctx, ValkeyModuleString* name, Reply reply) {
   ValkeyModule_AutoMemory(ctx);
-
-  auto* key = static_cast<ValkeyModuleKey*>(
-    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ));
-
+  auto* key = ValkeyModule_OpenKey(ctx, name, VALKEYMODULE_READ);
   if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
     return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
   }
   auto* sketch = GetSketch(key);
   if (!sketch) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-
-  size_t count = static_cast<size_t>(argc - 2);
-  SmallBuf<double> qs;
-  if (!qs.Init(count)) return ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
-  for (size_t i = 0; i < count; i++) {
-    if (ValkeyModule_StringToDouble(argv[2 + i], &qs[i]) != VALKEYMODULE_OK) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR invalid quantile");
-    }
-    if (!(qs[i] >= 0 && qs[i] <= 1)) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR T-Digest: quantile should be in [0,1]");
-    }
-  }
-
-  std::optional<TdigestSketch> scratch;
-  if (!PrepareReadView(ctx, sketch, scratch)) return VALKEYMODULE_OK;
-  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(count));
-  for (size_t i = 0; i < count; i++) {
-    ValkeyModule_ReplyWithDouble(ctx, sketch->Quantile(qs[i]));
-  }
-  return VALKEYMODULE_OK;
+  return reply(sketch);
 }
 
-// --- TDIGEST.CDF ---
-static int CmdCdf(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  if (argc < 3) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  auto* key = static_cast<ValkeyModuleKey*>(
-    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ));
-
-  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
-  }
-  auto* sketch = GetSketch(key);
-  if (!sketch) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-
-  size_t count = static_cast<size_t>(argc - 2);
-  SmallBuf<double> values;
-  if (!values.Init(count)) return ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
-  for (size_t i = 0; i < count; i++) {
-    if (ValkeyModule_StringToDouble(argv[2 + i], &values[i]) != VALKEYMODULE_OK) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR invalid value");
-    }
-  }
-
-  std::optional<TdigestSketch> scratch;
-  if (!PrepareReadView(ctx, sketch, scratch)) return VALKEYMODULE_OK;
-  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(count));
-  for (size_t i = 0; i < count; i++) {
-    ValkeyModule_ReplyWithDouble(ctx, sketch->Cdf(values[i]));
-  }
-  return VALKEYMODULE_OK;
+static const char* ParseQuantile(ValkeyModuleString* arg, double& value) {
+  if (ValkeyModule_StringToDouble(arg, &value) != VALKEYMODULE_OK) return "ERR invalid quantile";
+  if (!(value >= 0 && value <= 1)) return "ERR T-Digest: quantile should be in [0,1]";
+  return nullptr;
 }
 
-// --- TDIGEST.RANK ---
-static int CmdRank(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  if (argc < 3) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  auto* key = static_cast<ValkeyModuleKey*>(
-    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ));
-
-  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
-  }
-  auto* sketch = GetSketch(key);
-  if (!sketch) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-
-  size_t count = static_cast<size_t>(argc - 2);
-  SmallBuf<double> values;
-  if (!values.Init(count)) return ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
-  for (size_t i = 0; i < count; i++) {
-    if (ValkeyModule_StringToDouble(argv[2 + i], &values[i]) != VALKEYMODULE_OK) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR invalid value");
-    }
-  }
-
-  std::optional<TdigestSketch> scratch;
-  if (!PrepareReadView(ctx, sketch, scratch)) return VALKEYMODULE_OK;
-  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(count));
-  for (size_t i = 0; i < count; i++) {
-    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(sketch->Rank(values[i])));
-  }
-  return VALKEYMODULE_OK;
+static const char* ParseQueryValue(ValkeyModuleString* arg, double& value) {
+  // CDF and both rank queries accept infinities as values outside the range.
+  if (ValkeyModule_StringToDouble(arg, &value) != VALKEYMODULE_OK) return "ERR invalid value";
+  return nullptr;
 }
 
-// --- TDIGEST.REVRANK ---
-static int CmdRevrank(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  if (argc < 3) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  auto* key = static_cast<ValkeyModuleKey*>(
-    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ));
-
-  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
-  }
-  auto* sketch = GetSketch(key);
-  if (!sketch) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-
-  size_t count = static_cast<size_t>(argc - 2);
-  SmallBuf<double> values;
-  if (!values.Init(count)) return ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
-  for (size_t i = 0; i < count; i++) {
-    if (ValkeyModule_StringToDouble(argv[2 + i], &values[i]) != VALKEYMODULE_OK) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR invalid value");
-    }
-  }
-
-  std::optional<TdigestSketch> scratch;
-  if (!PrepareReadView(ctx, sketch, scratch)) return VALKEYMODULE_OK;
-  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(count));
-  for (size_t i = 0; i < count; i++) {
-    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(sketch->RevRank(values[i])));
-  }
-  return VALKEYMODULE_OK;
+static const char* ParseRank(ValkeyModuleString* arg, long long& rank) {
+  if (ValkeyModule_StringToLongLong(arg, &rank) != VALKEYMODULE_OK) return "ERR invalid rank";
+  if (rank < 0) return "ERR T-Digest: rank needs to be non negative";
+  return nullptr;
 }
 
-// --- TDIGEST.BYRANK ---
-static int CmdByrank(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  if (argc < 3) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  auto* key = static_cast<ValkeyModuleKey*>(
-    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ));
-
-  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
-  }
-  auto* sketch = GetSketch(key);
-  if (!sketch) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-
-  size_t count = static_cast<size_t>(argc - 2);
-  SmallBuf<long long> ranks;
-  if (!ranks.Init(count)) return ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
-  for (size_t i = 0; i < count; i++) {
-    if (ValkeyModule_StringToLongLong(argv[2 + i], &ranks[i]) != VALKEYMODULE_OK) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR invalid rank");
-    }
-    if (ranks[i] < 0) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR T-Digest: rank needs to be non negative");
-    }
-  }
-
-  std::optional<TdigestSketch> scratch;
-  if (!PrepareReadView(ctx, sketch, scratch)) return VALKEYMODULE_OK;
-  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(count));
-  for (size_t i = 0; i < count; i++) {
-    ValkeyModule_ReplyWithDouble(ctx, sketch->ByRank(static_cast<double>(ranks[i])));
-  }
-  return VALKEYMODULE_OK;
+static void ReplyQueryValue(ValkeyModuleCtx* ctx, double value) {
+  ValkeyModule_ReplyWithDouble(ctx, value);
 }
 
-// --- TDIGEST.BYREVRANK ---
-static int CmdByrevrank(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+static void ReplyQueryValue(ValkeyModuleCtx* ctx, int64_t rank) {
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(rank));
+}
+
+template <class Input, const char* (*Parse)(ValkeyModuleString*, Input&), auto Query>
+static int CmdQuery(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc < 3) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  auto* key = static_cast<ValkeyModuleKey*>(
-    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ));
-
-  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
-  }
-  auto* sketch = GetSketch(key);
-  if (!sketch) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-
-  size_t count = static_cast<size_t>(argc - 2);
-  SmallBuf<long long> ranks;
-  if (!ranks.Init(count)) return ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
-  for (size_t i = 0; i < count; i++) {
-    if (ValkeyModule_StringToLongLong(argv[2 + i], &ranks[i]) != VALKEYMODULE_OK) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR invalid rank");
+  return WithReadSketch(ctx, argv[1], [=](TdigestSketch* sketch) {
+    const size_t count = static_cast<size_t>(argc - 2);
+    SmallBuf<Input> values;
+    if (!values.Init(count)) return ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
+    for (size_t i = 0; i < count; ++i) {
+      if (const char* error = Parse(argv[2 + i], values[i])) return ValkeyModule_ReplyWithError(ctx, error);
     }
-    if (ranks[i] < 0) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR T-Digest: rank needs to be non negative");
-    }
-  }
 
-  std::optional<TdigestSketch> scratch;
-  if (!PrepareReadView(ctx, sketch, scratch)) return VALKEYMODULE_OK;
-  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(count));
-  for (size_t i = 0; i < count; i++) {
-    ValkeyModule_ReplyWithDouble(ctx, sketch->ByRevRank(static_cast<double>(ranks[i])));
-  }
-  return VALKEYMODULE_OK;
+    // Prepare one view only after validating the whole batch. No error may
+    // leave a partially emitted array or compress the stored sketch.
+    std::optional<TdigestSketch> scratch;
+    if (!PrepareReadView(ctx, sketch, scratch)) return VALKEYMODULE_OK;
+    ValkeyModule_ReplyWithArray(ctx, static_cast<long>(count));
+    for (size_t i = 0; i < count; ++i) {
+      ReplyQueryValue(ctx, (sketch->*Query)(static_cast<double>(values[i])));
+    }
+    return VALKEYMODULE_OK;
+  });
 }
 
 // --- TDIGEST.TRIMMED_MEAN ---
 static int CmdTrimmedMean(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc != 4) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
+  return WithReadSketch(ctx, argv[1], [=](TdigestSketch* sketch) {
+    double lowQ, highQ;
+    if (ValkeyModule_StringToDouble(argv[2], &lowQ) != VALKEYMODULE_OK) {
+      return ValkeyModule_ReplyWithError(ctx, "ERR invalid low cut quantile");
+    }
+    if (ValkeyModule_StringToDouble(argv[3], &highQ) != VALKEYMODULE_OK) {
+      return ValkeyModule_ReplyWithError(ctx, "ERR invalid high cut quantile");
+    }
+    if (!(lowQ >= 0 && lowQ < highQ && highQ <= 1)) {
+      return ValkeyModule_ReplyWithError(ctx, "ERR T-Digest: expected 0 <= low < high <= 1");
+    }
 
-  auto* key = static_cast<ValkeyModuleKey*>(
-    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ));
-
-  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
-  }
-  auto* sketch = GetSketch(key);
-  if (!sketch) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-
-  double lowQ, highQ;
-  if (ValkeyModule_StringToDouble(argv[2], &lowQ) != VALKEYMODULE_OK) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR invalid low cut quantile");
-  }
-  if (ValkeyModule_StringToDouble(argv[3], &highQ) != VALKEYMODULE_OK) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR invalid high cut quantile");
-  }
-  if (!(lowQ >= 0 && lowQ < highQ && highQ <= 1)) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR T-Digest: expected 0 <= low < high <= 1");
-  }
-
-  std::optional<TdigestSketch> scratch;
-  if (!PrepareReadView(ctx, sketch, scratch)) return VALKEYMODULE_OK;
-  return ValkeyModule_ReplyWithDouble(ctx, sketch->TrimmedMean(lowQ, highQ));
+    std::optional<TdigestSketch> scratch;
+    if (!PrepareReadView(ctx, sketch, scratch)) return VALKEYMODULE_OK;
+    return ValkeyModule_ReplyWithDouble(ctx, sketch->TrimmedMean(lowQ, highQ));
+  });
 }
 
-// --- TDIGEST.MIN / TDIGEST.MAX ---
-static int CmdMin(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+// MIN and MAX read tracked endpoints directly, even with pending observations.
+template <auto Bound>
+static int CmdBound(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc != 2) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  auto* key = static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ));
-
-  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
-  }
-  auto* sketch = GetSketch(key);
-  if (!sketch) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-
-  return ValkeyModule_ReplyWithDouble(ctx, sketch->Min());
-}
-
-static int CmdMax(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  if (argc != 2) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  auto* key = static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ));
-
-  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
-  }
-  auto* sketch = GetSketch(key);
-  if (!sketch) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-
-  return ValkeyModule_ReplyWithDouble(ctx, sketch->Max());
+  return WithReadSketch(ctx, argv[1], [ctx](const TdigestSketch* sketch) {
+    return ValkeyModule_ReplyWithDouble(ctx, (sketch->*Bound)());
+  });
 }
 
 // --- TDIGEST.RESET ---
@@ -588,21 +419,21 @@ int RegisterTdigestCommands(ValkeyModuleCtx* ctx) {
   };
 
   CmdEntry commands[] = {
-    {"TDIGEST.CREATE",       CmdCreate,       "write deny-oom"},
-    {"TDIGEST.ADD",          CmdAdd,          "write deny-oom"},
-    {"TDIGEST.QUANTILE",     CmdQuantile,     "readonly"},
-    {"TDIGEST.CDF",          CmdCdf,          "readonly"},
-    {"TDIGEST.RANK",         CmdRank,         "readonly"},
-    {"TDIGEST.REVRANK",      CmdRevrank,      "readonly"},
-    {"TDIGEST.BYRANK",       CmdByrank,       "readonly"},
-    {"TDIGEST.BYREVRANK",    CmdByrevrank,    "readonly"},
-    {"TDIGEST.TRIMMED_MEAN", CmdTrimmedMean,  "readonly"},
-    {"TDIGEST.MIN",          CmdMin,          "readonly"},
-    {"TDIGEST.MAX",          CmdMax,          "readonly"},
-    {"TDIGEST.RESET",        CmdReset,        "write deny-oom"},
-    {"TDIGEST.MERGE",        CmdMerge,        "write deny-oom getkeys-api"},
-    {"TDIGEST.INFO",         CmdInfo,         "readonly"},
-    {"TDIGEST.LOADCHUNK",    CmdLoadchunk,    "write deny-oom"},
+      {"TDIGEST.CREATE", CmdCreate, "write deny-oom"},
+      {"TDIGEST.ADD", CmdAdd, "write deny-oom"},
+      {"TDIGEST.QUANTILE", CmdQuery<double, ParseQuantile, &TdigestSketch::Quantile>, "readonly"},
+      {"TDIGEST.CDF", CmdQuery<double, ParseQueryValue, &TdigestSketch::Cdf>, "readonly"},
+      {"TDIGEST.RANK", CmdQuery<double, ParseQueryValue, &TdigestSketch::Rank>, "readonly"},
+      {"TDIGEST.REVRANK", CmdQuery<double, ParseQueryValue, &TdigestSketch::RevRank>, "readonly"},
+      {"TDIGEST.BYRANK", CmdQuery<long long, ParseRank, &TdigestSketch::ByRank>, "readonly"},
+      {"TDIGEST.BYREVRANK", CmdQuery<long long, ParseRank, &TdigestSketch::ByRevRank>, "readonly"},
+      {"TDIGEST.TRIMMED_MEAN", CmdTrimmedMean, "readonly"},
+      {"TDIGEST.MIN", CmdBound<&TdigestSketch::Min>, "readonly"},
+      {"TDIGEST.MAX", CmdBound<&TdigestSketch::Max>, "readonly"},
+      {"TDIGEST.RESET", CmdReset, "write deny-oom"},
+      {"TDIGEST.MERGE", CmdMerge, "write deny-oom getkeys-api"},
+      {"TDIGEST.INFO", CmdInfo, "readonly"},
+      {"TDIGEST.LOADCHUNK", CmdLoadchunk, "write deny-oom"},
   };
 
   for (auto& cmd : commands) {

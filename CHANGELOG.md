@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Bloom T-Digest read commands
+
+- Share batch validation and reply handling across quantile, CDF and rank queries. Read pending observations through
+  one private merged view per command and preserve RESP2 and RESP3 numeric types and boundary values.
+
 ### Valkey test server readiness
 
 - Close self-connected loopback sockets before probing standalone and replication test servers. Keep
