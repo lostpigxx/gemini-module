@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### CRDT counter decoding
+
+- Share GMCD v2 counter validation between standalone counters and map fields. Keep signed 128-bit limits,
+  writer ordering and the distinct causal coverage rules for snapshots, peer deltas and local events.
+
 ### Queue dequeue claims
 
 - Share Q.DEQUEUE job selection, lease handling and deterministic replay between immediate and blocked consumers.
