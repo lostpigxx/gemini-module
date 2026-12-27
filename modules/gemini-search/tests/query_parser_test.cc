@@ -230,6 +230,76 @@ TEST(QueryParserTest, KnnWithSpaces) {
   EXPECT_EQ(q.knn_k, 10u);
 }
 
+TEST(QueryParserTest, KnnOptionOrderCaseAndBounds) {
+  ParsedQuery q;
+  QueryOptions opts;
+  opts.max_knn_k = 4;
+  std::string error;
+  ASSERT_TRUE(
+      ParseQuery("@tag:{x} =>\t[ knn  004 @Vec $Query as first EF_RUNTIME 1 OVERsample 1 "
+                 "ef_runtime +12 ovERSAMPLE 1024 As Dist ]",
+                 q, error, opts))
+      << error;
+  EXPECT_EQ(q.root.type, QueryNode::Type::kTagMatch);
+  EXPECT_EQ(q.knn_k, 4u);
+  EXPECT_EQ(q.knn_field, "Vec");
+  EXPECT_EQ(q.knn_param_name, "Query");
+  EXPECT_EQ(q.knn_ef_runtime, 12u);
+  EXPECT_EQ(q.knn_oversample, 1024u);
+  EXPECT_EQ(q.knn_score_alias, "Dist");
+}
+
+TEST(QueryParserTest, InvalidKnnSuffixPreservesOutputAndReportsFirstError) {
+  const std::pair<const char*, const char*> errors[] = {
+      {"[KNN 0 @v $q", "KNN clause must be [KNN k @field $param]"},
+      {"[KNN 0 wrong]", "expected [KNN k @field $param]"},
+      {"[KnN 1 @v $q]", "expected [KNN k @field $param]"},
+      {"[KNN\t1 @v $q]", "expected [KNN k @field $param]"},
+      {"[KNN +1 wrong wrong]", "KNN k must be a positive integer"},
+      {"[KNN 18446744073709551616 @v $q]", "KNN k must be a positive integer"},
+      {"[KNN 3 v q]", "KNN field must start with @"},
+      {"[KNN 3 @ q]", "empty KNN field name"},
+      {"[KNN 3 @v q AS]", "KNN param must start with $"},
+      {"[KNN 3 @v $ AS]", "empty KNN param name"},
+      {"[KNN 3 @v $q EF_RUNTIME]", "unexpected token in KNN clause"},
+      {"[KNN 3 @v $q AS]", "unexpected token in KNN clause"},
+      {"[KNN 3 @v $q other 2]", "unexpected token in KNN clause"},
+      {"[KNN 3 @v $q EF_RUNTIME 1x OVERSAMPLE 0]", "EF_RUNTIME must be a positive integer"},
+      {"[KNN 3 @v $q AS new EF_RUNTIME 8 OVERSAMPLE 1025]", "OVERSAMPLE must be a positive integer (<= 1024)"},
+  };
+  ParsedQuery q;
+  std::string error;
+  ASSERT_TRUE(ParseQuery("@tag:{x}=>[KNN 1 @old $oldq EF_RUNTIME 9 OVERSAMPLE 7 AS prev]", q, error));
+  QueryOptions opts;
+  opts.max_knn_k = 2;
+  for (const auto& [suffix, expected] : errors) {
+    SCOPED_TRACE(suffix);
+    // Suffix errors take precedence over the result cap and the missing pre-filter.
+    EXPECT_FALSE(ParseQuery(std::string("=>") + suffix, q, error, opts));
+    EXPECT_EQ(error, std::string("ERR syntax error: ") + expected);
+    EXPECT_TRUE(q.has_knn);
+    EXPECT_EQ(q.knn_k, 1u);
+    EXPECT_EQ(q.knn_field, "old");
+    EXPECT_EQ(q.knn_param_name, "oldq");
+    EXPECT_EQ(q.knn_ef_runtime, 9u);
+    EXPECT_EQ(q.knn_oversample, 7u);
+    EXPECT_EQ(q.knn_score_alias, "prev");
+    EXPECT_EQ(q.root.type, QueryNode::Type::kTagMatch);
+  }
+  // A valid suffix is published before the cap and pre-filter are checked.
+  EXPECT_FALSE(ParseQuery("=>[KNN 3 @v $q]", q, error, opts));
+  EXPECT_EQ(error, "ERR KNN k exceeds MAXSEARCHRESULTS");
+  EXPECT_EQ(q.knn_k, 3u);
+  EXPECT_EQ(q.knn_field, "v");
+  EXPECT_EQ(q.knn_param_name, "q");
+  EXPECT_EQ(q.knn_ef_runtime, 0u);
+  EXPECT_EQ(q.knn_oversample, 0u);
+  EXPECT_TRUE(q.knn_score_alias.empty());
+  EXPECT_FALSE(ParseQuery("=>[KNN 2 @v $q AS score]", q, error, opts));
+  EXPECT_EQ(error, "ERR syntax error: empty pre-filter before =>");
+  EXPECT_EQ(q.knn_score_alias, "score");
+}
+
 // =============================================================
 // Parser: error cases
 // =============================================================

@@ -2046,106 +2046,113 @@ struct Parser {
   }
 };
 
-// Parse KNN suffix: [KNN k @field $param]
-static bool ParseKnnSuffix(const std::string& knn_str, ParsedQuery& out,
-                           std::string& error_msg) {
-  std::string s = knn_str;
-  // Trim
-  size_t ks = s.find_first_not_of(" \t");
-  if (ks != std::string::npos) s = s.substr(ks);
-  size_t ke = s.find_last_not_of(" \t");
-  if (ke != std::string::npos) s = s.substr(0, ke + 1);
+namespace {
+// Inside the brackets only spaces separate tokens. All views borrow the query.
+std::string_view NextKnnToken(std::string_view& body) {
+  const auto start = body.find_first_not_of(' ');
+  if (start == std::string_view::npos) {
+    body = {};
+    return {};
+  }
+  body.remove_prefix(start);
+  auto token = body.substr(0, body.find(' '));
+  body.remove_prefix(token.size());
+  return token;
+}
 
-  if (s.empty() || s.front() != '[' || s.back() != ']') {
+struct KnnOptions {
+  size_t ef_runtime = 0;
+  size_t oversample = 0;
+  std::string_view alias;
+
+  bool Parse(std::string_view body, std::string& error_msg) {
+    while (true) {
+      const auto key = NextKnnToken(body);
+      if (key.empty()) return true;
+      const auto value = NextKnnToken(body);
+      const bool runtime = Parser::IsKeyword(key, "EF_RUNTIME");
+      const bool sample = Parser::IsKeyword(key, "OVERSAMPLE");
+      const bool is_alias = Parser::IsKeyword(key, "AS");
+      if (value.empty() || (!runtime && !sample && !is_alias)) {
+        error_msg = "ERR syntax error: unexpected token in KNN clause";
+        return false;
+      }
+      if (is_alias) {
+        alias = value;
+        continue;
+      }
+
+      // Unlike k, numeric options accept a leading '+'. Terminate this token for strtol.
+      const std::string number(value);
+      char* end = nullptr;
+      const long parsed = std::strtol(number.c_str(), &end, 10);
+      if (*end != '\0' || parsed <= 0 || (sample && parsed > 1024)) {
+        error_msg = sample ? "ERR syntax error: OVERSAMPLE must be a positive integer (<= 1024)"
+                           : "ERR syntax error: EF_RUNTIME must be a positive integer";
+        return false;
+      }
+      if (sample)
+        oversample = static_cast<size_t>(parsed);
+      else
+        ef_runtime = static_cast<size_t>(parsed);
+    }
+  }
+};
+
+bool ParseKnnSuffix(std::string_view suffix, ParsedQuery& out, std::string& error_msg) {
+  suffix = Parser::TrimSpaces(suffix);
+  if (!suffix.starts_with('[') || !suffix.ends_with(']')) {
     error_msg = "ERR syntax error: KNN clause must be [KNN k @field $param]";
     return false;
   }
-  std::string body = s.substr(1, s.size() - 2);
-
-  std::vector<std::string> tokens;
-  size_t tp = 0;
-  while (tp < body.size()) {
-    size_t sp = body.find(' ', tp);
-    if (sp == std::string::npos) sp = body.size();
-    if (sp > tp) tokens.push_back(body.substr(tp, sp - tp));
-    tp = sp + 1;
-  }
-
-  if (tokens.size() < 4 || (tokens[0] != "KNN" && tokens[0] != "knn")) {
+  auto body = suffix.substr(1, suffix.size() - 2);
+  const auto keyword = NextKnnToken(body);
+  const auto count = NextKnnToken(body);
+  const auto field = NextKnnToken(body);
+  const auto param = NextKnnToken(body);
+  if (param.empty() || (keyword != "KNN" && keyword != "knn")) {
     error_msg = "ERR syntax error: expected [KNN k @field $param]";
     return false;
   }
 
-  size_t k_val = 0;
-  const char* end = tokens[1].data() + tokens[1].size();
-  const auto [ptr, ec] = std::from_chars(tokens[1].data(), end, k_val);
-  if (ec != std::errc{} || ptr != end || k_val == 0) {
+  size_t k = 0;
+  const char* end = count.data() + count.size();
+  const auto [ptr, ec] = std::from_chars(count.data(), end, k);
+  if (ec != std::errc{} || ptr != end || k == 0) {
     error_msg = "ERR syntax error: KNN k must be a positive integer";
     return false;
   }
-
-  if (tokens[2].empty() || tokens[2][0] != '@') {
+  if (!field.starts_with('@')) {
     error_msg = "ERR syntax error: KNN field must start with @";
     return false;
   }
-  std::string knn_field = tokens[2].substr(1);
-  if (knn_field.empty()) {
+  if (field.size() == 1) {
     error_msg = "ERR syntax error: empty KNN field name";
     return false;
   }
-
-  if (tokens[3].empty() || tokens[3][0] != '$') {
+  if (!param.starts_with('$')) {
     error_msg = "ERR syntax error: KNN param must start with $";
     return false;
   }
-  std::string knn_param = tokens[3].substr(1);
-  if (knn_param.empty()) {
+  if (param.size() == 1) {
     error_msg = "ERR syntax error: empty KNN param name";
     return false;
   }
 
-  size_t ef_runtime = 0;
-  size_t oversample = 0;
-  std::string score_alias;
-  for (size_t ti = 4; ti < tokens.size(); ) {
-    std::string kw = tokens[ti];
-    for (auto& ch : kw) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-    if (kw == "EF_RUNTIME" && ti + 1 < tokens.size()) {
-      char* ep = nullptr;
-      long ef = std::strtol(tokens[ti + 1].c_str(), &ep, 10);
-      if (*ep != '\0' || ef <= 0) {
-        error_msg = "ERR syntax error: EF_RUNTIME must be a positive integer";
-        return false;
-      }
-      ef_runtime = static_cast<size_t>(ef);
-      ti += 2;
-    } else if (kw == "OVERSAMPLE" && ti + 1 < tokens.size()) {
-      char* ep = nullptr;
-      long os = std::strtol(tokens[ti + 1].c_str(), &ep, 10);
-      if (*ep != '\0' || os <= 0 || os > 1024) {
-        error_msg = "ERR syntax error: OVERSAMPLE must be a positive integer (<= 1024)";
-        return false;
-      }
-      oversample = static_cast<size_t>(os);
-      ti += 2;
-    } else if (kw == "AS" && ti + 1 < tokens.size()) {
-      score_alias = tokens[ti + 1];
-      ti += 2;
-    } else {
-      error_msg = "ERR syntax error: unexpected token in KNN clause";
-      return false;
-    }
-  }
+  KnnOptions options;
+  if (!options.Parse(body, error_msg)) return false;
 
+  // Publish the complete suffix before ParseQuery checks the result cap and pre-filter.
   out.has_knn = true;
-  out.knn_k = k_val;
-  out.knn_field = std::move(knn_field);
-  out.knn_param_name = std::move(knn_param);
-  out.knn_ef_runtime = ef_runtime;
-  out.knn_oversample = oversample;
-  out.knn_score_alias = std::move(score_alias);
+  out.knn_k = k;
+  out.knn_field = field.substr(1);
+  out.knn_param_name = param.substr(1);
+  out.knn_ef_runtime = options.ef_runtime;
+  out.knn_oversample = options.oversample;
+  out.knn_score_alias = options.alias;
   return true;
 }
+}  // namespace
 
 bool ParseQuery(const std::string& input, ParsedQuery& out,
                 std::string& error_msg, const QueryOptions& qopts) {
@@ -2172,7 +2179,7 @@ bool ParseQuery(const std::string& input, ParsedQuery& out,
   }
   if (arrow != std::string::npos) {
     std::string filter_part = trimmed.substr(0, arrow);
-    std::string knn_part = trimmed.substr(arrow + 2);
+    const auto knn_part = std::string_view(trimmed).substr(arrow + 2);
 
     if (!ParseKnnSuffix(knn_part, out, error_msg)) return false;
 

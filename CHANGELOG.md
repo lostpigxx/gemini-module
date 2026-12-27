@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Search KNN query suffixes (Phase 103)
+
+- Read KNN clauses directly from the query and validate optional arguments together.
+  Preserve option order, duplicate overrides and error precedence across search, aggregation and diagnostics.
+
 ### Search distributed BM25 term statistics (Phase 102)
 
 - Share field selection and stemming rules with query evaluation. Reuse each shard’s distinct terms
