@@ -507,6 +507,54 @@ TEST(JsonSerializeTest, ZeroCopyArrayAndObjectOfArrays) {
   JsonValue::Destroy(doc);
 }
 
+TEST(JsonSerializeTest, ContainersRespectFormattingAndExactByteLimits) {
+  auto* doc = Parse(R"({"i":[-2,0],"d":[1.0,-0.0],"a":[{},[],18446744073709551615]})");
+  ASSERT_NE(doc, nullptr);
+  const JsonValue* items[] = {doc->ObjectGet("i"), nullptr};
+  NamedMatchList lists[] = {{"x\n", items, 2}, {"empty", nullptr, 0}};
+  NamedValue values[] = {{"x\n", doc->ObjectGet("d")}, {"missing", nullptr}};
+  SerializeOptions opts{.indent = ".", .newline = "|", .space = " "};
+  auto check = [&](const std::string& expected, auto serialize) {
+    opts.byte_limit = expected.size();
+    EXPECT_EQ(serialize(), expected);
+    for (size_t limit = 0; limit < expected.size(); ++limit) {
+      opts.byte_limit = limit;
+      EXPECT_TRUE(serialize().empty()) << "byte limit " << limit;
+    }
+  };
+
+  check(R"({|."i": [|..-2,|..0|.],|."d": [|..1.0,|..-0.0|.],|."a": [|..{},|..[],|..18446744073709551615|.]|})",
+        [&] { return JsonSerialize(doc, opts); });
+  check("[|.[|..-2,|..0|.],|.null|]", [&] { return JsonSerializeArray(items, 2, opts); });
+  check(R"({|."x\n": [|..[|...-2,|...0|..],|..null|.],|."empty": []|})",
+        [&] { return JsonSerializeObjectOfArrays(lists, 2, opts); });
+  check(R"({|."x\n": [|..1.0,|..-0.0|.],|."missing": null|})",
+        [&] { return JsonSerializeObjectOfValues(values, 2, opts); });
+  EXPECT_TRUE(doc->ObjectGet("i")->IsIntArray());
+  EXPECT_TRUE(doc->ObjectGet("d")->IsDoubleArray());
+  JsonValue::Destroy(doc);
+}
+
+TEST(JsonSerializeTest, OnlyDocumentChildrenConsumeDepth) {
+  const std::string prefix(kMaxJsonDepth - 1, '[');
+  const std::string suffix(kMaxJsonDepth - 1, ']');
+  const std::string doc = prefix + R"({"a":true})" + suffix;
+  auto parsed = JsonParse(doc);
+  ASSERT_NE(parsed.value, nullptr);
+  const JsonValue* items[] = {parsed.value};
+  NamedMatchList list{"$", items, 1};
+  NamedValue value{".", parsed.value};
+  EXPECT_EQ(JsonSerializeObjectOfArrays(&list, 1), R"({"$":[)" + doc + "]}");
+  EXPECT_EQ(JsonSerializeObjectOfValues(&value, 1), R"({".":)" + doc + "}");
+
+  // The parser rejects deeper input. Build one extra document level directly.
+  auto* outer = JsonValue::CreateArray();
+  ASSERT_NE(outer, nullptr);
+  ASSERT_TRUE(outer->ArrayAppend(parsed.value));
+  EXPECT_EQ(JsonSerialize(outer), "[" + prefix + R"({"a":null})" + suffix + "]");
+  JsonValue::Destroy(outer);
+}
+
 TEST(JsonSimdTest, ExhaustiveLaneOffsetsParseAndSerialize) {
   // Test every offset 0..48 (spanning multiple 16B NEON/SSE2 and 8B SWAR lanes)
   for (size_t pos = 0; pos <= 48; pos++) {

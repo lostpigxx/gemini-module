@@ -5,6 +5,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstring>
+#include <utility>
 
 namespace {
 
@@ -25,26 +26,35 @@ static constexpr char kHexChars[16] = {
 };
 
 struct Writer {
-  std::string& out;
+  std::string out;
   const SerializeOptions& opts;
   int depth = 0;
   size_t indent_len = 0;
   size_t newline_len = 0;
   size_t space_len = 0;
-  bool compact = true;
+  const bool compact;
+  // Each formatted number is copied before the next value is visited.
+  char number[64];
+  bool overflow = false;
+  const size_t byte_limit;
 
-  Writer(std::string& o, const SerializeOptions& op)
-      : out(o),
-        opts(op),
+  Writer(size_t reserve, const SerializeOptions& op)
+      : opts(op),
         indent_len(op.indent ? std::strlen(op.indent) : 0),
         newline_len(op.newline ? std::strlen(op.newline) : 0),
         space_len(op.space ? std::strlen(op.space) : 0),
-        compact(indent_len == 0 && newline_len == 0 && space_len == 0) {}
+        compact(indent_len == 0 && newline_len == 0 && space_len == 0),
+        byte_limit(op.byte_limit) {
+    out.reserve(std::min(reserve, byte_limit));
+  }
 
-  bool overflow = false;
+  std::string Finish() {
+    if (overflow) out.clear();
+    return std::move(out);
+  }
 
   void Append(const char* data, size_t length) {
-    if (overflow || length > opts.byte_limit - out.size()) {
+    if (overflow || length > byte_limit - out.size()) {
       overflow = true;
       return;
     }
@@ -58,11 +68,6 @@ struct Writer {
     if (indent_len > 0) {
       for (int i = 0; i < depth; i++) Append(opts.indent, indent_len);
     }
-  }
-
-  inline void WriteColon() {
-    Push(':');
-    if (space_len > 0) Append(opts.space, space_len);
   }
 
   void WriteString(const char* data, uint32_t len) {
@@ -90,124 +95,102 @@ struct Writer {
     Push('"');
   }
 
+  template <typename Integer>
+  void WriteInteger(Integer value) {
+    const auto result = std::to_chars(number, number + sizeof(number), value);
+    Append(number, static_cast<size_t>(result.ptr - number));
+  }
+
+  void WriteDouble(double value) {
+    const size_t len = FormatJsonDouble(value, number, sizeof(number));
+    Append(number, len);
+  }
+
+  void WriteKey(std::string_view key) {
+    WriteString(key.data(), static_cast<uint32_t>(key.size()));
+    Push(':');
+    if (space_len > 0) Append(opts.space, space_len);
+  }
+
+  // Both document containers and reply wrappers contribute to indentation.
+  // Only document children advance the depth checked in WriteValue.
+  template <typename Count, typename WriteItem>
+  void WriteContainer(const char (&delimiters)[3], Count count, WriteItem write_item) {
+    if (count == 0) {
+      Append(delimiters, 2);
+      return;
+    }
+    const bool pretty = !compact;
+    Push(delimiters[0]);
+    ++depth;
+    for (Count i = 0; i < count && !overflow; ++i) {
+      if (i > 0) Push(',');
+      if (pretty) WriteIndent();
+      write_item(i);
+    }
+    --depth;
+    if (pretty) WriteIndent();
+    Push(delimiters[1]);
+  }
+
+  void WriteTypedArray(const JsonValue* v) {
+    const uint32_t len = v->ArrayLen();
+    // ArrayGet boxes typed arrays, so read their contiguous values directly.
+    if (v->IsIntArray()) {
+      const int64_t* data = v->IntArrayData();
+      WriteContainer("[]", len, [&](uint32_t i) { WriteInteger(data[i]); });
+    } else {
+      const double* data = v->DoubleArrayData();
+      WriteContainer("[]", len, [&](uint32_t i) { WriteDouble(data[i]); });
+    }
+  }
+
   void WriteValue(const JsonValue* v, int document_depth = 0) {
-    // Reply wrappers affect indentation only.
-    if (!v || document_depth > kMaxJsonDepth) { Append("null", 4); return; }
+    if (!v || document_depth > kMaxJsonDepth) {
+      Append("null", 4);
+      return;
+    }
 
     switch (v->Type()) {
       case JsonType::kNull:
         Append("null", 4);
         break;
-
       case JsonType::kBool:
         if (v->GetBool()) Append("true", 4);
         else Append("false", 5);
         break;
-
-      case JsonType::kInteger: {
-        char buf[32];
-        if (v->IsUnsigned()) {
-          auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v->GetUnsigned());
-          Append(buf, static_cast<size_t>(ptr - buf));
-        } else {
-          auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v->GetInteger());
-          Append(buf, static_cast<size_t>(ptr - buf));
-        }
+      case JsonType::kInteger:
+        if (v->IsUnsigned())
+          WriteInteger(v->GetUnsigned());
+        else
+          WriteInteger(v->GetInteger());
         break;
-      }
-
-      case JsonType::kNumber: {
-        char buf[64];
-        size_t len = FormatJsonDouble(v->GetNumber(), buf, sizeof(buf));
-        Append(buf, len);
+      case JsonType::kNumber:
+        WriteDouble(v->GetNumber());
         break;
-      }
-
       case JsonType::kString: {
         auto sv = v->GetString();
         WriteString(sv.data(), static_cast<uint32_t>(sv.size()));
         break;
       }
-
-      case JsonType::kArray: {
-        uint32_t len = v->ArrayLen();
-        if (len == 0) { Append("[]", 2); break; }
-        Push('[');
-        depth++;
-        if (v->IsIntArray()) {
-          const int64_t* data = v->IntArrayData();
-          char buf[32];
-          for (uint32_t i = 0; i < len && !overflow; i++) {
-            if (i > 0) Push(',');
-            if (!compact) WriteIndent();
-            auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), data[i]);
-            Append(buf, static_cast<size_t>(ptr - buf));
-          }
-        } else if (v->IsDoubleArray()) {
-          const double* data = v->DoubleArrayData();
-          char buf[64];
-          for (uint32_t i = 0; i < len && !overflow; i++) {
-            if (i > 0) Push(',');
-            if (!compact) WriteIndent();
-            size_t n = FormatJsonDouble(data[i], buf, sizeof(buf));
-            Append(buf, n);
-          }
+      case JsonType::kArray:
+        if (v->IsTypedArray()) {
+          WriteTypedArray(v);
         } else {
-          for (uint32_t i = 0; i < len && !overflow; i++) {
-            if (i > 0) Push(',');
-            if (!compact) WriteIndent();
-            WriteValue(v->ArrayGet(i), document_depth + 1);
-          }
+          WriteContainer("[]", v->ArrayLen(), [&](uint32_t i) { WriteValue(v->ArrayGet(i), document_depth + 1); });
         }
-        depth--;
-        if (!compact) WriteIndent();
-        Push(']');
         break;
-      }
-
-      case JsonType::kObject: {
-        uint32_t len = v->ObjectLen();
-        if (len == 0) { Append("{}", 2); break; }
-        Push('{');
-        depth++;
-        if (compact) {
-          for (uint32_t i = 0; i < len && !overflow; i++) {
-            if (i > 0) Push(',');
-            std::string_view key = v->ObjectKeyAt(i);
-            WriteString(key.data(), key.size());
-            Push(':');
-            WriteValue(v->ObjectValueAt(i), document_depth + 1);
-          }
-        } else {
-          for (uint32_t i = 0; i < len && !overflow; i++) {
-            if (i > 0) Push(',');
-            WriteIndent();
-            std::string_view key = v->ObjectKeyAt(i);
-            WriteString(key.data(), key.size());
-            WriteColon();
-            WriteValue(v->ObjectValueAt(i), document_depth + 1);
-          }
-        }
-        depth--;
-        if (!compact) WriteIndent();
-        Push('}');
+      case JsonType::kObject:
+        WriteContainer("{}", v->ObjectLen(), [&](uint32_t i) {
+          WriteKey(v->ObjectKeyAt(i));
+          WriteValue(v->ObjectValueAt(i), document_depth + 1);
+        });
         break;
-      }
     }
   }
 
   void WriteArraySlice(const JsonValue* const* items, size_t count) {
-    if (count == 0) { Append("[]", 2); return; }
-    Push('[');
-    depth++;
-    for (size_t i = 0; i < count && !overflow; i++) {
-      if (i > 0) Push(',');
-      if (!compact) WriteIndent();
-      WriteValue(items[i]);
-    }
-    depth--;
-    if (!compact) WriteIndent();
-    Push(']');
+    WriteContainer("[]", count, [&](size_t i) { WriteValue(items[i]); });
   }
 };
 
@@ -282,75 +265,37 @@ size_t FormatJsonDouble(double d, char* buf, size_t cap) {
 }
 
 std::string JsonSerialize(const JsonValue* value, const SerializeOptions& opts) {
-  std::string result;
-  result.reserve(std::min(EstimateReserve(value), opts.byte_limit));
-  Writer w{result, opts};
+  Writer w{EstimateReserve(value), opts};
   w.WriteValue(value);
-  if (w.overflow) result.clear();
-  return result;
+  return w.Finish();
 }
 
 std::string JsonSerializeArray(const JsonValue* const* items, size_t count,
                                const SerializeOptions& opts) {
-  std::string result;
   size_t est = 2;
   for (size_t i = 0; i < count && i < 16; i++) est += EstimateReserve(items[i]);
   if (count > 16) est = (est / 16) * count;
-  result.reserve(std::min(est, opts.byte_limit));
-  Writer w{result, opts};
+  Writer w{est, opts};
   w.WriteArraySlice(items, count);
-  if (w.overflow) result.clear();
-  return result;
+  return w.Finish();
 }
 
 std::string JsonSerializeObjectOfArrays(const NamedMatchList* lists, size_t count,
                                         const SerializeOptions& opts) {
-  std::string result;
-  result.reserve(std::min(count * 64 + 16, opts.byte_limit));
-  Writer w{result, opts};
-  if (count == 0) {
-    w.Append("{}", 2);
-    if (w.overflow) result.clear();
-    return result;
-  }
-  w.Push('{');
-  w.depth++;
-  for (size_t i = 0; i < count && !w.overflow; i++) {
-    if (i > 0) w.Push(',');
-    w.WriteIndent();
-    w.WriteString(lists[i].name.data(), static_cast<uint32_t>(lists[i].name.size()));
-    w.WriteColon();
+  Writer w{count * 64 + 16, opts};
+  w.WriteContainer("{}", count, [&](size_t i) {
+    w.WriteKey(lists[i].name);
     w.WriteArraySlice(lists[i].items, lists[i].count);
-  }
-  w.depth--;
-  w.WriteIndent();
-  w.Push('}');
-  if (w.overflow) result.clear();
-  return result;
+  });
+  return w.Finish();
 }
 
 std::string JsonSerializeObjectOfValues(const NamedValue* items, size_t count,
                                         const SerializeOptions& opts) {
-  std::string result;
-  result.reserve(std::min(count * 64 + 16, opts.byte_limit));
-  Writer w{result, opts};
-  if (count == 0) {
-    w.Append("{}", 2);
-    if (w.overflow) result.clear();
-    return result;
-  }
-  w.Push('{');
-  w.depth++;
-  for (size_t i = 0; i < count && !w.overflow; i++) {
-    if (i > 0) w.Push(',');
-    w.WriteIndent();
-    w.WriteString(items[i].name.data(), static_cast<uint32_t>(items[i].name.size()));
-    w.WriteColon();
+  Writer w{count * 64 + 16, opts};
+  w.WriteContainer("{}", count, [&](size_t i) {
+    w.WriteKey(items[i].name);
     w.WriteValue(items[i].value);
-  }
-  w.depth--;
-  w.WriteIndent();
-  w.Push('}');
-  if (w.overflow) result.clear();
-  return result;
+  });
+  return w.Finish();
 }
