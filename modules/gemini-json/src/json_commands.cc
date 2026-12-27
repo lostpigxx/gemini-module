@@ -384,6 +384,25 @@ static bool ReplaceRootKeepingTTL(ValkeyModuleKey* key, JsonValue* new_val) {
   return true;
 }
 
+// A compact parent may free the node during insertion. Hand it over before
+// the store and reclaim it only if the parent rejected the write.
+static bool StoreOwnedAtMatch(const PathMatch& match, OwnedJsonValue& value) {
+  auto* node = value.release();
+  if (StoreAtMatch(match, node)) return true;
+  value.reset(node);
+  return false;
+}
+
+// The leaf helper gives the original node to the last parent only.
+// On any failure that node still belongs to the caller.
+static bool CreateSetLeaf(const JsonPath& path, JsonValue* root, OwnedJsonValue& value, EvalBudget& budget,
+                          bool* depth_exceeded) {
+  auto* node = value.release();
+  if (TryCreateAtLeafKey(path, root, node, budget, depth_exceeded)) return true;
+  value.reset(node);
+  return false;
+}
+
 // Resolve a non-root write against the live document. False means a null or
 // error reply has already been sent. Keep the evaluation budget alive through
 // replacement because it owns temporary views of compact numeric elements.
@@ -407,11 +426,10 @@ static bool SetChildPath(ValkeyModuleCtx* ctx, ValkeyModuleKey* key, JsonValue* 
 
   if (matches.empty()) {
     bool depth_exceeded = false;
-    if (!TryCreateAtLeafKey(path, root, value.get(), budget, &depth_exceeded)) {
+    if (!CreateSetLeaf(path, root, value, budget, &depth_exceeded)) {
       ReplyUnmatchedSetPath(ctx, path, budget, depth_exceeded);
       return false;
     }
-    value.release();
     return true;
   }
 
@@ -431,8 +449,9 @@ static bool SetChildPath(ValkeyModuleCtx* ctx, ValkeyModuleKey* key, JsonValue* 
     if (!next) continue;
     if (!matches[i].parent) {
       ValkeyModule_ModuleTypeSetValue(key, JsonModuleType, next.release());
-    } else if (StoreAtMatch(matches[i], next.get())) {
-      next.release();
+    } else {
+      // SET continues to the other matches if an individual write fails.
+      StoreOwnedAtMatch(matches[i], next);
     }
   }
   return true;
@@ -1780,10 +1799,9 @@ static int CmdMSet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
     if (matches.empty()) {
       bool exceeded = false;
-      if (!TryCreateAtLeafKey(path, doc.root.get(), value.get(), budget, &exceeded)) {
+      if (!CreateSetLeaf(path, doc.root.get(), value, budget, &exceeded)) {
         return ReplyUnmatchedSetPath(ctx, path, budget, exceeded);
       }
-      value.release();
       continue;
     }
     PruneAndSortMatchesForMutation(matches);
@@ -1799,9 +1817,8 @@ static int CmdMSet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
       if (!matches[j].parent) {
         doc.root = std::move(next);
         doc.replace_root = true;
-      } else {
-        if (!StoreAtMatch(matches[j], next.get())) return ValkeyModule_ReplyWithError(ctx, "ERR failed to set path");
-        next.release();
+      } else if (!StoreOwnedAtMatch(matches[j], next)) {
+        return ValkeyModule_ReplyWithError(ctx, "ERR failed to set path");
       }
     }
   }
