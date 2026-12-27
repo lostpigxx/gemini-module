@@ -375,6 +375,70 @@ class QueryEvalTest : public ::testing::Test {
   }
 };
 
+class QueryTermStatsTest : public QueryEvalTest {
+ protected:
+  void CheckStats(const std::string& query, const std::vector<LocalFieldBm25Stats>& expected,
+                  const QueryOptions& options = {}) {
+    SCOPED_TRACE(query);
+    ParsedQuery parsed;
+    std::string error;
+    ASSERT_TRUE(ParseQuery(query, parsed, error, options)) << error;
+    auto actual = CollectQueryTermStats(parsed.root, spec, text_indices, options, &synonyms);
+    ASSERT_EQ(actual.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+      EXPECT_EQ(actual[i].field_name, expected[i].field_name);
+      EXPECT_EQ(actual[i].live_docs, expected[i].live_docs);
+      EXPECT_EQ(actual[i].total_doc_len, expected[i].total_doc_len);
+      EXPECT_EQ(actual[i].term_df, expected[i].term_df);
+    }
+  }
+};
+
+TEST_F(QueryTermStatsTest, ScopedTermsAndEmptyShards) {
+  AddTextFields();
+  AddField("empty", FieldType::kText);
+  text_indices.GetOrCreate("body").Add("d2", "red red");
+  QueryOptions options;
+  options.infields = {"title", "empty", "price"};
+  // Explicit fields override INFIELDS. Negated and optional leaves also contribute to DFS.
+  CheckStats("blue | (-@body:red ~red @price:[50 100])",
+             {{"body", 2, 3, {{"red", 1}}}, {"empty", 0, 0, {}}, {"title", 3, 5, {{"blue", 2}, {"red", 3}}}}, options);
+  CheckStats("@body:missing", {{"body", 2, 3, {}}});
+  CheckStats("@category:{shoes} | @price:[50 100]", {});
+  CheckStats("@price:red @unknown:blue", {});
+}
+
+TEST_F(QueryTermStatsTest, WildcardsAndFuzzyExpandIndependently) {
+  AddField("title", FieldType::kText);
+  auto& title = text_indices.GetOrCreate("title");
+  title.Add("d1", "red reed green blue");
+  title.Add("d2", "red yellow");
+  synonyms.Update("color", {"red", "yellow"});
+  QueryOptions options;
+  options.max_expansions = 1;
+  CheckStats("@title:re*", {{"title", 2, 6, {{"red", 2}}}}, options);
+  CheckStats("@title:%re*%", {{"title", 2, 6, {{"red", 2}, {"reed", 1}}}});
+  CheckStats("@title:*ue", {{"title", 2, 6, {{"blue", 1}}}});
+  CheckStats("@title:*ee*", {{"title", 2, 6, {{"green", 1}, {"reed", 1}}}});
+  CheckStats("@title:%red%", {{"title", 2, 6, {{"red", 2}, {"reed", 1}}}});
+}
+
+TEST_F(QueryTermStatsTest, OnlyPlainTermsExpandSynonymsStemsAndPhonetics) {
+  auto& field = AddField("name", FieldType::kText);
+  field.phonetic = "dm:en";
+  auto& names = text_indices.GetOrCreate("name");
+  names.Add("d1", "john jon runners", true);
+  names.Add("d2", "jon runner", true);
+  synonyms.Update("names", {"john", "runner"});
+  CheckStats("@name:john", {{"name", 2, 5, {{"john", 1}, {"jon", 2}, {"runner", 1}, {"runners", 1}}}});
+  CheckStats(R"(@name:"john runner")", {{"name", 2, 5, {{"john", 1}, {"runner", 1}}}});
+  field.nostem = true;
+  CheckStats("@name:john", {{"name", 2, 5, {{"john", 1}, {"jon", 2}, {"runner", 1}}}});
+  QueryOptions options;
+  options.stem = false;
+  CheckStats("@name:john", {{"name", 2, 5, {{"john", 1}}}}, options);
+}
+
 class ScoredQueryTest : public QueryEvalTest {
  protected:
   void SetUp() override {

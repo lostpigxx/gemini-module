@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Search distributed BM25 term statistics (Phase 102)
+
+- Share field selection and stemming rules with query evaluation. Reuse each shard’s distinct terms
+  to compute document frequencies for two-phase `FT.SEARCH` and `FT.HYBRID` scoring.
+
 ### Queue delivery retries
 
 - Use the same validated `Q.NACK` options for local updates and replication. Preserve binary errors,
