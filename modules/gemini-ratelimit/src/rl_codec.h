@@ -31,6 +31,8 @@ class LimiterDecoder {
   RlErr Finish(QuotaLimiter* out);
 
  private:
+  RlErr ConsumeRecords(std::string_view& bytes, const LimiterLimits* limits);
+
   enum class Phase { kHeader, kRules, kLeaseCount, kLeases, kDone };
   Phase phase_ = Phase::kHeader;
   RmString pending_;

@@ -140,19 +140,54 @@ void EncodeRecords(const QuotaLimiter& limiter, std::string* out, const ChunkSin
   if (emit && !out->empty()) emit(index, total, *out);
 }
 
+// Only commit a count once all four bytes have arrived. Check format limits
+// before the optional client policy, including when both would reject it.
+RlErr ReadCount(gemini::BinReader& rd, uint32_t& count, uint32_t wire_max, uint32_t client_max, RlErr excess) {
+  if (!rd.ReadU32(&count)) return RlErr::kOk;
+  if (count > wire_max) return RlErr::kCorruptData;
+  return count > client_max ? excess : RlErr::kOk;
+}
+
+// An incomplete header is retried from its first byte. Never interpret a short
+// magic or version as a malformed record.
+RlErr ReadHeader(gemini::BinReader& rd, uint64_t& next_seq, uint32_t& rules, const LimiterLimits* limits) {
+  if (!rd.MatchMagic(kMagic, sizeof(kMagic))) return rd.Incomplete() ? RlErr::kOk : RlErr::kCorruptData;
+  uint16_t version = 0;
+  if (!rd.ReadU16(&version)) return RlErr::kOk;
+  if (version != kRlCodecVersion) return RlErr::kUnsupportedVersion;
+  if (!rd.ReadU64(&next_seq)) return RlErr::kOk;
+  return ReadCount(rd, rules, kMaxRulesPerKey, limits ? limits->max_rules : kMaxRulesPerKey, RlErr::kTooManyRules);
+}
+
+bool ReadRuleConfig(gemini::BinReader& rd, RuleConfig& config) {
+  uint8_t type = 0;
+  if (!rd.ReadU8(&type) || type > 3) return false;
+  if (!rd.Require(6 * sizeof(int64_t))) return false;
+  config.type = static_cast<RuleType>(type);
+  return rd.ReadI64(&config.limit) && rd.ReadI64(&config.period_ms) && rd.ReadI64(&config.burst) &&
+         rd.ReadI64(&config.refill_rate) && rd.ReadI64(&config.max_debt) && rd.ReadI64(&config.default_ttl_ms);
+}
+
+// v1 reuses window and balance fields. Decode the complete wire record
+// before interpreting those slots or validating the configuration.
+bool ReadRuleState(gemini::BinReader& rd, RuleState& state) {
+  uint8_t init = 0;
+  if (!rd.ReadU8(&init) || init > 1) return false;
+  if (!rd.Require(7 * sizeof(int64_t))) return false;
+  state.initialized = init != 0;
+  return rd.ReadI64(&state.tat_us) && rd.ReadI64(&state.tokens_scaled) && rd.ReadI64(&state.last_refill_ms) &&
+         rd.ReadI64(&state.window_start_ms) && rd.ReadI64(&state.prev_count) && rd.ReadI64(&state.curr_count) &&
+         rd.ReadI64(&state.active_slots);
+}
+
 bool ReadRule(gemini::BinReader& rd, Rule& r) {
-  uint8_t type = 0, init = 0;
-  if (!rd.ReadLengthPrefixed(&r.config.name, kMaxRuleNameLen) || !rd.ReadU8(&type) || type > 3 ||
-      !rd.ReadI64(&r.config.limit) || !rd.ReadI64(&r.config.period_ms) || !rd.ReadI64(&r.config.burst) ||
-      !rd.ReadI64(&r.config.refill_rate) || !rd.ReadI64(&r.config.max_debt) ||
-      !rd.ReadI64(&r.config.default_ttl_ms) || !rd.ReadU8(&init) || init > 1 ||
-      !rd.ReadI64(&r.state.tat_us) || !rd.ReadI64(&r.state.tokens_scaled) ||
-      !rd.ReadI64(&r.state.last_refill_ms) || !rd.ReadI64(&r.state.window_start_ms) ||
-      !rd.ReadI64(&r.state.prev_count) || !rd.ReadI64(&r.state.curr_count) || !rd.ReadI64(&r.state.active_slots)) {
+  // A split rule may be retried many times. Copy its name only once the
+  // entire record is present, before the input buffer can be reused.
+  std::string_view name;
+  if (!rd.ReadBytes(&name, kMaxRuleNameLen) || !ReadRuleConfig(rd, r.config) || !ReadRuleState(rd, r.state)) {
     return false;
   }
-  r.config.type = static_cast<RuleType>(type);
-  r.state.initialized = init != 0;
+  r.config.name.assign(name);
   if (UsesFractionalCredit(r.config.type)) {
     r.state.fractional_credit = {r.state.prev_count, r.state.curr_count};
     r.state.prev_count = r.state.curr_count = 0;
@@ -200,60 +235,77 @@ void EncodeLimiterChunks(const QuotaLimiter& limiter, const ChunkSink& emit) {
   EncodeRecords(limiter, &buffer, emit);
 }
 
+// Only completed records advance the input. On an error the caller retains
+// the whole failing chunk, so Finish cannot publish a valid prefix.
+RlErr LimiterDecoder::ConsumeRecords(std::string_view& bytes, const LimiterLimits* limits) {
+  gemini::BinReader rd(bytes.data(), bytes.size());
+  size_t consumed = 0;
+  while (!rd.AtEnd() && !rd.Incomplete()) {
+    switch (phase_) {
+      case Phase::kHeader: {
+        const auto result = ReadHeader(rd, next_seq_, num_rules_, limits);
+        if (result != RlErr::kOk) return result;
+        if (rd.Incomplete()) break;
+        phase_ = num_rules_ ? Phase::kRules : Phase::kLeaseCount;
+        break;
+      }
+      case Phase::kRules: {
+        Rule rule;
+        if (!ReadRule(rd, rule)) {
+          if (rd.Incomplete()) break;
+          return RlErr::kCorruptData;
+        }
+        rules_.push_back(std::move(rule));
+        if (rules_.size() == num_rules_) phase_ = Phase::kLeaseCount;
+        break;
+      }
+      case Phase::kLeaseCount: {
+        const auto result = ReadCount(rd, num_leases_, kMaxLeasesPerKey, limits ? limits->max_leases : kMaxLeasesPerKey,
+                                      RlErr::kTooManyLeases);
+        if (result != RlErr::kOk) return result;
+        if (rd.Incomplete()) break;
+        phase_ = num_leases_ ? Phase::kLeases : Phase::kDone;
+        break;
+      }
+      case Phase::kLeases: {
+        LeaseRecord lease;
+        if (!ReadLease(rd, lease, num_rules_)) {
+          if (rd.Incomplete()) break;
+          return RlErr::kCorruptData;
+        }
+        // Grow only as records arrive. A short header cannot reserve a million leases.
+        leases_.push_back(std::move(lease));
+        if (leases_.size() == num_leases_) phase_ = Phase::kDone;
+        break;
+      }
+      case Phase::kDone:
+        return RlErr::kCorruptData;
+    }
+    if (!rd.Incomplete()) consumed = rd.Pos();
+  }
+  bytes.remove_prefix(consumed);
+  return RlErr::kOk;
+}
+
 RlErr LimiterDecoder::Feed(std::string_view data, const LimiterLimits* limits) {
   while (!data.empty()) {
-    const auto n = std::min(data.size(), kDefaultAofChunkSize);
-    pending_.append(data.data(), n);
-    data.remove_prefix(n);
-    gemini::BinReader rd(pending_.data(), pending_.size());
-    size_t consumed = 0;
-    while (!rd.AtEnd() && !rd.Incomplete()) {
-      switch (phase_) {
-        case Phase::kHeader: {
-          uint16_t version = 0;
-          if (!rd.Require(4)) break;
-          if (!rd.MatchMagic(kMagic, 4)) return RlErr::kCorruptData;
-          if (!rd.ReadU16(&version)) break;
-          if (version != kRlCodecVersion) return RlErr::kUnsupportedVersion;
-          if (!rd.ReadU64(&next_seq_) || !rd.ReadU32(&num_rules_)) break;
-          if (num_rules_ > kMaxRulesPerKey) return RlErr::kCorruptData;
-          if (limits && num_rules_ > limits->max_rules) return RlErr::kTooManyRules;
-          phase_ = num_rules_ ? Phase::kRules : Phase::kLeaseCount;
-          break;
-        }
-        case Phase::kRules: {
-          Rule rule;
-          if (!ReadRule(rd, rule)) {
-            if (rd.Incomplete()) break;
-            return RlErr::kCorruptData;
-          }
-          rules_.push_back(std::move(rule));
-          if (rules_.size() == num_rules_) phase_ = Phase::kLeaseCount;
-          break;
-        }
-        case Phase::kLeaseCount:
-          if (!rd.ReadU32(&num_leases_)) break;
-          if (num_leases_ > kMaxLeasesPerKey) return RlErr::kCorruptData;
-          if (limits && num_leases_ > limits->max_leases) return RlErr::kTooManyLeases;
-          phase_ = num_leases_ ? Phase::kLeases : Phase::kDone;
-          break;
-        case Phase::kLeases: {
-          LeaseRecord lease;
-          if (!ReadLease(rd, lease, num_rules_)) {
-            if (rd.Incomplete()) break;
-            return RlErr::kCorruptData;
-          }
-          // Grow only as records arrive. A short header cannot reserve a million leases.
-          leases_.push_back(std::move(lease));
-          if (leases_.size() == num_leases_) phase_ = Phase::kDone;
-          break;
-        }
-        case Phase::kDone:
-          return RlErr::kCorruptData;
-      }
-      if (!rd.Incomplete()) consumed = rd.Pos();
+    auto chunk = data.substr(0, kDefaultAofChunkSize);
+    data.remove_prefix(chunk.size());
+
+    // Read directly from the caller when possible. Only a split record
+    // needs an owned buffer spanning consecutive chunks.
+    const bool continued = !pending_.empty();
+    if (continued) {
+      pending_.append(chunk);
+      chunk = pending_.View();
     }
-    pending_.erase(0, consumed);
+    const auto result = ConsumeRecords(chunk, limits);
+    if (continued) {
+      pending_.erase(0, pending_.size() - chunk.size());
+    } else if (!chunk.empty()) {
+      pending_.assign(chunk);
+    }
+    if (result != RlErr::kOk) return result;
     if (pending_.size() > kMaxLeaseBytes) return RlErr::kCorruptData;
   }
   return RlErr::kOk;

@@ -4,6 +4,7 @@
 #include <random>
 #include <string>
 
+#include "gemini_binary.h"
 #include "rl_codec.h"
 
 using namespace gemini_ratelimit;
@@ -145,6 +146,77 @@ TEST(RlCodecTest, CorruptAndTruncatedInputs) {
   // Trailing garbage fails
   std::string trailing = encoded + "X";
   EXPECT_EQ(DecodeLimiter(trailing, &out), RlErr::kCorruptData);
+}
+
+TEST(RlCodecTest, IncrementalErrorsWaitForTheDecidingByte) {
+  const LimiterLimits limits{1, 1};
+  auto check = [&](std::string_view bytes, RlErr error) {
+    LimiterDecoder decoder;
+    ASSERT_FALSE(bytes.empty());
+    ASSERT_EQ(decoder.Feed(bytes.substr(0, bytes.size() - 1), &limits), RlErr::kOk);
+    ASSERT_EQ(decoder.Feed({}, &limits), RlErr::kOk);
+    EXPECT_EQ(decoder.Feed(bytes.substr(bytes.size() - 1), &limits), error);
+  };
+  check("BAD!", RlErr::kCorruptData);
+  std::string header = "GMRL";
+  gemini::BinWriter writer(&header);
+  writer.WriteU16(kRlCodecVersion + 1);
+  check(header, RlErr::kUnsupportedVersion);
+
+  header.resize(4);
+  writer.WriteU16(kRlCodecVersion);
+  writer.WriteU64(1);
+  auto counted = [&](uint32_t rules, uint32_t leases = 0) {
+    std::string bytes = header;
+    gemini::BinWriter counts(&bytes);
+    counts.WriteU32(rules);
+    if (rules == 0) counts.WriteU32(leases);
+    return bytes;
+  };
+  // A wire-format violation takes precedence over the client's lower cap.
+  check(counted(2), RlErr::kTooManyRules);
+  check(counted(kMaxRulesPerKey + 1), RlErr::kCorruptData);
+  check(counted(0, 2), RlErr::kTooManyLeases);
+  check(counted(0, kMaxLeasesPerKey + 1), RlErr::kCorruptData);
+  std::string record = counted(1);
+  gemini::BinWriter rule(&record);
+  rule.WriteBytes("a");
+  rule.WriteU8(4);
+  check(record, RlErr::kCorruptData);
+
+  QuotaLimiter empty;
+  ASSERT_EQ(DecodeLimiter(counted(0), &empty, &limits), RlErr::kOk);
+  check(counted(0) + "x", RlErr::kCorruptData);
+  LimiterDecoder trailing;
+  ASSERT_EQ(trailing.Feed(counted(0) + "x"), RlErr::kCorruptData);
+  EXPECT_EQ(trailing.Finish(&empty), RlErr::kCorruptData);
+}
+
+TEST(RlCodecTest, FragmentedRuleAndLeaseCommitOnlyAtFinish) {
+  QuotaLimiter src;
+  ASSERT_EQ(src.SetRule({"c", RuleType::kConcurrency, 1}), RlErr::kOk);
+  AcquireResult acq;
+  ASSERT_EQ(src.Acquire({{"c", 1}}, "l", 100, 0, false, {}, &acq), RlErr::kOk);
+  ASSERT_TRUE(acq.allowed);
+  std::string bytes;
+  EncodeLimiter(src, &bytes);
+  const LimiterLimits limits{1, 1};
+  for (size_t split = 0; split < bytes.size(); ++split) {
+    SCOPED_TRACE(split);
+    LimiterDecoder decoder;
+    QuotaLimiter out;
+    ASSERT_EQ(out.SetRule({"original", RuleType::kConcurrency, 2}), RlErr::kOk);
+    const std::string_view input(bytes);
+    ASSERT_EQ(decoder.Feed(input.substr(0, split), &limits), RlErr::kOk);
+    EXPECT_EQ(decoder.Finish(&out), RlErr::kCorruptData);
+    ASSERT_EQ(out.RuleCount(), 1u);
+    EXPECT_EQ(out.Rules().front().config.name, "original");
+    ASSERT_EQ(decoder.Feed(input.substr(split), &limits), RlErr::kOk);
+    ASSERT_EQ(decoder.Finish(&out), RlErr::kOk);
+    std::string restored;
+    EncodeLimiter(out, &restored);
+    EXPECT_EQ(restored, bytes);
+  }
 }
 
 TEST(RlCodecTest, ChunkSplitting) {
