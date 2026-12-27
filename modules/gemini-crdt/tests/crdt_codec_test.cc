@@ -613,6 +613,77 @@ TEST(CrdtCodecTest, RejectsSemanticViolations) {
   EXPECT_EQ(DecDelta(idrok.s), CrdtErr::kOk);
 }
 
+TEST(CrdtCodecTest, FoldedMagnitudeIsCanonicalAndFitsSigned128) {
+  constexpr uint64_t sign = uint64_t{1} << 63;
+  for (uint8_t type : {1, 5}) {
+    auto check = [type](uint8_t flags, uint64_t lo, uint64_t hi, CrdtErr expected) {
+      SCOPED_TRACE(testing::Message() << int(type) << " flags=" << int(flags) << " lo=" << lo << " hi=" << hi);
+      B state;
+      state.Hdr(0, type).Empty().Empty().U64(7).Gens(2, 1).Empty().Empty().Empty().Empty();
+      if (type == 5) state.V(1).Str("f").Empty();
+      state.V(flags).V(lo).V(hi).Empty().Empty();
+      CrdtObject obj;
+      ASSERT_EQ(DecodeState(state.s, &obj), expected);
+      if (expected == CrdtErr::kOk) {
+        std::string encoded;
+        EncodeState(obj, &encoded);
+        EXPECT_EQ(encoded, state.s);
+      }
+    };
+    check(1, 0, 0, CrdtErr::kOk);  // An active zero keeps a map field visible.
+    check(1, UINT64_MAX, sign - 1, CrdtErr::kOk);
+    check(1, 0, sign, CrdtErr::kInvalidPayload);
+    check(3, 0, 0, CrdtErr::kInvalidPayload);
+    check(3, 0, sign, CrdtErr::kOk);
+    check(3, 1, sign, CrdtErr::kInvalidPayload);
+    check(3, 0, sign + 1, CrdtErr::kInvalidPayload);
+    check(9, 1, 0, CrdtErr::kInvalidPayload);
+  }
+}
+
+TEST(CrdtCodecTest, CounterObservationsRespectTheMessageContext) {
+  for (uint8_t type : {1, 5}) {
+    // The range covers 3 and 4. A peer delta also has a base covering 1 and 2.
+    B state, full, peer, event;
+    state.Hdr(0, type).Tables1(1, 2).U64(7).Gens(2, 1).Ctx1(2, 4).Empty();
+    full.Hdr(1, type, kFlagFull).Tables1(1, 2).V(1).Gens(2, 1).Empty().Ctx1(2, 4).Empty();
+    peer.Hdr(1, type).Tables1(1, 2).V(1).Gens(2, 1).Ctx1(0, 2).Ctx1(2, 4);
+    event.Hdr(1, type).Tables1(1, 2).V(1).Gens(2, 1).Empty().Ctx1(2, 4);
+    for (B* prefix : {&state, &full, &peer, &event}) {
+      prefix->Empty().Empty();  // Peers and tombstones.
+      if (type == 5) {
+        // Test the second counter, after a valid live zero.
+        prefix->V(2).Str("a").Empty().V(1).V(0).V(0).Empty().Empty().Str("b").Empty();
+      }
+    }
+    auto check = [&](const B& counter, CrdtErr stored, CrdtErr incremental, CrdtErr local) {
+      EXPECT_EQ(DecState(state.s + counter.s), stored);
+      EXPECT_EQ(DecDelta(full.s + counter.s), stored);
+      EXPECT_EQ(DecDelta(peer.s + counter.s), incremental);
+      EXPECT_EQ(DecDelta(event.s + counter.s), local);
+    };
+    constexpr auto ok = CrdtErr::kOk;
+    constexpr auto bad = CrdtErr::kInvalidPayload;
+    auto offset = [](uint64_t observed, uint64_t reset) {
+      B c;
+      c.Empty().Empty().V(1).V(0).V(0).V(0).V(0).V(observed).V(0).V(reset);
+      return c;
+    };
+    check(offset(3, 4), ok, ok, ok);
+    check(offset(2, 4), bad, ok, ok);
+    check(offset(5, 4), bad, bad, ok);  // Local events defer obs_t validation until merge.
+    check(offset(0, 4), bad, bad, bad);
+    check(offset(3, 2), bad, bad, bad);                            // Ordinary reset dots must be in range.
+    check(B{}.V(5).V(1).V(0).V(2).Empty().Empty(), bad, ok, bad);  // Folded reset may use the base.
+    check(B{}.V(7).V(1).V(0).V(4).Empty().Empty(), bad, bad, bad);
+    check(B{}.Empty().V(1).V(0).V(1).V(0).V(1).V(2).Empty(), bad, bad, bad);
+    B duplicate;
+    duplicate.Empty().Empty().V(2).V(0).V(0).V(0).V(0).V(3).V(0).V(4);
+    duplicate.V(0).V(0).V(0).V(0).V(3).V(0).V(4);
+    check(duplicate, bad, bad, bad);
+  }
+}
+
 TEST(CrdtCodecTest, V2GenerationAndFoldedCounterValidation) {
   // folded_gen > 0 requires write_gen >= folded_gen + 1.
   B bad_gen;

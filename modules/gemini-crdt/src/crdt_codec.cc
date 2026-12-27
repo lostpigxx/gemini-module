@@ -11,6 +11,9 @@ namespace {
 
 constexpr char kMagic[4] = {'G', 'M', 'C', 'D'};
 constexpr uint32_t kNone32 = 0xFFFFFFFFu;
+constexpr uint8_t kFoldedPositive = 0x01;  // Includes zero.
+constexpr uint8_t kFoldedNegative = 0x03;
+constexpr uint8_t kFoldedReset = 0x05;
 
 void AppendU8(std::string* out, uint8_t v) { gemini::BinWriter(out).WriteU8(v); }
 
@@ -186,13 +189,13 @@ class Canon {
     if (!c.folded.active) {
       AppendU8(out, 0);
     } else if (c.folded.reset_gen > 0) {
-      AppendU8(out, 0x05);  // active | has_reset
+      AppendU8(out, kFoldedReset);
       AppendVarint(out, c.folded.reset_gen);
       EmitDot(out, c.folded.rdot);
     } else {
       bool neg = c.folded.value < 0;
       UInt128 mag = neg ? static_cast<UInt128>(-(c.folded.value + 1)) + 1 : static_cast<UInt128>(c.folded.value);
-      AppendU8(out, neg ? 0x03 : 0x01);  // active | (negative)
+      AppendU8(out, neg ? kFoldedNegative : kFoldedPositive);
       AppendVarint(out, static_cast<uint64_t>(mag));
       AppendVarint(out, static_cast<uint64_t>(mag >> 64));
     }
@@ -419,72 +422,69 @@ bool ReadTombstones(gemini::BinReader* r, Refs* refs, TombstoneMap* out) {
   return true;
 }
 
-bool ReadCounter(gemini::BinReader* r, Refs* refs, CounterState* out) {
+// The writer and reader use exactly four tag combinations. A reset carries
+// a generation and dot instead of a magnitude. Only a live value may be negative.
+bool ReadFoldedCounter(gemini::BinReader* r, Refs* refs, FoldedCounter* out) {
   uint8_t flags = 0;
   if (!r->ReadU8(&flags)) return false;
-  if (flags != 0) {
-    if ((flags & 0x01) == 0 || (flags & ~0x07) != 0) return false;
-    out->folded.active = true;
-    if (flags & 0x04) {
-      if ((flags & 0x02) != 0) return false;
-      if (!r->ReadVarint(&out->folded.reset_gen) || out->folded.reset_gen == 0 ||
-          out->folded.reset_gen > kMaxGeneration) {
-        return false;
-      }
-      if (!ReadDot(r, refs, &out->folded.rdot)) return false;
-      out->folded.value = 0;
-    } else {
-      uint64_t lo = 0, hi = 0;
-      if (!r->ReadVarint(&lo) || !r->ReadVarint(&hi)) return false;
-      constexpr uint64_t kSignBit = uint64_t{1} << 63;
-      const bool neg = (flags & 0x02) != 0;
-      if (neg) {
-        if ((lo == 0 && hi == 0) || hi > kSignBit || (hi == kSignBit && lo != 0)) return false;
-        UInt128 mag = (static_cast<UInt128>(hi) << 64) | lo;
-        out->folded.value = static_cast<Int128>(UInt128{0} - mag);
-      } else {
-        if (hi >= kSignBit) return false;
-        UInt128 mag = (static_cast<UInt128>(hi) << 64) | lo;
-        out->folded.value = static_cast<Int128>(mag);
-      }
-      out->folded.reset_gen = 0;
-    }
+  if (flags == 0) return true;
+  out->active = true;
+  if (flags == kFoldedReset) {
+    if (!r->ReadVarint(&out->reset_gen) || out->reset_gen == 0 || out->reset_gen > kMaxGeneration) return false;
+    return ReadDot(r, refs, &out->rdot);
   }
-  uint64_t s = 0;
-  if (!r->ReadVarCount(&s, 5)) return false;
+  if (flags != kFoldedPositive && flags != kFoldedNegative) return false;
+  uint64_t lo = 0, hi = 0;
+  if (!r->ReadVarint(&lo) || !r->ReadVarint(&hi)) return false;
+  const UInt128 magnitude = (static_cast<UInt128>(hi) << 64) | lo;
+  constexpr UInt128 kSignBit = UInt128{1} << 127;
+  if (flags == kFoldedNegative) {
+    if (magnitude == 0 || magnitude > kSignBit) return false;
+    out->value = static_cast<Int128>(UInt128{0} - magnitude);
+  } else {
+    if (magnitude >= kSignBit) return false;
+    out->value = static_cast<Int128>(magnitude);
+  }
+  return true;
+}
+
+// Each table is strictly ordered by writer. Decode into fresh storage and
+// publish only complete rows. The caller discards partial tables on failure.
+template <class Table, class ReadEntry>
+bool ReadCounterTable(gemini::BinReader* r, Refs* refs, Table* rows, size_t min_bytes, ReadEntry read_entry) {
+  uint64_t count = 0;
+  if (!r->ReadVarCount(&count, min_bytes)) return false;
   uint64_t prev = 0;
-  for (uint64_t i = 0; i < s; ++i) {
+  for (uint64_t i = 0; i < count; ++i) {
     uint64_t w = 0;
-    CounterSlot slot;
-    if (!r->ReadVarint(&w) || w >= refs->writers.size()) return false;
-    if (i > 0 && w <= prev) return false;
+    if (!r->ReadVarint(&w) || w >= refs->writers.size() || (i > 0 && w <= prev)) return false;
+    typename Table::mapped_type entry;
+    if (!read_entry(entry)) return false;
+    const auto writer = static_cast<uint32_t>(w);
+    rows->emplace(writer, entry);
+    refs->Writer(writer);
+    prev = w;
+  }
+  return true;
+}
+
+bool ReadCounter(gemini::BinReader* r, Refs* refs, CounterState* out) {
+  if (!ReadFoldedCounter(r, refs, &out->folded)) return false;
+  auto read_slot = [r](CounterSlot& slot) {
     if (!r->ReadVarint(&slot.p) || !r->ReadVarint(&slot.n) || !r->ReadVarint(&slot.k) || !r->ReadVarint(&slot.t)) {
       return false;
     }
-    if (slot.k == 0 || slot.t == 0 || slot.t > kMaxTimestamp) return false;
-    out->slots.emplace(static_cast<uint32_t>(w), slot);
-    refs->Writer(static_cast<uint32_t>(w));
-    prev = w;
-  }
-  uint64_t b = 0;
-  if (!r->ReadVarCount(&b, 7)) return false;
-  prev = 0;
-  for (uint64_t i = 0; i < b; ++i) {
-    uint64_t w = 0;
-    CounterBase base;
-    if (!r->ReadVarint(&w) || w >= refs->writers.size()) return false;
-    if (i > 0 && w <= prev) return false;
+    return slot.k != 0 && slot.t != 0 && slot.t <= kMaxTimestamp;
+  };
+  auto read_base = [r, refs](CounterBase& base) {
     if (!r->ReadVarint(&base.bp) || !r->ReadVarint(&base.bn) || !r->ReadVarint(&base.bk) ||
         !r->ReadVarint(&base.obs_t)) {
       return false;
     }
     if (base.obs_t == 0 || base.obs_t > kMaxTimestamp) return false;
-    if (!ReadDot(r, refs, &base.rdot)) return false;
-    out->bases.emplace(static_cast<uint32_t>(w), base);
-    refs->Writer(static_cast<uint32_t>(w));
-    prev = w;
-  }
-  return true;
+    return ReadDot(r, refs, &base.rdot);
+  };
+  return ReadCounterTable(r, refs, &out->slots, 5, read_slot) && ReadCounterTable(r, refs, &out->bases, 7, read_base);
 }
 
 bool ReadRegs(gemini::BinReader* r, Refs* refs, RmVector<RegEntry>* out, size_t min_entries) {
@@ -499,6 +499,34 @@ bool ReadRegs(gemini::BinReader* r, Refs* refs, RmVector<RegEntry>* out, size_t 
     if (!r->ReadVarBytes(&v, kMaxValueLen)) return false;
     e.value.assign(v.data(), v.size());
     out->push_back(std::move(e));
+  }
+  return true;
+}
+
+bool ReadMapPayload(gemini::BinReader* r, Refs* refs, CrdtState* st) {
+  MapState* m = st->Map();
+  uint64_t f = 0;
+  if (!r->ReadVarCount(&f, 5)) return false;
+  std::string_view prev;
+  for (uint64_t i = 0; i < f; ++i) {
+    std::string_view field;
+    if (!r->ReadVarBytes(&field, kMaxMemberLen)) return false;
+    if (i > 0 && !(prev < field)) return false;
+    RmVector<RegEntry> regs;
+    if (!ReadRegs(r, refs, &regs, 0)) return false;
+    CounterState counter;
+    if (!ReadCounter(r, refs, &counter)) return false;
+    if (regs.empty() && counter.Empty()) return false;
+    for (const auto& e : regs) {
+      if (m->by_dot.count(e.dot)) return false;
+      st->AddMapRegEntry(field, e.dot, View(e.value));
+    }
+    if (!counter.Empty()) {
+      auto it = m->fields.find(field);
+      if (it == m->fields.end()) it = m->fields.emplace(RmString(field.data(), field.size()), FieldState()).first;
+      it->second.counter = std::move(counter);
+    }
+    prev = field;
   }
   return true;
 }
@@ -524,32 +552,7 @@ bool ReadPayload(gemini::BinReader* r, Refs* refs, CrdtState* st) {
     return true;
   }
   if (RegisterState* rs = st->Reg()) return ReadRegs(r, refs, &rs->entries, 0);
-  if (MapState* m = st->Map()) {
-    uint64_t f = 0;
-    if (!r->ReadVarCount(&f, 5)) return false;
-    std::string_view prev;
-    for (uint64_t i = 0; i < f; ++i) {
-      std::string_view field;
-      if (!r->ReadVarBytes(&field, kMaxMemberLen)) return false;
-      if (i > 0 && !(prev < field)) return false;
-      RmVector<RegEntry> regs;
-      if (!ReadRegs(r, refs, &regs, 0)) return false;
-      CounterState counter;
-      if (!ReadCounter(r, refs, &counter)) return false;
-      if (regs.empty() && counter.Empty()) return false;
-      for (const auto& e : regs) {
-        if (m->by_dot.count(e.dot)) return false;
-        st->AddMapRegEntry(field, e.dot, View(e.value));
-      }
-      if (!counter.Empty()) {
-        auto it = m->fields.find(field);
-        if (it == m->fields.end()) it = m->fields.emplace(RmString(field.data(), field.size()), FieldState()).first;
-        it->second.counter = std::move(counter);
-      }
-      prev = field;
-    }
-    return true;
-  }
+  if (st->Map()) return ReadMapPayload(r, refs, st);
   return false;
 }
 
@@ -558,74 +561,59 @@ bool ValidGenPair(uint64_t write_gen, uint64_t folded_gen) {
   return folded_gen == 0 || (folded_gen < kMaxGeneration && write_gen >= folded_gen + 1);
 }
 
-// Semantic rules: every store, slot, offset and tombstone-event dot is in `domain`; removed
-// dots are not stored; folded counters and counter slots respect `folded_gen`.
-// For incremental deltas, `folded_extra` (typically `base`) may also cover `folded.rdot`.
-bool CheckDomain(const CrdtState& st, const CausalContext& domain, const CausalContext* folded_extra = nullptr) {
-  std::vector<Dot> store;
-  st.CollectStoreDots(&store);
-  for (const Dot& d : store) {
-    if (!domain.Contains(d)) return false;
-  }
-  std::sort(store.begin(), store.end());
-  auto counter_ok = [&](const CounterState& c) {
-    if (c.folded.active) {
-      if (st.folded_gen == 0) return false;
-      if (c.folded.reset_gen > 0) {
-        if (c.folded.reset_gen != st.folded_gen) return false;
-        if (!domain.Contains(c.folded.rdot) && !(folded_extra && folded_extra->Contains(c.folded.rdot))) return false;
-        if (st.tables.Writer(c.folded.rdot.writer).gen < st.folded_gen + 1) return false;
-      }
-    }
-    for (const auto& [w, s] : c.slots) {
-      if (st.tables.Writer(w).gen < st.folded_gen) return false;
-      if (!domain.Contains(w, s.t)) return false;
-    }
-    for (const auto& [w, b] : c.bases) {
-      if (st.tables.Writer(w).gen < st.folded_gen) return false;
-      if (st.tables.Writer(b.rdot.writer).gen < st.tables.Writer(w).gen) return false;
-      if (!domain.Contains(b.rdot)) return false;
-    }
-    return true;
-  };
-  if (const CounterState* c = st.Counter()) {
-    if (!counter_ok(*c)) return false;
-  }
-  if (const MapState* m = st.Map()) {
-    for (const auto& [f, fs] : m->fields) {
-      if (!counter_ok(fs.counter)) return false;
+// A null base denotes a complete state (STATE or full DELTA). A peer delta
+// may also refer to its base, even for a folded reset.
+bool Covered(const CausalContext& range, const CausalContext* base, const Dot& dot) {
+  return range.Contains(dot) || (base && base->Contains(dot));
+}
+
+// A local event has an explicit but empty base. Merge checks its observations
+// against the receiving replica. Its own events still have to be in range.
+bool ValidObservation(const CrdtState& st, const CausalContext* base, const Dot& dot) {
+  return (base && base->Empty()) || Covered(st.ctx, base, dot);
+}
+
+// Only a folded reset can use the base for its event dot. Ordinary reset
+// events and slot updates must be present in the transmitted range itself.
+bool CheckCounterDomain(const CrdtState& st, const CausalContext* base, const CounterState& c) {
+  if (c.folded.active) {
+    if (st.folded_gen == 0) return false;
+    if (c.folded.reset_gen > 0) {
+      if (c.folded.reset_gen != st.folded_gen) return false;
+      if (!Covered(st.ctx, base, c.folded.rdot)) return false;
+      if (st.tables.Writer(c.folded.rdot.writer).gen < st.folded_gen + 1) return false;
     }
   }
-  for (const auto& [r, dr] : st.tombstones) {
-    if (!domain.Contains(r)) return false;
-    for (const Dot& x : dr) {
-      if (std::binary_search(store.begin(), store.end(), x)) return false;
-    }
+  for (const auto& [w, slot] : c.slots) {
+    if (st.tables.Writer(w).gen < st.folded_gen || !st.ctx.Contains(w, slot.t)) return false;
+  }
+  for (const auto& [w, offset] : c.bases) {
+    const auto generation = st.tables.Writer(w).gen;
+    if (generation < st.folded_gen || st.tables.Writer(offset.rdot.writer).gen < generation) return false;
+    if (!st.ctx.Contains(offset.rdot) || !ValidObservation(st, base, Dot{w, offset.obs_t})) return false;
   }
   return true;
 }
 
-// Additional STATE rules: the stored object satisfies I2 and the collection floor bookkeeping
-// (removed dots, counter reset obs_t, and the floor are known, no tombstone below the floor).
-bool CheckStateRules(const CrdtState& st) {
-  if (!st.ctx.Includes(st.gc_floor)) return false;
-  for (const auto& [r, dr] : st.tombstones) {
-    if (st.gc_floor.Contains(r)) return false;
-    for (const Dot& x : dr) {
-      if (!st.ctx.Contains(x)) return false;
+bool CheckDomain(const CrdtState& st, const CausalContext* base = nullptr) {
+  if (!base && !st.ctx.Includes(st.gc_floor)) return false;
+  if (const CounterState* counter = st.Counter()) {
+    if (!CheckCounterDomain(st, base, *counter)) return false;
+  } else if (const MapState* map = st.Map()) {
+    for (const auto& [field, value] : map->fields) {
+      if (!CheckCounterDomain(st, base, value.counter)) return false;
     }
   }
-  auto check_bases = [&](const CounterState& c) {
-    for (const auto& [w, b] : c.bases) {
-      if (!st.ctx.Contains(w, b.obs_t)) return false;
-    }
-    return true;
-  };
-  if (const CounterState* c = st.Counter()) {
-    if (!check_bases(*c)) return false;
-  } else if (const MapState* m = st.Map()) {
-    for (const auto& [f, fs] : m->fields) {
-      if (!check_bases(fs.counter)) return false;
+  std::vector<Dot> store;
+  st.CollectStoreDots(&store);
+  for (const Dot& d : store) {
+    if (!st.ctx.Contains(d)) return false;
+  }
+  std::sort(store.begin(), store.end());
+  for (const auto& [r, dr] : st.tombstones) {
+    if (!st.ctx.Contains(r) || (!base && st.gc_floor.Contains(r))) return false;
+    for (const Dot& x : dr) {
+      if (std::binary_search(store.begin(), store.end(), x) || !ValidObservation(st, base, x)) return false;
     }
   }
   return true;
@@ -637,6 +625,11 @@ bool Disjoint(const CausalContext& a, const CausalContext& b) {
     if (other && !CausalContext::IntersectLists(list, *other).empty()) return false;
   }
   return true;
+}
+
+bool CheckDeltaRules(const Delta& delta) {
+  if (delta.full) return delta.base.Empty() && CheckDomain(delta.st);
+  return Disjoint(delta.base, delta.st.ctx) && CheckDomain(delta.st, &delta.base);
 }
 
 // Lightweight 128-bit FNV-1a + SplitMix64 mixing, identical to the other modules' canonical digest.
@@ -764,8 +757,7 @@ CrdtErr DecodeState(std::string_view data, CrdtObject* out) {
   if (!ReadPayload(&r, &refs, out)) return CrdtErr::kInvalidPayload;
   if (!r.AtEnd()) return CrdtErr::kInvalidPayload;
   if (!refs.All()) return CrdtErr::kInvalidPayload;
-  if (!CheckDomain(*out, out->ctx)) return CrdtErr::kInvalidPayload;
-  if (!CheckStateRules(*out)) return CrdtErr::kInvalidPayload;
+  if (!CheckDomain(*out)) return CrdtErr::kInvalidPayload;
   out->own = OwnWriter();
   return CrdtErr::kOk;
 }
@@ -798,34 +790,7 @@ CrdtErr DecodeDelta(std::string_view data, Delta* out) {
   if (!ReadPayload(&r, &refs, &st)) return CrdtErr::kInvalidPayload;
   if (!r.AtEnd()) return CrdtErr::kInvalidPayload;
   if (!refs.All()) return CrdtErr::kInvalidPayload;
-  if (out->full && !out->base.Empty()) return CrdtErr::kInvalidPayload;
-  if (out->full && !CheckStateRules(st)) return CrdtErr::kInvalidPayload;
-  if (!Disjoint(out->base, st.ctx)) return CrdtErr::kInvalidPayload;
-  if (!CheckDomain(st, st.ctx, out->full ? nullptr : &out->base)) return CrdtErr::kInvalidPayload;
-  // For incremental deltas with an explicit base (extracted for a peer), every removed dot and
-  // counter reset obs_t must be covered by either the delta range or the base context. Local event
-  // deltas have an empty base and are validated against the receiver's context during Merge.
-  if (!out->full && !out->base.Empty()) {
-    for (const auto& [r, dr] : st.tombstones) {
-      for (const Dot& x : dr) {
-        if (!st.ctx.Contains(x) && !out->base.Contains(x)) return CrdtErr::kInvalidPayload;
-      }
-    }
-    auto check_bases = [&](const CounterState& c) {
-      for (const auto& [w, b] : c.bases) {
-        if (!st.ctx.Contains(w, b.obs_t) && !out->base.Contains(w, b.obs_t)) return false;
-      }
-      return true;
-    };
-    if (const CounterState* c = st.Counter()) {
-      if (!check_bases(*c)) return CrdtErr::kInvalidPayload;
-    } else if (const MapState* m = st.Map()) {
-      for (const auto& [f, fs] : m->fields) {
-        if (!check_bases(fs.counter)) return CrdtErr::kInvalidPayload;
-      }
-    }
-  }
-  return CrdtErr::kOk;
+  return CheckDeltaRules(*out) ? CrdtErr::kOk : CrdtErr::kInvalidPayload;
 }
 
 CrdtErr DecodeContext(std::string_view data, ContextMsg* out) {
