@@ -2,7 +2,9 @@
 #include "tdigest_sketch.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <numeric>
 #include <vector>
 
 // --- Create ---
@@ -319,6 +321,50 @@ TEST(TdigestSketchTest, FoldPreservesEndpointsAndWeightAcrossPasses) {
       sum += pts[i].weight;
     }
     EXPECT_EQ(sum, n * (n + 1) / 2);
+  }
+}
+
+TEST(TdigestSketchTest, AlternatingSweepsKeepTheSameGroupsAcrossFlushAndMerge) {
+  // At compression 1 the first interior group of 30 exactly reaches its tail
+  // bound. Sweeping the other way mirrors the groups but keeps means sorted.
+  constexpr std::array<double, 6> weights{1, 30, 116, 93, 15, 1};
+  std::vector<double> pending(255);
+  std::iota(pending.rbegin(), pending.rend(), 1.0);
+  auto source = TdigestSketch::Create(1.0);
+  ASSERT_TRUE(source && source->AddBatch(pending));
+  const TdigestSketch* sources[] = {&*source};
+
+  for (bool reverse : {false, true}) {
+    SCOPED_TRACE(reverse);
+    auto digest = TdigestSketch::Create(1.0);
+    ASSERT_TRUE(digest && digest->Add(0.0));
+    if (reverse) {
+      ASSERT_TRUE(digest->Compress());
+    }
+    auto merged = digest->Clone();
+    ASSERT_TRUE(merged && merged->Merge(sources));
+
+    // A buffered zero triggers an exact-threshold batch flush. With the zero
+    // already compressed, an explicit flush performs the reverse sweep.
+    ASSERT_TRUE(digest->AddBatch(pending));
+    if (reverse) {
+      ASSERT_TRUE(digest->Compress());
+    }
+    for (auto* result : {&*digest, &*merged}) {
+      ASSERT_EQ(result->NumCentroids(), weights.size());
+      EXPECT_EQ(result->NumBuffered(), 0u);
+      EXPECT_EQ(result->NumCompressions(), reverse ? 2u : 1u);
+      EXPECT_EQ(result->MergedWeight(), 256.0);
+      double before = 0.0;
+      for (size_t i = 0; i < weights.size(); ++i) {
+        const double weight = weights[reverse ? weights.size() - 1 - i : i];
+        const double mid = before + weight / 2;
+        EXPECT_EQ(result->GetCentroidArray()[i].weight, weight);
+        EXPECT_DOUBLE_EQ(result->GetCentroidArray()[i].mean, mid - 0.5);
+        EXPECT_EQ(result->GetPrefixWeightsArray()[i], mid);
+        before += weight;
+      }
+    }
   }
 }
 

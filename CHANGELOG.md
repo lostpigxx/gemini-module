@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Bloom T-Digest centroid rebuilds
+
+- Separate the in-place sweep over sorted observations from validation and storage. Batch flushes, merges and
+  read-only query copies retain the same alternating sweep direction, tail weights and exact endpoints.
+
 ### Bloom merge key declarations
 
 - Share command registration and counted key positions for CMS.MERGE and TDIGEST.MERGE. Keep the destination
