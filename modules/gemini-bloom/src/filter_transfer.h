@@ -65,7 +65,7 @@ bool BeginFilterLoad(ValkeyModuleCtx* ctx, ValkeyModuleKey* key, std::string_vie
     if (filter) filter->SetLoading();
     return filter;
   };
-  return InstallFilter(ctx, key, Codec::Type(), decode, "ERR corrupted header payload") != nullptr;
+  return CreateAndInstallValue(ctx, key, Codec::Type(), decode, "ERR corrupted header payload") != nullptr;
 }
 
 // Only malformed data for a pending load invalidates the key. Replicate

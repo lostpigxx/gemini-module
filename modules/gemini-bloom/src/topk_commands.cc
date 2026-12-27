@@ -4,6 +4,7 @@
 #include "topk_sketch.h"
 #include "bloom_filter.h"
 #include "gemini_alloc.h"
+#include "sketch_install.h"
 
 #include <climits>
 #include <cmath>
@@ -30,26 +31,6 @@ static TopkSketch* GetSketch(ValkeyModuleKey* key) {
 static bool MatchArg(std::string_view arg, std::string_view target) {
   if (arg.size() != target.size()) return false;
   return strncasecmp(arg.data(), target.data(), arg.size()) == 0;
-}
-
-static TopkSketch* SetKeyValue(ValkeyModuleCtx* ctx, ValkeyModuleKey* key, std::optional<TopkSketch>&& maybeSketch) {
-  if (!maybeSketch) {
-    ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
-    return nullptr;
-  }
-  auto* sketch = static_cast<TopkSketch*>(RMAlloc(sizeof(TopkSketch)));
-  if (!sketch) {
-    ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
-    return nullptr;
-  }
-  new (sketch) TopkSketch(std::move(*maybeSketch));
-  if (ValkeyModule_ModuleTypeSetValue(key, TopkType, sketch) != VALKEYMODULE_OK) {
-    sketch->~TopkSketch();
-    RMFree(sketch);
-    ValkeyModule_ReplyWithError(ctx, "ERR failed to set key value");
-    return nullptr;
-  }
-  return sketch;
 }
 
 static void ReplyWithEvicted(ValkeyModuleCtx* ctx, const std::optional<std::string>& evicted) {
@@ -105,7 +86,7 @@ static int CmdReserve(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc)
   if (!maybeSketch) {
     return ValkeyModule_ReplyWithError(ctx, "ERR invalid parameters");
   }
-  if (!SetKeyValue(ctx, key, std::move(maybeSketch))) return VALKEYMODULE_OK;
+  if (!gemini_bloom::InstallSketch(ctx, key, TopkType, std::move(maybeSketch))) return VALKEYMODULE_OK;
 
   ValkeyModule_ReplicateVerbatim(ctx);
   return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
@@ -308,77 +289,15 @@ static int CmdInfo(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 }
 
 // --- TOPK.LOADCHUNK (private, AOF-only) ---
-// Single-shot form: TOPK.LOADCHUNK key payload
-// Chunked form (for large sketches > 32 MiB):
-//   TOPK.LOADCHUNK key 0 <meta+entries>
-//   TOPK.LOADCHUNK key <byteOffset+1> <cellSlice>
 static int CmdLoadchunk(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  if (argc != 3 && argc != 4) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  auto* key = static_cast<ValkeyModuleKey*>(
-    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
-
-  if (argc == 3) {
-    size_t dataLen;
-    const char* data = ValkeyModule_StringPtrLen(argv[2], &dataLen);
-    if (ValkeyModule_KeyType(key) != VALKEYMODULE_KEYTYPE_EMPTY) {
-      return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-    }
-    CreationBudget budget(ctx);
-    auto* sketch = budget.Create([&] {
-      return TopkDeserializeChunk(data, dataLen);
-    });
-    if (budget.Rejected()) return VALKEYMODULE_OK;
-    if (!sketch) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR corrupted payload");
-    }
-    if (ValkeyModule_ModuleTypeSetValue(key, TopkType, sketch) != VALKEYMODULE_OK) {
-      sketch->~TopkSketch();
-      RMFree(sketch);
-      return ValkeyModule_ReplyWithError(ctx, "ERR failed to set key value");
-    }
-    ValkeyModule_ReplicateVerbatim(ctx);
-    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
-  }
-
-  long long cursor;
-  if (ValkeyModule_StringToLongLong(argv[2], &cursor) != VALKEYMODULE_OK || cursor < 0) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR invalid offset");
-  }
-  size_t dataLen;
-  const char* data = ValkeyModule_StringPtrLen(argv[3], &dataLen);
-
-  if (cursor == 0) {
-    if (ValkeyModule_KeyType(key) != VALKEYMODULE_KEYTYPE_EMPTY) {
-      return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-    }
-    CreationBudget budget(ctx);
-    auto* sketch = budget.Create([&] {
-      return TopkDeserializeMeta(data, dataLen);
-    });
-    if (budget.Rejected()) return VALKEYMODULE_OK;
-    if (!sketch) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR corrupted meta payload");
-    }
-    if (ValkeyModule_ModuleTypeSetValue(key, TopkType, sketch) != VALKEYMODULE_OK) {
-      sketch->~TopkSketch();
-      RMFree(sketch);
-      return ValkeyModule_ReplyWithError(ctx, "ERR failed to set key value");
-    }
-  } else {
-    if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
-    }
-    auto* sketch = GetSketch(key);
-    if (!sketch) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-    if (!TopkApplyCellSlice(*sketch, static_cast<size_t>(cursor - 1), data, dataLen)) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR cell slice out of bounds");
-    }
-  }
-
-  ValkeyModule_ReplicateVerbatim(ctx);
-  return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+  static constexpr gemini_bloom::SketchSlices<TopkSketch> slices{
+      .lookup = GetSketch,
+      .decodeHeader = TopkDeserializeMeta,
+      .apply = TopkApplyCellSlice,
+      .headerError = "ERR corrupted meta payload",
+      .sliceError = "ERR cell slice out of bounds",
+  };
+  return gemini_bloom::LoadSketch(ctx, argv, argc, TopkType, TopkDeserializeChunk, &slices);
 }
 
 // --- Command Registration ---
