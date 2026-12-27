@@ -233,17 +233,19 @@ inline std::string ExplainHybridScore(const HybridConfig& cfg, const HybridHit& 
 }
 
 struct FetchedHybridRow {
+  // Fetched results always have an attribute list, even when no fields were found.
+  static constexpr bool empty_array = false;
   HybridHit hit;
   bool has_payload = false;
   std::string payload;
   std::vector<std::pair<std::string, std::string>> fields;
 };
 
-// Both background workers and shard fetches own their reply data after the
-// index lock is released. The synchronous reader can still stream stored fields.
-template <class Options, class Row>
-inline int ReplyFetchedHybrid(ValkeyModuleCtx* ctx, const Options& opts, const HybridConfig& cfg, long long total,
-                              const std::vector<Row>& rows) {
+// Project a borrowed row while the caller holds the index lock, or read an
+// owned worker/shard row. The projection is consumed before the next row.
+template <class Options, class Row, class Project>
+inline int ReplyHybridRows(ValkeyModuleCtx* ctx, const Options& opts, const HybridConfig& cfg, long long total,
+                           const std::vector<Row>& rows, Project project) {
   const bool resp3 = IsResp3Client(ctx);
   const long count = static_cast<long>(rows.size());
   if (resp3) {
@@ -256,7 +258,8 @@ inline int ReplyFetchedHybrid(ValkeyModuleCtx* ctx, const Options& opts, const H
     ValkeyModule_ReplyWithArray(ctx, 1 + count * HybridRowWidth(opts));
     ValkeyModule_ReplyWithLongLong(ctx, total);
   }
-  for (const auto& row : rows) {
+  for (const auto& source : rows) {
+    const auto& row = project(source);
     const auto& hit = row.hit;
     ReplyHybridHit(ctx, opts, hit.doc_id, hit.score, resp3);
     if (opts.withpayloads) {
@@ -269,6 +272,10 @@ inline int ReplyFetchedHybrid(ValkeyModuleCtx* ctx, const Options& opts, const H
     }
     if (opts.nocontent) continue;
     if (resp3) ValkeyModule_ReplyWithSimpleString(ctx, "extra_attributes");
+    if (row.empty_array) {
+      ValkeyModule_ReplyWithEmptyArray(ctx);
+      continue;
+    }
     const long extra = opts.withscores ? (opts.explainscore ? 2 : 1) : 0;
     ReplyWithMapOrArray(ctx, static_cast<long>(row.fields.size()) + extra);
     if (opts.withscores) {
@@ -289,6 +296,12 @@ inline int ReplyFetchedHybrid(ValkeyModuleCtx* ctx, const Options& opts, const H
     ValkeyModule_ReplyWithArray(ctx, 0);
   }
   return VALKEYMODULE_OK;
+}
+
+template <class Options, class Row>
+inline int ReplyFetchedHybrid(ValkeyModuleCtx* ctx, const Options& opts, const HybridConfig& cfg, long long total,
+                              const std::vector<Row>& rows) {
+  return ReplyHybridRows(ctx, opts, cfg, total, rows, [](const Row& row) -> const Row& { return row; });
 }
 
 void TouchIndex(const IndexEntry& entry);

@@ -651,12 +651,9 @@ static void FormatSearchText(std::string& value, const std::string& key, const S
   }
 }
 
-static void ReplyWithDocFields(ValkeyModuleCtx* ctx, const Document* doc,
-                               const SearchOptions& opts,
-                               const std::string* score_val,
-                               const std::unordered_set<std::string>& query_terms,
-                               const std::string& score_name = "__vec_score",
-                               bool is_hybrid = false) {
+static void ReplyWithDocFields(ValkeyModuleCtx* ctx, const Document* doc, const SearchOptions& opts,
+                               const std::string* score_val, const std::unordered_set<std::string>& query_terms,
+                               const std::string& score_name = "__vec_score") {
   if (!doc) {
     ValkeyModule_ReplyWithEmptyArray(ctx);
     return;
@@ -665,7 +662,7 @@ static void ReplyWithDocFields(ValkeyModuleCtx* ctx, const Document* doc,
   auto keys = SearchFieldNames(*doc, opts);
   std::string projected;
   if (score_val) {
-    projected = is_hybrid ? score_name : DistanceOutputName(opts, score_name);
+    projected = DistanceOutputName(opts, score_name);
     if (projected.empty()) score_val = nullptr;
     else std::erase_if(keys, [&](const auto& key) {
       auto it = opts.return_aliases.find(key);
@@ -703,6 +700,109 @@ static void ReplyWithDocFields(ValkeyModuleCtx* ctx, const Document* doc,
   }
 }
 
+namespace {
+using SearchParams = std::unordered_map<std::string, std::string>;
+
+// Borrow argv on the command thread only. The caller consumes the keyword,
+// then the reader consumes its values. Discard the request on the first error.
+struct SearchArguments {
+  ValkeyModuleString** argv;
+  int argc;
+  int& pos;
+
+  bool Has(int count = 1) const { return argc - pos >= count; }
+  std::string_view Next() { return ArgView(argv[pos++]); }
+  bool Take(const char* keyword) {
+    if (!Has() || !MatchArg(ArgView(argv[pos]), keyword)) return false;
+    ++pos;
+    return true;
+  }
+  bool Integer(long long& value) {
+    return Has() && ValkeyModule_StringToLongLong(argv[pos++], &value) == VALKEYMODULE_OK;
+  }
+  bool Number(double& value) {
+    return Has() && ValkeyModule_StringToDouble(argv[pos++], &value) == VALKEYMODULE_OK && std::isfinite(value);
+  }
+
+  const char* Params(SearchParams& params) {
+    if (!Has()) return "ERR PARAMS requires count";
+    long long count = 0;
+    if (!Integer(count) || count < 0 || count % 2) return "ERR PARAMS count must be a non-negative even integer";
+    if (count > argc - pos) return "ERR not enough PARAMS values";
+    for (; count > 0; count -= 2) {
+      std::string name(Next());
+      params[std::move(name)] = ArgStr(argv[pos++]);
+    }
+    return nullptr;
+  }
+
+  const char* ReturnFields(SearchOptions& opts) {
+    if (!Has()) return "ERR RETURN requires count";
+    long long count = 0;
+    if (!Integer(count) || count < 0) return "ERR RETURN count must be a non-negative integer";
+    if (count > argc - pos) return "ERR not enough RETURN fields";
+    opts.has_return = true;
+    while (count > 0) {
+      std::string name(Next());
+      --count;
+      if (count >= 2 && Take("AS")) {
+        opts.return_aliases[name] = Next();
+        count -= 2;
+      }
+      opts.return_fields.push_back(std::move(name));
+    }
+    return nullptr;
+  }
+
+  const char* Limit(SearchOptions& opts) {
+    if (!Has(2)) return "ERR LIMIT requires offset and count";
+    if (!Integer(opts.limit_offset) || !Integer(opts.limit_count) || opts.limit_offset < 0 || opts.limit_count < 0)
+      return "ERR LIMIT offset and count must be non-negative integers";
+    opts.has_limit = true;
+    return nullptr;
+  }
+
+  const char* Timeout(SearchOptions& opts) {
+    if (!Has()) return "ERR TIMEOUT requires value";
+    if (!Integer(opts.timeout_ms) || opts.timeout_ms < 0) return "ERR TIMEOUT must be a non-negative integer";
+    return nullptr;
+  }
+
+  const char* Dialect(SearchOptions& opts, const char* invalid) {
+    if (!Has()) return "ERR DIALECT requires value";
+    long long value = 0;
+    if (!Integer(value) || value < 1 || value > 4) return invalid;
+    opts.dialect = static_cast<int>(value);
+    opts.has_dialect = true;
+    return nullptr;
+  }
+
+  const char* Scorer(SearchOptions& opts) {
+    if (!Has()) return "ERR SCORER requires a name";
+    auto sname = Next();
+    if (MatchArg(sname, "BM25") || MatchArg(sname, "BM25STD")) {
+      opts.scorer = ScorerType::kBm25;
+      opts.scorer_name = "BM25";
+    } else if (MatchArg(sname, "TFIDF")) {
+      opts.scorer = ScorerType::kTfIdf;
+      opts.scorer_name = "TFIDF";
+    } else if (MatchArg(sname, "TFIDF.DOCNORM")) {
+      opts.scorer = ScorerType::kTfIdfDocNorm;
+      opts.scorer_name = "TFIDF.DOCNORM";
+    } else if (MatchArg(sname, "DISMAX")) {
+      opts.scorer = ScorerType::kDismax;
+      opts.scorer_name = "DISMAX";
+    } else if (MatchArg(sname, "DOCSCORE")) {
+      opts.scorer = ScorerType::kDocScore;
+      opts.scorer_name = "DOCSCORE";
+    } else {
+      return "ERR unknown SCORER";
+    }
+    return nullptr;
+  }
+};
+}  // namespace
+
 // FT.SEARCH <index> <query> [PARAMS ...] [RETURN ...] [SORTBY ...] [LIMIT ...]
 static bool ParseSearchOptions(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int arg_i, int argc,
                                SearchOptions& opts, std::unordered_map<std::string, std::string>& params,
@@ -720,60 +820,17 @@ static bool ParseSearchOptions(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, 
   else if (opts.scorer_name == "DOCSCORE") opts.scorer = ScorerType::kDocScore;
   else opts.scorer = ScorerType::kBm25;
 
-
+  SearchArguments args{argv, argc, arg_i};
   while (arg_i < argc) {
     auto kw = ArgView(argv[arg_i]);
     if (explain && !MatchArg(kw, "PARAMS") && !MatchArg(kw, "DIALECT")) return Error("ERR unknown explain option");
 
     if (MatchArg(kw, "PARAMS")) {
-      arg_i++;
-      if (arg_i >= argc) {
-        return Error("ERR PARAMS requires count");
-      }
-      long long param_count = 0;
-      bool valid = ValkeyModule_StringToLongLong(argv[arg_i], &param_count) == VALKEYMODULE_OK;
-      arg_i++;
-      if (!valid || param_count < 0 || param_count % 2 != 0) {
-        return Error("ERR PARAMS count must be a non-negative even integer");
-      }
-      long pairs = param_count / 2;
-      for (long p = 0; p < pairs; p++) {
-        if (arg_i + 1 >= argc) {
-          return Error("ERR not enough PARAMS values");
-        }
-        std::string pname(ArgView(argv[arg_i]));
-        std::string pval = ArgStr(argv[arg_i + 1]);
-        arg_i += 2;
-        params[std::move(pname)] = std::move(pval);
-      }
+      ++arg_i;
+      if (const char* error = args.Params(params)) return Error(error);
     } else if (MatchArg(kw, "RETURN")) {
-      arg_i++;
-      if (arg_i >= argc) {
-        return Error("ERR RETURN requires count");
-      }
-      long long ret_count = 0;
-      bool valid = ValkeyModule_StringToLongLong(argv[arg_i], &ret_count) == VALKEYMODULE_OK;
-      arg_i++;
-      if (!valid || ret_count < 0) {
-        return Error("ERR RETURN count must be a non-negative integer");
-      }
-      opts.has_return = true;
-      for (long r = 0; r < ret_count; ) {
-        if (arg_i >= argc) {
-          return Error("ERR not enough RETURN fields");
-        }
-        std::string fname(ArgView(argv[arg_i]));
-        arg_i++;
-        r++;
-        if (r + 2 <= ret_count && arg_i + 1 < argc &&
-            MatchArg(ArgView(argv[arg_i]), "AS")) {
-          std::string alias(ArgView(argv[arg_i + 1]));
-          opts.return_aliases[fname] = std::move(alias);
-          arg_i += 2;
-          r += 2;
-        }
-        opts.return_fields.push_back(std::move(fname));
-      }
+      ++arg_i;
+      if (const char* error = args.ReturnFields(opts)) return Error(error);
     } else if (MatchArg(kw, "SORTBY")) {
       arg_i++;
       if (arg_i >= argc) {
@@ -793,19 +850,8 @@ static bool ParseSearchOptions(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, 
         }
       }
     } else if (MatchArg(kw, "LIMIT")) {
-      arg_i++;
-      if (arg_i + 1 >= argc) {
-        return Error("ERR LIMIT requires offset and count");
-      }
-      long long off = 0, cnt = 0;
-      if (ValkeyModule_StringToLongLong(argv[arg_i], &off) != VALKEYMODULE_OK ||
-          ValkeyModule_StringToLongLong(argv[arg_i + 1], &cnt) != VALKEYMODULE_OK || off < 0 || cnt < 0) {
-        return Error("ERR LIMIT offset and count must be non-negative integers");
-      }
-      opts.limit_offset = off;
-      opts.limit_count = cnt;
-      opts.has_limit = true;
-      arg_i += 2;
+      ++arg_i;
+      if (const char* error = args.Limit(opts)) return Error(error);
     } else if (MatchArg(kw, "NOCONTENT")) {
       opts.nocontent = true;
       arg_i++;
@@ -881,28 +927,11 @@ static bool ParseSearchOptions(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, 
       opts.has_language = true;
       arg_i++;
     } else if (MatchArg(kw, "TIMEOUT")) {
-      arg_i++;
-      if (arg_i >= argc) {
-        return Error("ERR TIMEOUT requires value");
-      }
-      long long tms = 0;
-      bool valid = ValkeyModule_StringToLongLong(argv[arg_i], &tms) == VALKEYMODULE_OK;
-      if (!valid || tms < 0) {
-        return Error("ERR TIMEOUT must be a non-negative integer");
-      }
-      opts.timeout_ms = tms;
-      arg_i++;
+      ++arg_i;
+      if (const char* error = args.Timeout(opts)) return Error(error);
     } else if (MatchArg(kw, "DIALECT")) {
-      arg_i++;
-      if (arg_i >= argc)
-        return Error("ERR DIALECT requires value");
-      long long value = 0;
-      if (ValkeyModule_StringToLongLong(argv[arg_i], &value) != VALKEYMODULE_OK || value < 1 || value > 4) {
-        return Error("ERR DIALECT must be an integer in [1, 4]");
-      }
-      opts.dialect = static_cast<int>(value);
-      opts.has_dialect = true;
-      arg_i++;
+      ++arg_i;
+      if (const char* error = args.Dialect(opts, "ERR DIALECT must be an integer in [1, 4]")) return Error(error);
     } else if (MatchArg(kw, "HIGHLIGHT")) {
       opts.has_highlight = true;
       arg_i++;
@@ -1042,30 +1071,8 @@ static bool ParseSearchOptions(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, 
       opts.explainscore = true;
       arg_i++;
     } else if (MatchArg(kw, "SCORER")) {
-      arg_i++;
-      if (arg_i >= argc) {
-        return Error("ERR SCORER requires a name");
-      }
-      auto sname = ArgView(argv[arg_i]);
-      if (MatchArg(sname, "BM25") || MatchArg(sname, "BM25STD")) {
-        opts.scorer = ScorerType::kBm25;
-        opts.scorer_name = "BM25";
-      } else if (MatchArg(sname, "TFIDF")) {
-        opts.scorer = ScorerType::kTfIdf;
-        opts.scorer_name = "TFIDF";
-      } else if (MatchArg(sname, "TFIDF.DOCNORM")) {
-        opts.scorer = ScorerType::kTfIdfDocNorm;
-        opts.scorer_name = "TFIDF.DOCNORM";
-      } else if (MatchArg(sname, "DISMAX")) {
-        opts.scorer = ScorerType::kDismax;
-        opts.scorer_name = "DISMAX";
-      } else if (MatchArg(sname, "DOCSCORE")) {
-        opts.scorer = ScorerType::kDocScore;
-        opts.scorer_name = "DOCSCORE";
-      } else {
-        return Error("ERR unknown SCORER");
-      }
-      arg_i++;
+      ++arg_i;
+      if (const char* error = args.Scorer(opts)) return Error(error);
     } else {
       return Error("ERR unknown search option");
     }
@@ -1165,11 +1172,13 @@ static bool TrySearchSlice(const QueryNode& root, const IndexEntry& e, const Sea
                                  static_cast<size_t>(opts.limit_count), ids, total, error);
 }
 
+struct HigherScoreFirst {
+  bool operator()(const ScoredResult& a, const ScoredResult& b) const {
+    return a.score != b.score ? a.score > b.score : a.doc_id < b.doc_id;
+  }
+};
+
 static void SortScorePage(std::vector<ScoredResult>& scored_results, const SearchOptions& opts) {
-  auto score_cmp = [](const ScoredResult& a, const ScoredResult& b) {
-    if (a.score != b.score) return a.score > b.score;
-    return a.doc_id < b.doc_id;
-  };
   size_t need = scored_results.size();
   if (opts.has_limit && opts.limit_offset >= 0 && opts.limit_count >= 0) {
     uint64_t off_u = static_cast<uint64_t>(opts.limit_offset);
@@ -1180,9 +1189,9 @@ static void SortScorePage(std::vector<ScoredResult>& scored_results, const Searc
   }
   if (need < scored_results.size()) {
     std::partial_sort(scored_results.begin(), scored_results.begin() + static_cast<ptrdiff_t>(need),
-                      scored_results.end(), score_cmp);
+                      scored_results.end(), HigherScoreFirst{});
   } else {
-    std::sort(scored_results.begin(), scored_results.end(), score_cmp);
+    std::sort(scored_results.begin(), scored_results.end(), HigherScoreFirst{});
   }
 }
 
@@ -1218,7 +1227,6 @@ static int AsyncSearchTimeoutCb(ValkeyModuleCtx* ctx, ValkeyModuleString**, int)
 
 namespace {
 
-using SearchParams = std::unordered_map<std::string, std::string>;
 using SearchTerms = std::unordered_set<std::string>;
 
 // Own all input needed after dispatch. Bind QueryOptions' borrowed pointers
@@ -1244,6 +1252,27 @@ bool CountOnly(const SearchOptions& opts) {
   return opts.has_limit && opts.limit_offset == 0 && opts.limit_count == 0;
 }
 
+// Caller holds the index read lock. Keep the dictionary snapshot owned by
+// the request and bind its address only during parsing or evaluation.
+std::optional<SearchTerms> CopyDictionaryLocked(const IndexEntry& entry) {
+  if (entry.spec.custom_dict.empty()) return std::nullopt;
+  std::shared_lock lock(GetTermDictsMutex());
+  auto it = GetTermDicts().find(entry.spec.custom_dict);
+  if (it == GetTermDicts().end()) return std::nullopt;
+  return it->second.Terms();
+}
+
+void ConfigureQueryLocked(const IndexEntry& entry, const SearchOptions& opts, QueryOptions& qopts,
+                          std::optional<SearchTerms>& dictionary) {
+  qopts.schema = entry.query_schema;
+  qopts.language = opts.has_language ? opts.language : entry.spec.language;
+  qopts.dialect = opts.has_dialect ? opts.dialect : GetDefaultDialect();
+  qopts.scorer = opts.scorer;
+  qopts.max_expansions = GetMaxExpansions();
+  qopts.min_stem_len = GetMinStemLen();
+  dictionary = CopyDictionaryLocked(entry);
+}
+
 void ConfigureSearch(const IndexEntry& entry, SearchRequest& request) {
   auto& opts = request.opts;
   auto& qopts = request.query;
@@ -1256,19 +1285,7 @@ void ConfigureSearch(const IndexEntry& entry, SearchRequest& request) {
     qopts.has_slop = opts.has_slop;
     qopts.inorder = opts.inorder;
     qopts.stem = !opts.verbatim;
-    qopts.schema = entry.query_schema;
-    qopts.language = opts.has_language ? opts.language : entry.spec.language;
-    qopts.dialect = opts.has_dialect ? opts.dialect : GetDefaultDialect();
-    qopts.scorer = opts.scorer;
-    qopts.max_expansions = GetMaxExpansions();
-    qopts.min_stem_len = GetMinStemLen();
-    if (!entry.spec.custom_dict.empty()) {
-      std::shared_lock<std::shared_mutex> dlk(GetTermDictsMutex());
-      auto dit = GetTermDicts().find(entry.spec.custom_dict);
-      if (dit != GetTermDicts().end()) {
-        request.dictionary = dit->second.Terms();
-      }
-    }
+    ConfigureQueryLocked(entry, opts, qopts, request.dictionary);
     if (entry.spec.nohl || entry.spec.nooffsets) {
       opts.has_highlight = false;
     }
@@ -1350,6 +1367,19 @@ const char* ValidateClusterSearch(const IndexEntry& entry, const SearchRequest& 
   return nullptr;
 }
 
+void ConfigureFetch(gemini_search::RpcFetchDocsRequest& fetch, const std::string& index_name,
+                    const SearchOptions& opts) {
+  fetch.index_name = index_name;
+  fetch.nocontent = opts.nocontent;
+  fetch.withpayloads = opts.withpayloads;
+  fetch.has_return = opts.has_return;
+  fetch.return_fields = opts.return_fields;
+  fetch.return_aliases.reserve(opts.return_aliases.size());
+  for (const auto& [k, v] : opts.return_aliases) {
+    fetch.return_aliases.emplace_back(k, v);
+  }
+}
+
 int DispatchClusterSearch(ValkeyModuleCtx* ctx, const std::string& index_name, const std::string& query,
                           const SearchRequest& request) {
   const auto& parsed = request.parsed;
@@ -1362,15 +1392,7 @@ int DispatchClusterSearch(ValkeyModuleCtx* ctx, const std::string& index_name, c
     return ValkeyModule_ReplyWithError(ctx, error);
   }
   plan.timeout_ms = plan.phase1_req.remaining_timeout_ms;
-  plan.fetch_template.index_name = index_name;
-  plan.fetch_template.nocontent = opts.nocontent;
-  plan.fetch_template.withpayloads = opts.withpayloads;
-  plan.fetch_template.has_return = opts.has_return;
-  plan.fetch_template.return_fields = opts.return_fields;
-  plan.fetch_template.return_aliases.reserve(opts.return_aliases.size());
-  for (const auto& [k, v] : opts.return_aliases) {
-    plan.fetch_template.return_aliases.emplace_back(k, v);
-  }
+  ConfigureFetch(plan.fetch_template, index_name, opts);
   plan.fetch_template.has_highlight = opts.has_highlight;
   plan.fetch_template.highlight_fields = opts.highlight_fields;
   plan.fetch_template.highlight_open = opts.highlight_open;
@@ -2327,6 +2349,56 @@ gemini_search::RpcDfsTermStatsResponse ExecuteLocalDfsTermStats(
   return resp;
 }
 
+namespace {
+// Both the initial validation and the shard read use the schema under the
+// index lock. Decode before parsing the filter to preserve error priority.
+const char* DecodeHybridVector(const IndexSpec& spec, const gemini_search::RpcHybridPhase1Request& phase,
+                               const SearchParams& params, std::vector<float>& vector) {
+  const auto* field = spec.FindField(phase.vec_field);
+  if (!field) return "ERR VSIM field not in schema";
+  if (field->type != FieldType::kVector) return "ERR VSIM field is not a VECTOR field";
+  auto it = params.find(phase.vec_param);
+  if (it == params.end()) return "ERR VSIM param not found in PARAMS";
+  const auto& format = field->vector_params;
+  if (!DecodeVectorBlob(it->second, format.dim, format.data_type, vector)) return "ERR query vector dimension mismatch";
+  return nullptr;
+}
+
+// All references live only during a single locked read. Keep shard slot
+// filtering and local fusion outside these two branch evaluations.
+struct HybridBranches {
+  const IndexEntry& entry;
+  const QueryOptions& query;
+  const SearchParams& params;
+
+  std::vector<KnnResult> Vector(const gemini_search::RpcHybridPhase1Request& phase, const std::vector<float>& vector,
+                                const QueryNode* filter, std::string& error) const {
+    const auto* index = entry.vector_indices.Get(phase.vec_field);
+    if (!index) return {};
+    if (!filter)
+      return KnnQueryUnfilteredLive(*index, entry.doc_store, vector.data(), phase.knn_k, phase.ef_runtime,
+                                    phase.oversample);
+    auto candidates = EvaluateQuery(*filter, entry.spec, entry.doc_store, entry.tag_indices, entry.numeric_indices,
+                                    entry.text_indices, entry.geo_indices, error, query, &entry.geoshape_indices,
+                                    &params, &entry.vector_indices, &entry.synonyms);
+    if (!error.empty()) return {};
+    return index->KnnQueryFiltered(vector.data(), phase.knn_k, candidates, phase.ef_runtime, phase.oversample);
+  }
+
+  std::vector<ScoredResult> Text(const QueryNode& root, std::string& error) const {
+    return EvaluateQueryScored(root, entry.spec, entry.doc_store, entry.tag_indices, entry.numeric_indices,
+                               entry.text_indices, entry.geo_indices, error, query, &entry.geoshape_indices, &params,
+                               &entry.vector_indices, &entry.synonyms);
+  }
+};
+
+void LimitHybridText(std::vector<ScoredResult>& hits, int64_t limit) {
+  if (limit <= 0 || static_cast<uint64_t>(limit) >= hits.size()) return;
+  std::partial_sort(hits.begin(), hits.begin() + static_cast<ptrdiff_t>(limit), hits.end(), HigherScoreFirst{});
+  hits.resize(static_cast<size_t>(limit));
+}
+}  // namespace
+
 gemini_search::RpcHybridPhase1Response ExecuteLocalHybridPhase1(
     const gemini_search::RpcHybridPhase1Request& req) {
   gemini_search::RpcHybridPhase1Response resp;
@@ -2348,15 +2420,8 @@ gemini_search::RpcHybridPhase1Response ExecuteLocalHybridPhase1(
   qopts.max_expansions = GetMaxExpansions();
   qopts.min_stem_len = GetMinStemLen();
 
-  std::unordered_set<std::string> custom_dict_copy;
-  if (!entry.spec.custom_dict.empty()) {
-    std::shared_lock<std::shared_mutex> dlk(GetTermDictsMutex());
-    auto dit = GetTermDicts().find(entry.spec.custom_dict);
-    if (dit != GetTermDicts().end()) {
-      custom_dict_copy = dit->second.Terms();
-      qopts.custom_dict = &custom_dict_copy;
-    }
-  }
+  const auto dictionary = CopyDictionaryLocked(entry);
+  if (dictionary) qopts.custom_dict = &*dictionary;
   if (req.remaining_timeout_ms > 0) {
     qopts.deadline_ms = SaturatingAddMs(NowMs(), req.remaining_timeout_ms);
   }
@@ -2377,78 +2442,33 @@ gemini_search::RpcHybridPhase1Response ExecuteLocalHybridPhase1(
     qopts.global_bm25_stats = &global_bm25_map;
   }
 
-  const auto* fspec = entry.spec.FindField(req.vec_field);
-  if (!fspec) {
+  std::vector<float> vector;
+  if (const char* error = DecodeHybridVector(entry.spec, req, params, vector)) {
     resp.ok = false;
-    resp.error_msg = "ERR VSIM field not in schema";
+    resp.error_msg = error;
     return resp;
   }
-  if (fspec->type != FieldType::kVector) {
-    resp.ok = false;
-    resp.error_msg = "ERR VSIM field is not a VECTOR field";
-    return resp;
-  }
-  auto pit = params.find(req.vec_param);
-  if (pit == params.end()) {
-    resp.ok = false;
-    resp.error_msg = "ERR VSIM param not found in PARAMS";
-    return resp;
-  }
-  std::vector<float> qvec;
-  if (!DecodeVectorBlob(pit->second, fspec->vector_params.dim, fspec->vector_params.data_type,
-                        qvec)) {
-    resp.ok = false;
-    resp.error_msg = "ERR query vector dimension mismatch";
-    return resp;
-  }
-
   qopts.params = &params;
-  // 1. Vector branch (local top-knn_k)
-  std::vector<KnnResult> vec_hits;
-  if (const auto* vidx = entry.vector_indices.Get(req.vec_field)) {
-    if (!req.vec_filter_query.empty()) {
-      ParsedQuery fpq;
-      std::string ferr;
-      if (!ParseQuery(req.vec_filter_query, fpq, ferr, qopts)) {
-        resp.ok = false;
-        resp.error_msg = std::move(ferr);
-        return resp;
-      }
-      auto cands = EvaluateQuery(fpq.root, entry.spec, entry.doc_store, entry.tag_indices,
-                                 entry.numeric_indices, entry.text_indices, entry.geo_indices,
-                                 ferr, qopts, &entry.geoshape_indices, &params,
-                                 &entry.vector_indices, &entry.synonyms);
-      if (!ferr.empty()) {
-        resp.ok = false;
-        resp.error_msg = std::move(ferr);
-        return resp;
-      }
-      vec_hits = vidx->KnnQueryFiltered(qvec.data(), static_cast<size_t>(req.knn_k), cands,
-                                        static_cast<size_t>(req.ef_runtime),
-                                        static_cast<size_t>(req.oversample));
-    } else {
-      vec_hits = KnnQueryUnfilteredLive(*vidx, entry.doc_store, qvec.data(),
-                                        static_cast<size_t>(req.knn_k),
-                                        static_cast<size_t>(req.ef_runtime),
-                                        static_cast<size_t>(req.oversample));
-    }
-  }
-
-  // 2. Text branch (local top-text_limit or all)
-  ParsedQuery tpq;
-  std::string terr;
-  if (!ParseQuery(req.text_query, tpq, terr, qopts)) {
+  const HybridBranches branches{entry, qopts, params};
+  ParsedQuery filter;
+  const bool filtered = !req.vec_filter_query.empty() && entry.vector_indices.Get(req.vec_field);
+  if (filtered && !ParseQuery(req.vec_filter_query, filter, resp.error_msg, qopts)) {
     resp.ok = false;
-    resp.error_msg = std::move(terr);
     return resp;
   }
-  auto text_hits = EvaluateQueryScored(
-      tpq.root, entry.spec, entry.doc_store, entry.tag_indices, entry.numeric_indices,
-      entry.text_indices, entry.geo_indices, terr, qopts, &entry.geoshape_indices, &params,
-      &entry.vector_indices, &entry.synonyms);
-  if (!terr.empty()) {
+  auto vec_hits = branches.Vector(req, vector, filtered ? &filter.root : nullptr, resp.error_msg);
+  if (!resp.error_msg.empty()) {
     resp.ok = false;
-    resp.error_msg = std::move(terr);
+    return resp;
+  }
+  ParsedQuery text;
+  if (!ParseQuery(req.text_query, text, resp.error_msg, qopts)) {
+    resp.ok = false;
+    return resp;
+  }
+  auto text_hits = branches.Text(text.root, resp.error_msg);
+  if (!resp.error_msg.empty()) {
+    resp.ok = false;
     return resp;
   }
   if (!req.assigned_slots.empty()) {
@@ -2464,14 +2484,7 @@ gemini_search::RpcHybridPhase1Response ExecuteLocalHybridPhase1(
                                    }),
                     text_hits.end());
   }
-  if (req.text_limit > 0 && static_cast<int64_t>(text_hits.size()) > req.text_limit) {
-    std::sort(text_hits.begin(), text_hits.end(),
-              [](const ScoredResult& a, const ScoredResult& b) {
-                if (a.score != b.score) return a.score > b.score;
-                return a.doc_id < b.doc_id;
-              });
-    text_hits.resize(static_cast<size_t>(req.text_limit));
-  }
+  LimitHybridText(text_hits, req.text_limit);
 
   resp.ok = true;
   resp.text_hits.reserve(text_hits.size());
@@ -2923,9 +2936,403 @@ int FtProfileCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
   return VALKEYMODULE_OK;
 }
 
+namespace {
+// Own the parsed trees, dictionary and parameter blobs across async dispatch.
+// The wire request holds the clauses common to local and distributed execution.
+// Only the cluster path serializes params or fills coordinator-only fields.
+struct HybridRequest {
+  gemini_search::RpcHybridPhase1Request phase;
+  HybridConfig config;
+  SearchOptions opts;
+  SearchParams params;
+  QueryOptions query;
+  std::optional<SearchTerms> dictionary;
+  std::vector<float> vector;
+  ParsedQuery text;
+  std::optional<ParsedQuery> filter;
+};
+
+struct HybridParser {
+  SearchArguments args;
+  HybridRequest& request;
+
+  const char* Search() {
+    if (!args.Has()) return "ERR SEARCH requires a query";
+    request.phase.text_query = args.Next();
+    while (args.Has()) {
+      if (args.Take("SCORER")) {
+        if (const char* error = args.Scorer(request.opts)) return error;
+      } else if (args.Take("TEXT_LIMIT")) {
+        if (!args.Has()) return "ERR TEXT_LIMIT requires a value";
+        long long limit = 0;
+        if (!args.Integer(limit) || limit <= 0) return "ERR TEXT_LIMIT must be a positive integer";
+        request.phase.text_limit = limit;
+      } else {
+        break;
+      }
+    }
+    return nullptr;
+  }
+
+  const char* Positive(uint64_t& value, const char* missing, const char* invalid,
+                       long long maximum = std::numeric_limits<long long>::max()) {
+    if (!args.Has()) return missing;
+    long long n = 0;
+    if (!args.Integer(n) || n <= 0 || n > maximum) return invalid;
+    value = static_cast<uint64_t>(n);
+    return nullptr;
+  }
+
+  const char* Vector() {
+    if (!args.Has(2)) return "ERR VSIM requires @field $param";
+    auto field = args.Next();
+    auto param = args.Next();
+    if (field.starts_with('@')) field.remove_prefix(1);
+    if (field.empty() || param.size() < 2 || param.front() != '$') return "ERR VSIM requires @field and $param";
+    auto& phase = request.phase;
+    phase.vec_field = field;
+    phase.vec_param = param.substr(1);
+    while (args.Has()) {
+      const char* error = nullptr;
+      if (args.Take("KNN")) {
+        error = Positive(phase.knn_k, "ERR KNN requires k", "ERR KNN k must be a positive integer");
+      } else if (args.Take("EF_RUNTIME")) {
+        error =
+            Positive(phase.ef_runtime, "ERR EF_RUNTIME requires a value", "ERR EF_RUNTIME must be a positive integer");
+      } else if (args.Take("OVERSAMPLE")) {
+        error = Positive(phase.oversample, "ERR OVERSAMPLE requires a value",
+                         "ERR OVERSAMPLE must be a positive integer (<= 1024)", 1024);
+      } else if (args.Take("FILTER")) {
+        if (!args.Has()) return "ERR VSIM FILTER requires a query";
+        phase.vec_filter_query = args.Next();
+      } else {
+        break;
+      }
+      if (error) return error;
+    }
+    return nullptr;
+  }
+
+  const char* Rrf() {
+    auto& config = request.config;
+    config.method = FusionMethod::kRrf;
+    while (args.Has()) {
+      if (args.Take("CONSTANT")) {
+        if (!args.Has()) return "ERR CONSTANT requires a value";
+        if (!args.Number(config.rrf_k) || config.rrf_k <= 0) return "ERR CONSTANT must be a positive number";
+      } else if (args.Take("TEXT_WEIGHT")) {
+        if (!args.Has()) return "ERR TEXT_WEIGHT requires a value";
+        if (!args.Number(config.text_weight) || config.text_weight < 0) return "ERR TEXT_WEIGHT must be non-negative";
+      } else if (args.Take("VECTOR_WEIGHT")) {
+        if (!args.Has()) return "ERR VECTOR_WEIGHT requires a value";
+        if (!args.Number(config.vector_weight) || config.vector_weight < 0)
+          return "ERR VECTOR_WEIGHT must be non-negative";
+      } else {
+        break;
+      }
+    }
+    return nullptr;
+  }
+
+  const char* Combine() {
+    if (!args.Has()) return "ERR COMBINE requires RRF or LINEAR";
+    if (args.Take("RRF")) return Rrf();
+    if (!args.Take("LINEAR")) return "ERR COMBINE expects RRF or LINEAR";
+    request.config.method = FusionMethod::kLinear;
+    if (!args.Take("ALPHA")) return nullptr;
+    if (!args.Has()) return "ERR ALPHA requires a value";
+    double& alpha = request.config.alpha;
+    if (!args.Number(alpha) || alpha < 0 || alpha > 1) return "ERR ALPHA must be in [0, 1]";
+    return nullptr;
+  }
+
+  const char* Option(std::string_view keyword) {
+    auto& opts = request.opts;
+    if (MatchArg(keyword, "COMBINE")) return Combine();
+    if (MatchArg(keyword, "PARAMS")) return args.Params(request.params);
+    if (MatchArg(keyword, "RETURN")) return args.ReturnFields(opts);
+    if (MatchArg(keyword, "LIMIT")) return args.Limit(opts);
+    if (MatchArg(keyword, "TIMEOUT")) return args.Timeout(opts);
+    if (MatchArg(keyword, "DIALECT")) return args.Dialect(opts, "ERR DIALECT must be an integer between 1 and 4");
+    if (MatchArg(keyword, "WITHSCORES"))
+      opts.withscores = true;
+    else if (MatchArg(keyword, "EXPLAINSCORE"))
+      opts.explainscore = true;
+    else if (MatchArg(keyword, "NOCONTENT"))
+      opts.nocontent = true;
+    else if (MatchArg(keyword, "WITHPAYLOADS"))
+      opts.withpayloads = true;
+    else
+      return "ERR unknown FT.HYBRID option";
+    return nullptr;
+  }
+
+  const char* Parse() {
+    bool has_search = false;
+    bool has_vsim = false;
+    while (args.Has()) {
+      auto keyword = args.Next();
+      const char* error;
+      if (MatchArg(keyword, "SEARCH")) {
+        has_search = true;
+        error = Search();
+      } else if (MatchArg(keyword, "VSIM")) {
+        has_vsim = true;
+        error = Vector();
+      } else {
+        error = Option(keyword);
+      }
+      if (error) return error;
+    }
+    if (request.phase.knn_k > GetMaxSearchResults()) return "ERR KNN k exceeds MAXSEARCHRESULTS";
+    if (!has_search || !has_vsim) return "ERR FT.HYBRID requires both SEARCH and VSIM clauses";
+    return nullptr;
+  }
+};
+
+std::string PrepareHybrid(const IndexEntry& entry, HybridRequest& request, size_t& doc_count) {
+  auto& query = request.query;
+  query.max_knn_k = GetMaxSearchResults();
+  {
+    std::shared_lock lock(entry.Mutex());
+    ConfigureQueryLocked(entry, request.opts, query, request.dictionary);
+    if (const char* error = DecodeHybridVector(entry.spec, request.phase, request.params, request.vector)) return error;
+    doc_count = entry.doc_store.Size();
+  }
+  if (request.opts.timeout_ms > 0) query.deadline_ms = SaturatingAddMs(NowMs(), request.opts.timeout_ms);
+  entry.RecordQueryUse(query.dialect);
+
+  auto parsing = query;
+  parsing.params = &request.params;
+  if (request.dictionary) parsing.custom_dict = &*request.dictionary;
+  std::string error;
+  if (!request.phase.vec_filter_query.empty()) {
+    request.filter.emplace();
+    if (!ParseQuery(request.phase.vec_filter_query, *request.filter, error, parsing)) return error;
+  }
+  if (!ParseQuery(request.phase.text_query, request.text, error, parsing)) return error;
+  return {};
+}
+
+int DispatchClusterHybrid(ValkeyModuleCtx* ctx, const std::string& name, HybridRequest&& request) {
+  const auto& opts = request.opts;
+  const auto cap = GetClusterMaxScatterLimit();
+  auto& phase = request.phase;
+  if (phase.knn_k > cap) return ValkeyModule_ReplyWithError(ctx, "ERR VSIM KNN exceeds CLUSTER_MAX_SCATTER_LIMIT");
+  if (phase.text_limit > 0 && static_cast<uint64_t>(phase.text_limit) > cap)
+    return ValkeyModule_ReplyWithError(ctx, "ERR TEXT_LIMIT exceeds CLUSTER_MAX_SCATTER_LIMIT");
+
+  gemini_search::ClusterHybridPlan plan;
+  plan.hcfg = request.config;
+  plan.has_limit = opts.has_limit;
+  if (opts.has_limit) {
+    plan.limit_offset = static_cast<size_t>(opts.limit_offset);
+    plan.limit_count = static_cast<size_t>(opts.limit_count);
+    if (plan.limit_offset > cap || plan.limit_count > cap - plan.limit_offset)
+      return ValkeyModule_ReplyWithError(ctx, "ERR LIMIT offset+count exceeds CLUSTER_MAX_SCATTER_LIMIT");
+  }
+  plan.count_only = CountOnly(opts);
+  plan.withscores = opts.withscores;
+  plan.explainscore = opts.explainscore;
+  plan.withpayloads = opts.withpayloads;
+  plan.nocontent = opts.nocontent;
+  plan.timeout_ms = opts.timeout_ms;
+  phase.index_name = name;
+  phase.scorer = static_cast<uint8_t>(opts.scorer);
+  phase.dialect = request.query.dialect;
+  phase.remaining_timeout_ms = opts.timeout_ms;
+  phase.params.reserve(request.params.size());
+  for (auto& [key, value] : request.params) phase.params.emplace_back(key, std::move(value));
+  plan.phase1_req = std::move(phase);
+  ConfigureFetch(plan.fetch_template, name, opts);
+  return gemini_search::ExecuteClusterHybrid(ctx, std::move(plan));
+}
+
+struct HybridPage {
+  size_t total = 0;
+  std::vector<HybridHit> hits;
+};
+
+enum class HybridExecution { kSynchronous, kWorker };
+
+// Both local paths hold the index lock through evaluation and projection.
+// Preserve when the deadline is sampled relative to the text partial sort.
+std::string EvaluateHybridPage(const IndexEntry& entry, const HybridRequest& request, HybridExecution execution,
+                               HybridPage& page) {
+  auto query = request.query;
+  if (request.dictionary) query.custom_dict = &*request.dictionary;
+  HybridBranches branches{entry, query, request.params};
+  std::string error;
+  auto vectors =
+      branches.Vector(request.phase, request.vector, request.filter ? &request.filter->root : nullptr, error);
+  if (!error.empty()) return error;
+  auto text = branches.Text(request.text.root, error);
+  if (!error.empty()) return error;
+  if (execution == HybridExecution::kSynchronous) LimitHybridText(text, request.phase.text_limit);
+  if (query.deadline_ms > 0 && NowMs() >= query.deadline_ms) return "ERR query timeout";
+  if (execution == HybridExecution::kWorker) LimitHybridText(text, request.phase.text_limit);
+
+  const auto& opts = request.opts;
+  // Both values were validated as non-negative signed integers. Add in
+  // unsigned space and keep the full union count before slicing the page.
+  size_t top_k = 0;
+  if (opts.has_limit && opts.limit_count > 0)
+    top_k = static_cast<size_t>(opts.limit_offset) + static_cast<size_t>(opts.limit_count);
+  page.hits = FuseHybridResults(text, vectors, request.config, top_k, &page.total);
+  if (opts.has_limit) SliceByLimit(page.hits, opts.limit_offset, opts.limit_count);
+  return {};
+}
+
+const std::string& HybridFieldName(const SearchOptions& opts, const std::string& key) {
+  auto alias = opts.return_aliases.find(key);
+  return alias == opts.return_aliases.end() ? key : alias->second;
+}
+
+// Synchronous rows borrow field bytes until the reply returns under the lock.
+// Worker rows copy the same projection into FetchedHybridRow before unlocking.
+struct HybridRowView {
+  const HybridHit& hit;
+  bool has_payload = false;
+  std::string_view payload;
+  std::vector<std::pair<std::string_view, std::string_view>> fields;
+  bool empty_array = false;
+};
+
+template <class Row>
+void ProjectHybridRow(Row& row, const Document& doc, const SearchOptions& opts, HybridExecution execution) {
+  if (opts.withpayloads && doc.has_payload) {
+    row.has_payload = true;
+    row.payload = std::string_view(doc.payload.data(), doc.payload.size());
+  }
+  if (opts.nocontent) return;
+  // Historically only the direct, non-explained score projection suppresses
+  // a stored field or alias colliding with the computed score attribute.
+  const bool hide_score = execution == HybridExecution::kSynchronous && opts.withscores && !opts.explainscore;
+  auto add = [&](std::string_view key, std::string_view value) {
+    if (!hide_score || key != "__hybrid_score") row.fields.emplace_back(key, value);
+  };
+  if (opts.has_return) {
+    row.fields.reserve(opts.return_fields.size());
+    for (const auto& name : opts.return_fields) {
+      auto it = doc.fields.find(name);
+      add(HybridFieldName(opts, name),
+          it == doc.fields.end() ? std::string_view("") : std::string_view(it->second.data(), it->second.size()));
+    }
+  } else {
+    row.fields.reserve(doc.fields.size());
+    for (const auto& [key, value] : doc.fields) add({key.data(), key.size()}, {value.data(), value.size()});
+    std::sort(row.fields.begin(), row.fields.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+  }
+}
+
+// The direct reader historically returns an empty array for a missing
+// document unless an explained score supplies the attribute list itself.
+HybridRowView ViewHybridRow(const HybridHit& hit, const DocumentStore& store, const SearchOptions& opts) {
+  HybridRowView row{hit, false, {}, {}};
+  if (opts.nocontent && !opts.withpayloads) return row;
+  if (const auto* doc = store.Get(hit.doc_id)) {
+    ProjectHybridRow(row, *doc, opts, HybridExecution::kSynchronous);
+  } else if (opts.withscores && opts.explainscore) {
+    for (const auto& field : opts.return_fields) {
+      row.fields.emplace_back(HybridFieldName(opts, field), "");
+    }
+  } else {
+    row.empty_array = true;
+  }
+  return row;
+}
+
+int ReplyLocalHybrid(ValkeyModuleCtx* ctx, const IndexEntry& entry, const HybridRequest& request) {
+  gemini_search::ScopedQueryDeadline deadline(request.query.deadline_ms);
+  std::shared_lock lock(entry.Mutex());
+  HybridPage page;
+  auto error = EvaluateHybridPage(entry, request, HybridExecution::kSynchronous, page);
+  if (!error.empty()) return ReplyQueryError(ctx, error.c_str());
+  return ReplyHybridRows(ctx, request.opts, request.config, static_cast<long long>(page.total), page.hits,
+                         [&](const HybridHit& hit) { return ViewHybridRow(hit, entry.doc_store, request.opts); });
+}
+
+struct AsyncHybridContext {
+  std::mutex mu;
+  ValkeyModuleBlockedClient* bc = nullptr;
+  bool cancelled = false;
+  std::string error;
+  HybridConfig config;
+  long long total_count = 0;
+  SearchOptions opts;
+  std::vector<FetchedHybridRow> rows;
+};
+
+int ReplyHybridTimeout(ValkeyModuleCtx* ctx, const char* message) {
+  if (IsOnTimeoutReturn()) return ReplySearchCount(ctx, 0);
+  return ValkeyModule_ReplyWithError(ctx, message);
+}
+
+int ReplyAsyncHybrid(ValkeyModuleCtx* ctx, const AsyncHybridContext& result) {
+  if (result.error.find("timeout") != std::string::npos) return ReplyHybridTimeout(ctx, result.error.c_str());
+  if (!result.error.empty()) return ValkeyModule_ReplyWithError(ctx, result.error.c_str());
+  return ReplyFetchedHybrid(ctx, result.opts, result.config, result.total_count, result.rows);
+}
+
+void RunHybridWorker(const std::string& name, const std::shared_ptr<IndexEntry>& entry, const HybridRequest& request,
+                     AsyncHybridContext& result) {
+  if (!IsCurrentIndex(name, entry)) {
+    result.error = "ERR index changed during query";
+    return;
+  }
+  std::shared_lock lock(entry->Mutex());
+  HybridPage page;
+  result.error = EvaluateHybridPage(*entry, request, HybridExecution::kWorker, page);
+  if (!result.error.empty()) return;
+  result.total_count = static_cast<long long>(page.total);
+  result.rows.reserve(page.hits.size());
+  for (auto& hit : page.hits) {
+    auto& row = result.rows.emplace_back();
+    row.hit = std::move(hit);
+    if (request.opts.nocontent && !request.opts.withpayloads) continue;
+    if (const auto* doc = entry->doc_store.Get(row.hit.doc_id))
+      ProjectHybridRow(row, *doc, request.opts, HybridExecution::kWorker);
+  }
+}
+
+int SubmitHybrid(ValkeyModuleCtx* ctx, const std::string& name, const std::shared_ptr<IndexEntry>& entry,
+                 HybridRequest&& request) {
+  static BlockedClientRegistry<AsyncHybridContext> registry;
+  using Holder = std::shared_ptr<AsyncHybridContext>;
+  auto reply = [](ValkeyModuleCtx* client, ValkeyModuleString**, int) {
+    auto* holder = static_cast<Holder*>(ValkeyModule_GetBlockedClientPrivateData(client));
+    if (!holder || !*holder) return ValkeyModule_ReplyWithError(client, "ERR async hybrid query internal error");
+    return ReplyAsyncHybrid(client, **holder);
+  };
+  auto timeout = [](ValkeyModuleCtx* client, ValkeyModuleString**, int) {
+    return ReplyHybridTimeout(client, "ERR query timed out");
+  };
+  auto release = [](ValkeyModuleCtx*, void* priv) { delete static_cast<Holder*>(priv); };
+  auto disconnect = [](ValkeyModuleCtx*, ValkeyModuleBlockedClient* client) { registry.OnDisconnect(client); };
+
+  auto* bc = ValkeyModule_BlockClient(ctx, reply, timeout, release, 0);
+  if (!bc) return ValkeyModule_ReplyWithError(ctx, "ERR failed to block client for async hybrid");
+  auto result = std::make_shared<AsyncHybridContext>();
+  result->bc = bc;
+  registry.Register(bc, result);
+  ValkeyModule_SetDisconnectCallback(bc, disconnect);
+  GetSearchExecutor().Submit([result, bc, name, entry, request = std::move(request)]() mutable {
+    {
+      std::lock_guard lock(result->mu);
+      if (result->cancelled) return;
+    }
+    RunHybridWorker(name, entry, request, *result);
+    result->opts = std::move(request.opts);
+    result->config = request.config;
+    registry.Unblock(result, bc);
+  });
+  return VALKEYMODULE_OK;
+}
+}  // namespace
+
 // FT.HYBRID <index>
 //   SEARCH <text_query> [SCORER <scorer>] [TEXT_LIMIT <n>]
-//   VSIM @<vec_field> $<param> [KNN <k>] [EF_RUNTIME <ef>] [FILTER <vec_filter_query>]
+//   VSIM @<vec_field> $<param> [KNN <k>] [EF_RUNTIME <ef>] [OVERSAMPLE <n>] [FILTER <vec_filter_query>]
 //   [COMBINE RRF [CONSTANT <k>] [TEXT_WEIGHT <w>] [VECTOR_WEIGHT <w>]
 //          | LINEAR [ALPHA <alpha>]]
 //   [PARAMS <count> <name> <val> ...]
@@ -2942,810 +3349,20 @@ int FtHybridCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (!entry_ptr) {
     return ValkeyModule_ReplyWithError(ctx, "ERR index not found");
   }
-  auto& entry = *entry_ptr;
+  HybridRequest request;
+  const bool scatter = gemini_search::ClusterManager::Instance().IsClusterScatterEnabled();
+  request.opts.timeout_ms = GetQueryTimeoutMs(scatter);
+  int pos = 2;
+  HybridParser parser{{argv, argc, pos}, request};
+  if (const char* error = parser.Parse()) return ValkeyModule_ReplyWithError(ctx, error);
 
-  bool has_search = false;
-  std::string text_query;
-  long long text_limit = -1;
-
-  bool has_vsim = false;
-  std::string vec_field;
-  std::string vec_param;
-  size_t knn_k = 10;
-  size_t ef_runtime = 0;
-  size_t oversample = 0;
-  std::string vec_filter_query;
-
-  HybridConfig hcfg;
-  SearchOptions opts;
-  opts.timeout_ms = GetQueryTimeoutMs(
-      gemini_search::ClusterManager::Instance().IsClusterScatterEnabled());
-  std::unordered_map<std::string, std::string> params;
-
-  auto ParseLongArg = [](ValkeyModuleString* arg, long long& out) -> bool {
-    return ValkeyModule_StringToLongLong(arg, &out) == VALKEYMODULE_OK;
-  };
-  auto ParseDoubleArg = [](ValkeyModuleString* arg, double& out) -> bool {
-    return ValkeyModule_StringToDouble(arg, &out) == VALKEYMODULE_OK && std::isfinite(out);
-  };
-
-  int i = 2;
-  while (i < argc) {
-    auto kw = ArgView(argv[i]);
-    if (MatchArg(kw, "SEARCH")) {
-      if (i + 1 >= argc) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR SEARCH requires a query");
-      }
-      has_search = true;
-      text_query = std::string(ArgView(argv[i + 1]));
-      i += 2;
-      while (i < argc) {
-        auto sub = ArgView(argv[i]);
-        if (MatchArg(sub, "SCORER")) {
-          if (i + 1 >= argc) {
-            return ValkeyModule_ReplyWithError(ctx, "ERR SCORER requires a name");
-          }
-          auto sname = ArgView(argv[i + 1]);
-          if (MatchArg(sname, "BM25") || MatchArg(sname, "BM25STD")) {
-            opts.scorer = ScorerType::kBm25;
-            opts.scorer_name = "BM25";
-          } else if (MatchArg(sname, "TFIDF")) {
-            opts.scorer = ScorerType::kTfIdf;
-            opts.scorer_name = "TFIDF";
-          } else if (MatchArg(sname, "TFIDF.DOCNORM")) {
-            opts.scorer = ScorerType::kTfIdfDocNorm;
-            opts.scorer_name = "TFIDF.DOCNORM";
-          } else if (MatchArg(sname, "DISMAX")) {
-            opts.scorer = ScorerType::kDismax;
-            opts.scorer_name = "DISMAX";
-          } else if (MatchArg(sname, "DOCSCORE")) {
-            opts.scorer = ScorerType::kDocScore;
-            opts.scorer_name = "DOCSCORE";
-          } else {
-            return ValkeyModule_ReplyWithError(ctx, "ERR unknown SCORER");
-          }
-          i += 2;
-        } else if (MatchArg(sub, "TEXT_LIMIT")) {
-          if (i + 1 >= argc) {
-            return ValkeyModule_ReplyWithError(ctx, "ERR TEXT_LIMIT requires a value");
-          }
-          long long tl = 0;
-          if (!ParseLongArg(argv[i + 1], tl) || tl <= 0) {
-            return ValkeyModule_ReplyWithError(ctx, "ERR TEXT_LIMIT must be a positive integer");
-          }
-          text_limit = tl;
-          i += 2;
-        } else {
-          break;
-        }
-      }
-    } else if (MatchArg(kw, "VSIM")) {
-      if (i + 2 >= argc) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR VSIM requires @field $param");
-      }
-      std::string f(ArgView(argv[i + 1]));
-      std::string p(ArgView(argv[i + 2]));
-      if (!f.empty() && f[0] == '@') f = f.substr(1);
-      if (f.empty() || p.size() < 2 || p[0] != '$') {
-        return ValkeyModule_ReplyWithError(ctx, "ERR VSIM requires @field and $param");
-      }
-      has_vsim = true;
-      vec_field = std::move(f);
-      vec_param = p.substr(1);
-      i += 3;
-      while (i < argc) {
-        auto sub = ArgView(argv[i]);
-        if (MatchArg(sub, "KNN")) {
-          if (i + 1 >= argc) return ValkeyModule_ReplyWithError(ctx, "ERR KNN requires k");
-          long long k = 0;
-          if (!ParseLongArg(argv[i + 1], k) || k <= 0) {
-            return ValkeyModule_ReplyWithError(ctx, "ERR KNN k must be a positive integer");
-          }
-          knn_k = static_cast<size_t>(k);
-          i += 2;
-        } else if (MatchArg(sub, "EF_RUNTIME")) {
-          if (i + 1 >= argc) {
-            return ValkeyModule_ReplyWithError(ctx, "ERR EF_RUNTIME requires a value");
-          }
-          long long ef = 0;
-          if (!ParseLongArg(argv[i + 1], ef) || ef <= 0) {
-            return ValkeyModule_ReplyWithError(ctx, "ERR EF_RUNTIME must be a positive integer");
-          }
-          ef_runtime = static_cast<size_t>(ef);
-          i += 2;
-        } else if (MatchArg(sub, "OVERSAMPLE")) {
-          if (i + 1 >= argc) {
-            return ValkeyModule_ReplyWithError(ctx, "ERR OVERSAMPLE requires a value");
-          }
-          long long os = 0;
-          if (!ParseLongArg(argv[i + 1], os) || os <= 0 || os > 1024) {
-            return ValkeyModule_ReplyWithError(
-                ctx, "ERR OVERSAMPLE must be a positive integer (<= 1024)");
-          }
-          oversample = static_cast<size_t>(os);
-          i += 2;
-        } else if (MatchArg(sub, "FILTER")) {
-          if (i + 1 >= argc) {
-            return ValkeyModule_ReplyWithError(ctx, "ERR VSIM FILTER requires a query");
-          }
-          vec_filter_query = std::string(ArgView(argv[i + 1]));
-          i += 2;
-        } else {
-          break;
-        }
-      }
-    } else if (MatchArg(kw, "COMBINE")) {
-      if (i + 1 >= argc) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR COMBINE requires RRF or LINEAR");
-      }
-      auto method_s = ArgView(argv[i + 1]);
-      i += 2;
-      if (MatchArg(method_s, "RRF")) {
-        hcfg.method = FusionMethod::kRrf;
-        while (i < argc) {
-          auto sub = ArgView(argv[i]);
-          if (MatchArg(sub, "CONSTANT")) {
-            if (i + 1 >= argc) {
-              return ValkeyModule_ReplyWithError(ctx, "ERR CONSTANT requires a value");
-            }
-            double v = 0.0;
-            if (!ParseDoubleArg(argv[i + 1], v) || v <= 0.0) {
-              return ValkeyModule_ReplyWithError(ctx, "ERR CONSTANT must be a positive number");
-            }
-            hcfg.rrf_k = v;
-            i += 2;
-          } else if (MatchArg(sub, "TEXT_WEIGHT")) {
-            if (i + 1 >= argc) {
-              return ValkeyModule_ReplyWithError(ctx, "ERR TEXT_WEIGHT requires a value");
-            }
-            double v = 0.0;
-            if (!ParseDoubleArg(argv[i + 1], v) || v < 0.0) {
-              return ValkeyModule_ReplyWithError(ctx, "ERR TEXT_WEIGHT must be non-negative");
-            }
-            hcfg.text_weight = v;
-            i += 2;
-          } else if (MatchArg(sub, "VECTOR_WEIGHT")) {
-            if (i + 1 >= argc) {
-              return ValkeyModule_ReplyWithError(ctx, "ERR VECTOR_WEIGHT requires a value");
-            }
-            double v = 0.0;
-            if (!ParseDoubleArg(argv[i + 1], v) || v < 0.0) {
-              return ValkeyModule_ReplyWithError(ctx, "ERR VECTOR_WEIGHT must be non-negative");
-            }
-            hcfg.vector_weight = v;
-            i += 2;
-          } else {
-            break;
-          }
-        }
-      } else if (MatchArg(method_s, "LINEAR")) {
-        hcfg.method = FusionMethod::kLinear;
-        if (i < argc && MatchArg(ArgView(argv[i]), "ALPHA")) {
-          if (i + 1 >= argc) {
-            return ValkeyModule_ReplyWithError(ctx, "ERR ALPHA requires a value");
-          }
-          double a = 0.0;
-          if (!ParseDoubleArg(argv[i + 1], a) || a < 0.0 || a > 1.0) {
-            return ValkeyModule_ReplyWithError(ctx, "ERR ALPHA must be in [0, 1]");
-          }
-          hcfg.alpha = a;
-          i += 2;
-        }
-      } else {
-        return ValkeyModule_ReplyWithError(ctx, "ERR COMBINE expects RRF or LINEAR");
-      }
-    } else if (MatchArg(kw, "PARAMS")) {
-      i++;
-      if (i >= argc) return ValkeyModule_ReplyWithError(ctx, "ERR PARAMS requires count");
-      long long pcount = 0;
-      if (!ParseLongArg(argv[i++], pcount) || pcount < 0 || pcount % 2 != 0) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR PARAMS count must be a non-negative even integer");
-      }
-      for (long long p = 0; p < pcount / 2; p++) {
-        if (i + 1 >= argc) {
-          return ValkeyModule_ReplyWithError(ctx, "ERR not enough PARAMS values");
-        }
-        std::string pname(ArgView(argv[i]));
-        std::string pval = ArgStr(argv[i + 1]);
-        params[std::move(pname)] = std::move(pval);
-        i += 2;
-      }
-    } else if (MatchArg(kw, "RETURN")) {
-      i++;
-      if (i >= argc) return ValkeyModule_ReplyWithError(ctx, "ERR RETURN requires count");
-      long long rcount = 0;
-      if (!ParseLongArg(argv[i++], rcount) || rcount < 0) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR RETURN count must be a non-negative integer");
-      }
-      opts.has_return = true;
-      for (long long r = 0; r < rcount; ) {
-        if (i >= argc) return ValkeyModule_ReplyWithError(ctx, "ERR not enough RETURN fields");
-        std::string fname(ArgView(argv[i++]));
-        r++;
-        if (r + 2 <= rcount && i + 1 < argc && MatchArg(ArgView(argv[i]), "AS")) {
-          opts.return_aliases[fname] = std::string(ArgView(argv[i + 1]));
-          i += 2;
-          r += 2;
-        }
-        opts.return_fields.push_back(std::move(fname));
-      }
-    } else if (MatchArg(kw, "LIMIT")) {
-      if (i + 2 >= argc) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR LIMIT requires offset and count");
-      }
-      long long off = 0;
-      long long cnt = 0;
-      if (!ParseLongArg(argv[i + 1], off) || !ParseLongArg(argv[i + 2], cnt) || off < 0 || cnt < 0) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR LIMIT offset and count must be non-negative integers");
-      }
-      opts.limit_offset = off;
-      opts.limit_count = cnt;
-      opts.has_limit = true;
-      i += 3;
-    } else if (MatchArg(kw, "WITHSCORES")) {
-      opts.withscores = true;
-      i++;
-    } else if (MatchArg(kw, "EXPLAINSCORE")) {
-      opts.explainscore = true;
-      i++;
-    } else if (MatchArg(kw, "NOCONTENT")) {
-      opts.nocontent = true;
-      i++;
-    } else if (MatchArg(kw, "WITHPAYLOADS")) {
-      opts.withpayloads = true;
-      i++;
-    } else if (MatchArg(kw, "TIMEOUT")) {
-      if (i + 1 >= argc) return ValkeyModule_ReplyWithError(ctx, "ERR TIMEOUT requires value");
-      long long tms = 0;
-      if (!ParseLongArg(argv[i + 1], tms) || tms < 0) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR TIMEOUT must be a non-negative integer");
-      }
-      opts.timeout_ms = tms;
-      i += 2;
-    } else if (MatchArg(kw, "DIALECT")) {
-      if (i + 1 >= argc) return ValkeyModule_ReplyWithError(ctx, "ERR DIALECT requires value");
-      long long dia = 2;
-      if (!ParseLongArg(argv[i + 1], dia) || dia < 1 || dia > 4) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR DIALECT must be an integer between 1 and 4");
-      }
-      opts.dialect = static_cast<int>(dia);
-      opts.has_dialect = true;
-      i += 2;
-    } else {
-      return ValkeyModule_ReplyWithError(ctx, "ERR unknown FT.HYBRID option");
-    }
-  }
-
-  if (knn_k > GetMaxSearchResults()) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR KNN k exceeds MAXSEARCHRESULTS");
-  }
-  if (!has_search || !has_vsim) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR FT.HYBRID requires both SEARCH and VSIM clauses");
-  }
-
-  TouchIndex(entry);
-  QueryOptions qopts;
-  qopts.max_knn_k = GetMaxSearchResults();
-  std::unordered_set<std::string> custom_dict_copy;
-  bool has_custom_dict = false;
-  std::vector<float> qvec;
+  TouchIndex(*entry_ptr);
   size_t doc_count = 0;
-  {
-    std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
-    qopts.schema = entry.query_schema;
-    qopts.language = entry.spec.language;
-    qopts.dialect = opts.has_dialect ? opts.dialect : GetDefaultDialect();
-    qopts.scorer = opts.scorer;
-    qopts.max_expansions = GetMaxExpansions();
-    qopts.min_stem_len = GetMinStemLen();
-    if (!entry.spec.custom_dict.empty()) {
-      std::shared_lock<std::shared_mutex> dlk(GetTermDictsMutex());
-      auto dit = GetTermDicts().find(entry.spec.custom_dict);
-      if (dit != GetTermDicts().end()) {
-        custom_dict_copy = dit->second.Terms();
-        has_custom_dict = true;
-        qopts.custom_dict = &custom_dict_copy;
-      }
-    }
+  auto error = PrepareHybrid(*entry_ptr, request, doc_count);
+  if (!error.empty()) return ValkeyModule_ReplyWithError(ctx, error.c_str());
+  if (scatter) return DispatchClusterHybrid(ctx, idx_str, std::move(request));
 
-    // 1. Validate Vector branch upfront
-    const auto* fspec = entry.spec.FindField(vec_field);
-    if (!fspec) return ValkeyModule_ReplyWithError(ctx, "ERR VSIM field not in schema");
-    if (fspec->type != FieldType::kVector) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR VSIM field is not a VECTOR field");
-    }
-    auto pit = params.find(vec_param);
-    if (pit == params.end()) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR VSIM param not found in PARAMS");
-    }
-    if (!DecodeVectorBlob(pit->second, fspec->vector_params.dim,
-                          fspec->vector_params.data_type, qvec)) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR query vector dimension mismatch");
-    }
-    doc_count = entry.doc_store.Size();
-  }
-  if (opts.timeout_ms > 0) {
-    qopts.deadline_ms = SaturatingAddMs(NowMs(), static_cast<int64_t>(opts.timeout_ms));
-  }
-  entry.RecordQueryUse(qopts.dialect);
-
-  qopts.params = &params;
-  ParsedQuery fpq;
-  bool has_vec_filter = !vec_filter_query.empty();
-  if (has_vec_filter) {
-    std::string ferr;
-    if (!ParseQuery(vec_filter_query, fpq, ferr, qopts)) {
-      return ValkeyModule_ReplyWithError(ctx, ferr.c_str());
-    }
-  }
-
-  ParsedQuery tpq;
-  std::string terr;
-  if (!ParseQuery(text_query, tpq, terr, qopts)) {
-    return ValkeyModule_ReplyWithError(ctx, terr.c_str());
-  }
-  qopts.params = nullptr;
-
-  // Phase 69: Cluster Scatter-Gather + Global RRF/LINEAR Fusion for FT.HYBRID
-  if (gemini_search::ClusterManager::Instance().IsClusterScatterEnabled()) {
-    size_t max_scatter = GetClusterMaxScatterLimit();
-    if (knn_k > max_scatter) {
-      return ValkeyModule_ReplyWithError(
-          ctx, "ERR VSIM KNN exceeds CLUSTER_MAX_SCATTER_LIMIT");
-    }
-    if (text_limit > 0 && static_cast<uint64_t>(text_limit) > max_scatter) {
-      return ValkeyModule_ReplyWithError(
-          ctx, "ERR TEXT_LIMIT exceeds CLUSTER_MAX_SCATTER_LIMIT");
-    }
-    if (opts.has_limit) {
-      uint64_t off_u = static_cast<uint64_t>(opts.limit_offset);
-      uint64_t cnt_u = static_cast<uint64_t>(opts.limit_count);
-      if (off_u > max_scatter || cnt_u > max_scatter - off_u) {
-        return ValkeyModule_ReplyWithError(
-            ctx, "ERR LIMIT offset+count exceeds CLUSTER_MAX_SCATTER_LIMIT");
-      }
-    }
-
-    int64_t cluster_timeout_ms =
-        static_cast<int64_t>(opts.timeout_ms);
-
-    gemini_search::ClusterHybridPlan hplan;
-    hplan.hcfg = hcfg;
-    hplan.has_limit = opts.has_limit;
-    hplan.limit_offset = static_cast<size_t>(std::max<long long>(0, opts.limit_offset));
-    hplan.limit_count = static_cast<size_t>(std::max<long long>(0, opts.limit_count));
-    hplan.count_only = (opts.has_limit && opts.limit_offset == 0 && opts.limit_count == 0);
-    hplan.withscores = opts.withscores;
-    hplan.explainscore = opts.explainscore;
-    hplan.withpayloads = opts.withpayloads;
-    hplan.nocontent = opts.nocontent;
-    hplan.timeout_ms = cluster_timeout_ms;
-
-    auto& p1 = hplan.phase1_req;
-    p1.index_name = idx_str;
-    p1.text_query = text_query;
-    p1.scorer = static_cast<uint8_t>(opts.scorer);
-    p1.text_limit = static_cast<int64_t>(text_limit);
-    p1.vec_field = vec_field;
-    p1.vec_param = vec_param;
-    p1.knn_k = static_cast<uint64_t>(knn_k);
-    p1.ef_runtime = static_cast<uint64_t>(ef_runtime);
-    p1.oversample = static_cast<uint64_t>(oversample);
-    p1.vec_filter_query = vec_filter_query;
-    p1.params.reserve(params.size());
-    for (const auto& [k, v] : params) p1.params.emplace_back(k, v);
-    p1.dialect = qopts.dialect;
-    p1.remaining_timeout_ms = cluster_timeout_ms;
-
-    auto& ft = hplan.fetch_template;
-    ft.index_name = idx_str;
-    ft.nocontent = opts.nocontent;
-    ft.withpayloads = opts.withpayloads;
-    ft.has_return = opts.has_return;
-    ft.return_fields = opts.return_fields;
-    for (const auto& [k, v] : opts.return_aliases) ft.return_aliases.emplace_back(k, v);
-
-    return gemini_search::ExecuteClusterHybrid(ctx, std::move(hplan));
-  }
-
-  // Phase 53: Non-blocking async offload for FT.HYBRID (race-free BlockedClientRegistry)
-  size_t async_min = GetAsyncMinDocs();
-  if (async_min > 0 && doc_count >= async_min) {
-    struct AsyncHybridContext {
-      std::mutex mu;
-      ValkeyModuleBlockedClient* bc = nullptr;
-      bool cancelled = false;
-      std::string error;
-      HybridConfig config;
-      long long total_count = 0;
-      SearchOptions opts;
-      std::vector<FetchedHybridRow> rows;
-    };
-    static BlockedClientRegistry<AsyncHybridContext> s_hybrid_reg;
-
-    auto ReplyCb = [](ValkeyModuleCtx* c, ValkeyModuleString** /*av*/, int /*ac*/) -> int {
-      auto* holder = static_cast<std::shared_ptr<AsyncHybridContext>*>(
-          ValkeyModule_GetBlockedClientPrivateData(c));
-      if (!holder || !(*holder)) {
-        return ValkeyModule_ReplyWithError(c, "ERR async hybrid query internal error");
-      }
-      auto& r = *(*holder);
-      if (!r.error.empty()) {
-        if (IsOnTimeoutReturn() && r.error.find("timeout") != std::string::npos) {
-          if (IsResp3Client(c)) {
-            ValkeyModule_ReplyWithMap(c, 3);
-            ValkeyModule_ReplyWithSimpleString(c, "total_results");
-            ValkeyModule_ReplyWithLongLong(c, 0);
-            ValkeyModule_ReplyWithSimpleString(c, "results");
-            ValkeyModule_ReplyWithArray(c, 0);
-            ValkeyModule_ReplyWithSimpleString(c, "warning");
-            ValkeyModule_ReplyWithArray(c, 0);
-          } else {
-            ValkeyModule_ReplyWithArray(c, 1);
-            ValkeyModule_ReplyWithLongLong(c, 0);
-          }
-          return VALKEYMODULE_OK;
-        }
-        return ValkeyModule_ReplyWithError(c, r.error.c_str());
-      }
-      return ReplyFetchedHybrid(c, r.opts, r.config, r.total_count, r.rows);
-    };
-    auto TimeoutCb = [](ValkeyModuleCtx* c, ValkeyModuleString** /*av*/, int /*ac*/) -> int {
-      if (IsOnTimeoutReturn()) {
-        if (IsResp3Client(c)) {
-          ValkeyModule_ReplyWithMap(c, 3);
-          ValkeyModule_ReplyWithSimpleString(c, "total_results");
-          ValkeyModule_ReplyWithLongLong(c, 0);
-          ValkeyModule_ReplyWithSimpleString(c, "results");
-          ValkeyModule_ReplyWithArray(c, 0);
-          ValkeyModule_ReplyWithSimpleString(c, "warning");
-          ValkeyModule_ReplyWithArray(c, 0);
-        } else {
-          ValkeyModule_ReplyWithArray(c, 1);
-          ValkeyModule_ReplyWithLongLong(c, 0);
-        }
-        return VALKEYMODULE_OK;
-      }
-      return ValkeyModule_ReplyWithError(c, "ERR query timed out");
-    };
-    auto FreeCb = [](ValkeyModuleCtx* /*c*/, void* priv) {
-      delete static_cast<std::shared_ptr<AsyncHybridContext>*>(priv);
-    };
-    auto DiscCb = [](ValkeyModuleCtx* /*c*/, ValkeyModuleBlockedClient* bc) {
-      s_hybrid_reg.OnDisconnect(bc);
-    };
-
-    ValkeyModuleBlockedClient* bc =
-        ValkeyModule_BlockClient(ctx, ReplyCb, TimeoutCb, FreeCb, 0);
-    if (!bc) return ValkeyModule_ReplyWithError(ctx, "ERR failed to block client for async hybrid");
-    auto hctx = std::make_shared<AsyncHybridContext>();
-    hctx->bc = bc;
-    hctx->opts = opts;
-    hctx->config = hcfg;
-    s_hybrid_reg.Register(bc, hctx);
-    ValkeyModule_SetDisconnectCallback(bc, DiscCb);
-
-    GetSearchExecutor().Submit(
-        [hctx, bc, idx_str, entry_ptr, vec_field = std::move(vec_field), qvec = std::move(qvec),
-         knn_k, ef_runtime, oversample, has_vec_filter, fpq = std::move(fpq),
-         tpq = std::move(tpq), text_limit, hcfg, opts = std::move(opts),
-         params = std::move(params), qopts = std::move(qopts),
-         custom_dict_copy = std::move(custom_dict_copy), has_custom_dict]() mutable {
-          if (has_custom_dict) qopts.custom_dict = &custom_dict_copy;
-          else qopts.custom_dict = nullptr;
-          {
-            std::lock_guard<std::mutex> lk(hctx->mu);
-            if (hctx->cancelled) return;
-          }
-          {
-            if (!IsCurrentIndex(idx_str, entry_ptr)) {
-              hctx->error = "ERR index changed during query";
-            } else {
-              const auto& e = *entry_ptr;
-              std::shared_lock<std::shared_mutex> idx_lk(e.Mutex());
-              std::vector<KnnResult> vec_hits;
-              if (const auto* vi = e.vector_indices.Get(vec_field)) {
-                if (has_vec_filter) {
-                  std::string ferr;
-                  auto cands = EvaluateQuery(
-                      fpq.root, e.spec, e.doc_store, e.tag_indices,
-                      e.numeric_indices, e.text_indices, e.geo_indices,
-                      ferr, qopts, &e.geoshape_indices, &params,
-                      &e.vector_indices, &e.synonyms);
-                  if (!ferr.empty()) {
-                    hctx->error = ferr;
-                  } else {
-                    vec_hits = vi->KnnQueryFiltered(qvec.data(), knn_k, cands,
-                                                    ef_runtime, oversample);
-                  }
-                } else {
-                  vec_hits = KnnQueryUnfilteredLive(*vi, e.doc_store, qvec.data(), knn_k,
-                                                    ef_runtime, oversample);
-                }
-              }
-              std::vector<ScoredResult> text_hits;
-              if (hctx->error.empty()) {
-                std::string err;
-                text_hits = EvaluateQueryScored(
-                    tpq.root, e.spec, e.doc_store, e.tag_indices,
-                    e.numeric_indices, e.text_indices, e.geo_indices,
-                    err, qopts, &e.geoshape_indices, &params,
-                    &e.vector_indices, &e.synonyms);
-                if (!err.empty()) hctx->error = err;
-              }
-              if (hctx->error.empty() && qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
-                hctx->error = "ERR query timeout";
-              }
-              if (hctx->error.empty()) {
-                if (text_limit > 0 &&
-                    static_cast<long long>(text_hits.size()) > text_limit) {
-                  size_t tl = static_cast<size_t>(text_limit);
-                  std::partial_sort(text_hits.begin(),
-                                    text_hits.begin() + static_cast<ptrdiff_t>(tl),
-                                    text_hits.end(),
-                                    [](const ScoredResult& a, const ScoredResult& b) {
-                                      if (a.score != b.score) return a.score > b.score;
-                                      return a.doc_id < b.doc_id;
-                                    });
-                  text_hits.resize(tl);
-                }
-                size_t fuse_top_k = 0;
-                if (opts.has_limit && opts.limit_offset >= 0 && opts.limit_count >= 0) {
-                  uint64_t off_u = static_cast<uint64_t>(opts.limit_offset);
-                  uint64_t cnt_u = static_cast<uint64_t>(opts.limit_count);
-                  if (cnt_u > 0 && cnt_u <= std::numeric_limits<uint64_t>::max() - off_u) {
-                    fuse_top_k = static_cast<size_t>(off_u + cnt_u);
-                  }
-                }
-                size_t total_fused = 0;
-                auto fused = FuseHybridResults(text_hits, vec_hits, hcfg, fuse_top_k, &total_fused);
-                hctx->total_count = static_cast<long long>(total_fused);
-                if (!opts.has_limit || opts.limit_offset != 0 || opts.limit_count != 0) {
-                  if (opts.has_limit) {
-                    SliceByLimit(fused, opts.limit_offset, opts.limit_count);
-                  }
-                  hctx->rows.reserve(fused.size());
-                  for (auto& h : fused) {
-                    FetchedHybridRow row;
-                    row.hit = std::move(h);
-                    const auto* doc = e.doc_store.Get(row.hit.doc_id);
-                    if (doc) {
-                      row.has_payload = doc->has_payload;
-                      if (opts.withpayloads && doc->has_payload) row.payload = doc->payload;
-                      if (!opts.nocontent) {
-                        std::vector<std::string> keys;
-                        if (opts.has_return) {
-                          keys = opts.return_fields;
-                        } else {
-                          keys.reserve(doc->fields.size());
-                          for (const auto& [k, v] : doc->fields) keys.push_back(gemini_search::ToStdString(k));
-                          std::sort(keys.begin(), keys.end());
-                        }
-                        for (const auto& k : keys) {
-                          auto ait = opts.return_aliases.find(k);
-                          const std::string& out_k =
-                              (ait != opts.return_aliases.end()) ? ait->second : k;
-                          auto fit = doc->fields.find(k);
-                          row.fields.emplace_back(
-                              out_k, (fit != doc->fields.end()) ? gemini_search::ToStdString(fit->second) : "");
-                        }
-                      }
-                    }
-                    hctx->rows.push_back(std::move(row));
-                  }
-                }
-              }
-            }
-          }
-          s_hybrid_reg.Unblock(hctx, bc);
-        });
-    return VALKEYMODULE_OK;
-  }
-
-  gemini_search::ScopedQueryDeadline scoped_dl(qopts.deadline_ms);
-  std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
-  std::vector<KnnResult> vec_hits;
-  if (const auto* vidx = entry.vector_indices.Get(vec_field)) {
-    if (has_vec_filter) {
-      std::string ferr;
-      auto candidates = EvaluateQuery(
-          fpq.root, entry.spec, entry.doc_store, entry.tag_indices,
-          entry.numeric_indices, entry.text_indices, entry.geo_indices,
-          ferr, qopts, &entry.geoshape_indices, &params, &entry.vector_indices,
-          &entry.synonyms);
-      if (!ferr.empty()) return ReplyQueryError(ctx, ferr.c_str());
-      vec_hits = vidx->KnnQueryFiltered(qvec.data(), knn_k, candidates,
-                                        ef_runtime, oversample);
-    } else {
-      vec_hits = KnnQueryUnfilteredLive(*vidx, entry.doc_store, qvec.data(), knn_k,
-                                        ef_runtime, oversample);
-    }
-  }
-
-  // 2. Execute Text branch
-  auto text_hits = EvaluateQueryScored(
-      tpq.root, entry.spec, entry.doc_store, entry.tag_indices,
-      entry.numeric_indices, entry.text_indices, entry.geo_indices,
-      terr, qopts, &entry.geoshape_indices, &params, &entry.vector_indices,
-      &entry.synonyms);
-  if (!terr.empty()) return ReplyQueryError(ctx, terr.c_str());
-
-  if (text_limit > 0 && static_cast<long long>(text_hits.size()) > text_limit) {
-    size_t tl = static_cast<size_t>(text_limit);
-    std::partial_sort(text_hits.begin(),
-                      text_hits.begin() + static_cast<ptrdiff_t>(tl),
-                      text_hits.end(),
-                      [](const ScoredResult& a, const ScoredResult& b) {
-                        if (a.score != b.score) return a.score > b.score;
-                        return a.doc_id < b.doc_id;
-                      });
-    text_hits.resize(tl);
-  }
-
-  if (qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
-    return ReplyQueryError(ctx, "ERR query timeout");
-  }
-
-  // 3. Fuse results
-  size_t fuse_top_k = 0;
-  if (opts.has_limit && opts.limit_offset >= 0 && opts.limit_count >= 0) {
-    uint64_t off_u = static_cast<uint64_t>(opts.limit_offset);
-    uint64_t cnt_u = static_cast<uint64_t>(opts.limit_count);
-    if (cnt_u > 0 && cnt_u <= std::numeric_limits<uint64_t>::max() - off_u) {
-      fuse_top_k = static_cast<size_t>(off_u + cnt_u);
-    }
-  }
-  size_t total_fused = 0;
-  auto fused = FuseHybridResults(text_hits, vec_hits, hcfg, fuse_top_k, &total_fused);
-
-  // LIMIT 0 0 fast path
-  if (opts.has_limit && opts.limit_offset == 0 && opts.limit_count == 0) {
-    if (IsResp3Client(ctx)) {
-      ValkeyModule_ReplyWithMap(ctx, 3);
-      ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
-      ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(total_fused));
-      ValkeyModule_ReplyWithSimpleString(ctx, "results");
-      ValkeyModule_ReplyWithArray(ctx, 0);
-      ValkeyModule_ReplyWithSimpleString(ctx, "warning");
-      ValkeyModule_ReplyWithArray(ctx, 0);
-    } else {
-      ValkeyModule_ReplyWithArray(ctx, 1);
-      ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(total_fused));
-    }
-    return VALKEYMODULE_OK;
-  }
-
-  long long total_hits = static_cast<long long>(total_fused);
-  if (opts.has_limit) {
-    SliceByLimit(fused, opts.limit_offset, opts.limit_count);
-  }
-
-  // 4. Reply
-  std::unordered_set<std::string> empty_terms;
-  long returned = static_cast<long>(fused.size());
-  if (IsResp3Client(ctx)) {
-    ValkeyModule_ReplyWithMap(ctx, 3);
-    ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
-    ValkeyModule_ReplyWithLongLong(ctx, total_hits);
-    ValkeyModule_ReplyWithSimpleString(ctx, "results");
-    ValkeyModule_ReplyWithArray(ctx, returned);
-    for (const auto& h : fused) {
-      ReplyHybridHit(ctx, opts, h.doc_id, h.score, true);
-      const auto* doc = entry.doc_store.Get(h.doc_id);
-      if (opts.withpayloads) {
-        ValkeyModule_ReplyWithSimpleString(ctx, "payload");
-        if (doc && doc->has_payload) {
-          ValkeyModule_ReplyWithStringBuffer(ctx, doc->payload.data(), doc->payload.size());
-        } else {
-          ValkeyModule_ReplyWithNull(ctx);
-        }
-      }
-      if (!opts.nocontent) {
-        ValkeyModule_ReplyWithSimpleString(ctx, "extra_attributes");
-        if (opts.withscores && opts.explainscore) {
-          std::string score_str = HybridScoreString(h.score);
-          std::vector<std::string> keys;
-          if (opts.has_return) {
-            keys = opts.return_fields;
-          } else if (doc) {
-            keys.reserve(doc->fields.size());
-            for (const auto& [k, v] : doc->fields) keys.push_back(gemini_search::ToStdString(k));
-            std::sort(keys.begin(), keys.end());
-          }
-          std::string expl = ExplainHybridScore(hcfg, h);
-          ValkeyModule_ReplyWithMap(ctx, static_cast<long>(keys.size()) + 2);
-          ValkeyModule_ReplyWithCString(ctx, "__hybrid_score");
-          ValkeyModule_ReplyWithCString(ctx, score_str.c_str());
-          ValkeyModule_ReplyWithCString(ctx, "__score_explanation");
-          ValkeyModule_ReplyWithCString(ctx, expl.c_str());
-          for (const auto& k : keys) {
-            auto ait = opts.return_aliases.find(k);
-            const std::string& out_key =
-                (ait != opts.return_aliases.end()) ? ait->second : k;
-            ValkeyModule_ReplyWithStringBuffer(ctx, out_key.data(), out_key.size());
-            if (doc) {
-              auto fit = doc->fields.find(k);
-              if (fit != doc->fields.end()) {
-                ValkeyModule_ReplyWithStringBuffer(ctx, fit->second.data(), fit->second.size());
-              } else {
-                ValkeyModule_ReplyWithCString(ctx, "");
-              }
-            } else {
-              ValkeyModule_ReplyWithCString(ctx, "");
-            }
-          }
-        } else if (opts.withscores) {
-          std::string score_str = HybridScoreString(h.score);
-          ReplyWithDocFields(ctx, doc, opts, &score_str, empty_terms, "__hybrid_score",
-                             /*is_hybrid=*/true);
-        } else {
-          ReplyWithDocFields(ctx, doc, opts, nullptr, empty_terms);
-        }
-      }
-    }
-    ValkeyModule_ReplyWithSimpleString(ctx, "warning");
-    ValkeyModule_ReplyWithArray(ctx, 0);
-    return VALKEYMODULE_OK;
-  }
-  ValkeyModule_ReplyWithArray(ctx, 1 + returned * HybridRowWidth(opts));
-  ValkeyModule_ReplyWithLongLong(ctx, total_hits);
-
-  for (const auto& h : fused) {
-    ReplyHybridHit(ctx, opts, h.doc_id, h.score, false);
-    const auto* doc = entry.doc_store.Get(h.doc_id);
-    if (opts.withpayloads) {
-      if (doc && doc->has_payload) {
-        ValkeyModule_ReplyWithStringBuffer(ctx, doc->payload.data(), doc->payload.size());
-      } else {
-        ValkeyModule_ReplyWithNull(ctx);
-      }
-    }
-    if (!opts.nocontent) {
-      if (opts.withscores) {
-        std::string score_str = HybridScoreString(h.score);
-        if (opts.explainscore) {
-          SearchOptions tmp_opts = opts;
-          tmp_opts.explainscore = false;
-          // Emit custom hybrid score + explanation + fields
-          std::vector<std::string> keys;
-          if (opts.has_return) {
-            keys = opts.return_fields;
-          } else if (doc) {
-            keys.reserve(doc->fields.size());
-            for (const auto& [k, v] : doc->fields) keys.push_back(gemini_search::ToStdString(k));
-            std::sort(keys.begin(), keys.end());
-          }
-          std::string expl = ExplainHybridScore(hcfg, h);
-          ValkeyModule_ReplyWithArray(ctx, static_cast<long>(keys.size()) * 2 + 4);
-          ValkeyModule_ReplyWithCString(ctx, "__hybrid_score");
-          ValkeyModule_ReplyWithCString(ctx, score_str.c_str());
-          ValkeyModule_ReplyWithCString(ctx, "__score_explanation");
-          ValkeyModule_ReplyWithCString(ctx, expl.c_str());
-          for (const auto& k : keys) {
-            auto ait = opts.return_aliases.find(k);
-            const std::string& out_key =
-                (ait != opts.return_aliases.end()) ? ait->second : k;
-            ValkeyModule_ReplyWithStringBuffer(ctx, out_key.data(), out_key.size());
-            if (doc) {
-              auto fit = doc->fields.find(k);
-              if (fit != doc->fields.end()) {
-                ValkeyModule_ReplyWithStringBuffer(ctx, fit->second.data(), fit->second.size());
-              } else {
-                ValkeyModule_ReplyWithCString(ctx, "");
-              }
-            } else {
-              ValkeyModule_ReplyWithCString(ctx, "");
-            }
-          }
-        } else {
-          ReplyWithDocFields(ctx, doc, opts, &score_str, empty_terms, "__hybrid_score",
-                             /*is_hybrid=*/true);
-        }
-      } else {
-        ReplyWithDocFields(ctx, doc, opts, nullptr, empty_terms);
-      }
-    }
-  }
-  return VALKEYMODULE_OK;
+  const size_t threshold = GetAsyncMinDocs();
+  if (threshold > 0 && doc_count >= threshold) return SubmitHybrid(ctx, idx_str, entry_ptr, std::move(request));
+  return ReplyLocalHybrid(ctx, *entry_ptr, request);
 }
-

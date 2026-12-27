@@ -14,7 +14,7 @@ Verifies:
      used_memory via RedisModule_Alloc, and FT.SYNUPDATE / FT.ALIASADD /
      FT.ALIASUPDATE / FT.AGGREGATE WITHCURSOR honor maxmemory noeviction OOM.
   4. Async INKEYS pipelines drain every queued reply, including a request split across reads.
-  5. Sync and async FT.SEARCH and KNN replies preserve RESP2 and RESP3 field and score formats.
+  5. Sync and async FT.SEARCH, KNN and FT.HYBRID replies preserve RESP2 and RESP3 field and score formats.
 """
 
 import os
@@ -142,19 +142,33 @@ def test_async_inkeys_pipeline(search_so: str, workdir: str) -> None:
         stop_node(proc)
 
 
-def check_search_replies(client, admin, protocol, vector, payload, asynchronous):
-    def search(*args):
-        before = admin.info("GeminiSearch")["GeminiSearch_executor_submitted"]
-        try:
-            return client.execute_command("FT.SEARCH", "idx", *args)
-        finally:
-            delta = admin.info("GeminiSearch")["GeminiSearch_executor_submitted"] - before
-            assert delta == int(asynchronous), (protocol, args, "unexpected async submissions", delta)
+class CheckedReplies:
+    """Assert the actual execution path as well as the complete protocol reply."""
 
-    def expect(args, resp2, rows):
-        expected = resp2 if protocol == 2 else {b"total_results": resp2[0], b"results": rows, b"warning": []}
-        actual = search(*args)
-        assert actual == expected, (protocol, args, actual, expected)
+    def __init__(self, client, admin, protocol, asynchronous, command):
+        self.client = client
+        self.admin = admin
+        self.protocol = protocol
+        self.asynchronous = asynchronous
+        self.command = command
+
+    def run(self, *args, dispatched=True):
+        before = self.admin.info("GeminiSearch")["GeminiSearch_executor_submitted"]
+        try:
+            return self.client.execute_command(self.command, "idx", *args)
+        finally:
+            delta = self.admin.info("GeminiSearch")["GeminiSearch_executor_submitted"] - before
+            assert delta == int(self.asynchronous and dispatched), (self.command, args, "async submissions", delta)
+
+    def expect(self, args, resp2, rows):
+        expected = resp2 if self.protocol == 2 else {b"total_results": resp2[0], b"results": rows, b"warning": []}
+        actual = self.run(*args)
+        assert actual == expected, (self.command, self.protocol, args, actual, expected)
+
+
+def check_search_replies(client, admin, protocol, vector, payload, asynchronous):
+    replies = CheckedReplies(client, admin, protocol, asynchronous, "FT.SEARCH")
+    search, expect = replies.run, replies.expect
 
     def knn(query):
         return (f"({query})=>[KNN 2 @v $q AS dist]", "PARAMS", 2, "q", vector)
@@ -240,6 +254,60 @@ def check_search_replies(client, admin, protocol, vector, payload, asynchronous)
             raise AssertionError(f"Expected unknown sort field error for {flags}")
 
 
+def check_hybrid_replies(client, admin, protocol, vector, payload, asynchronous):
+    replies = CheckedReplies(client, admin, protocol, asynchronous, "FT.HYBRID")
+    expect = replies.expect
+
+    # TEXT_LIMIT breaks the equal text scores by id. Only d2 passes the vector filter.
+    text = ("SEARCH", "@note:shared", "SCORER", "DOCSCORE", "TEXT_LIMIT", 1)
+    vsim = ("VSIM", "@v", "$q", "KNN", 2, "FILTER", "@rank:[2 2]")
+    params = ("PARAMS", 2, "q", vector)
+    base = (*text, *vsim, *params)
+    rrf = (*base, "COMBINE", "RRF", "CONSTANT", 1, "TEXT_WEIGHT", 2, "VECTOR_WEIGHT", 1, "WITHSCORES")
+    expect((*rrf, "WITHPAYLOADS", "NOCONTENT"), [2, b"d1", b"1", payload, b"d2", b"0.5", None],
+           [{b"id": b"d1", b"score": 1.0, b"payload": payload}, {b"id": b"d2", b"score": 0.5, b"payload": None}])
+    for offset, count in ((0, 0), (1, 0), (2, 1), (2**63 - 1, 2**63 - 1)):
+        expect((*rrf, "LIMIT", offset, count), [2], [])
+    explanation = b"RRF(k=1.000000,text_rank=0,vec_rank=1)"
+    expect((*rrf, "EXPLAINSCORE", "LIMIT", 1, 1, "RETURN", 4, "title", "AS", "t", "absent"),
+           [2, b"d2", [b"__hybrid_score", b"0.5", b"__score_explanation", explanation, b"t", b"two", b"absent", b""]],
+           [{b"id": b"d2", b"score": 0.5, b"extra_attributes": {b"__hybrid_score": b"0.5",
+             b"__score_explanation": explanation, b"t": b"two", b"absent": b""}}])
+    # The direct non-explained reply suppresses an alias that shadows the score.
+    # The fetched reply preserves the second pair (last value wins in a RESP3 map).
+    fields = [b"__hybrid_score", b"1"]
+    if asynchronous:
+        fields += [b"__hybrid_score", b"one"]
+    expect((*rrf, "RETURN", 3, "title", "AS", "__hybrid_score", "LIMIT", 0, 1),
+           [2, b"d1", fields], [{b"id": b"d1", b"score": 1.0, b"extra_attributes": dict(zip(fields[::2], fields[1::2]))}])
+    # When both branches match the same document it counts only once.
+    expect((*text, "VSIM", "v", "$q", "KNN", 1, "OVERSAMPLE", 1024, *params, "NOCONTENT"),
+           [1, b"d1"], [{b"id": b"d1"}])
+    for alpha, first in ((0, b"d2"), (1, b"d1")):
+        expect((*base, "COMBINE", "LINEAR", "ALPHA", alpha, "LIMIT", 0, 1, "NOCONTENT"),
+               [2, first], [{b"id": first}])
+    expect(("SEARCH", "absent", "VSIM", "v", "$q", "FILTER", "@rank:[3 4]", *params), [0], [])
+
+    errors = [
+        ((*base, "RETURN", 3, "title", "AS"), "not enough RETURN fields", False),
+        ((*base, "DIALECT", 5), "DIALECT must be an integer between 1 and 4", False),
+        ((*base, "SCORER", "DISMAX"), "unknown FT.HYBRID option", False),
+        ((*text, *vsim, "OVERSAMPLE", 1025, *params), "OVERSAMPLE must be a positive integer (<= 1024)", False),
+        ((*base, "COMBINE", "LINEAR", "ALPHA", "1.01"), "ALPHA must be in [0, 1]", False),
+        ((*base, "COMBINE", "RRF", "CONSTANT", 0), "CONSTANT must be a positive number", False),
+        ((*base, "LIMIT", -1, 1), "LIMIT offset and count must be non-negative integers", False),
+        ((*text, *vsim, "PARAMS", 2, "q", b"x"), "query vector dimension mismatch", False),
+        ((*text, "VSIM", "@v", "$q", "FILTER", "@title:[1 2]", *params), "field is not a NUMERIC field", True),
+    ]
+    for args, message, dispatched in errors:
+        try:
+            replies.run(*args, dispatched=dispatched)
+        except redis.ResponseError as exc:
+            assert str(exc) == message, (protocol, args, exc)
+        else:
+            raise AssertionError(f"Missing hybrid error for {args}")
+
+
 def test_search_replies(search_so: str, workdir: str) -> None:
     port = find_free_port()
     proc = start_redis(port, search_so, os.path.join(workdir, "replies"), ["--save", ""])
@@ -260,9 +328,10 @@ def test_search_replies(search_so: str, workdir: str) -> None:
                     for protocol in (2, 3):
                         with node_client(host="127.0.0.1", port=port, protocol=protocol, socket_timeout=5) as client:
                             check_search_replies(client, admin, protocol, vector, payload, asynchronous)
+                            check_hybrid_replies(client, admin, protocol, vector, payload, asynchronous)
             finally:
                 admin.execute_command("FT.CONFIG", "SET", "ASYNC_MIN_DOCS", saved)
-        print("  PASS: sync and async FT.SEARCH and KNN replies (RESP2 and RESP3)")
+        print("  PASS: sync and async FT.SEARCH, KNN and FT.HYBRID replies (RESP2 and RESP3)")
     finally:
         stop_node(proc)
 
