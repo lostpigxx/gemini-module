@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Valkey test server readiness
+
+- Close self-connected loopback sockets before probing standalone and replication test servers. Keep
+  the startup deadlines, process identity checks and strict INFO validation.
+
 ### JSON array commands
 
 - Share validation and deepest-first edits across JSON array writes. Preserve one reply per path match and one write

@@ -1,3 +1,17 @@
+# The child may not have bound its port yet. Linux can assign the same
+# loopback endpoint to the client and connect it to itself. Discard that
+# socket before writing INFO. The caller keeps its original startup deadline.
+proc ConnectForProbe {port} {
+  set host 127.0.0.1
+  if {[catch {redis_connect $host $port} fd]} { return {} }
+  set source [fconfigure $fd -sockname]
+  if {[lindex $source 0] eq $host && [lindex $source 2] == $port} {
+    close $fd
+    return {}
+  }
+  return [list $fd $source]
+}
+
 proc redis_send_raw {fd args} {
   set cmd "*[llength $args]\r\n"
   foreach arg $args {
