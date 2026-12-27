@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Search failover checks during slot migration
+
+- Require all three nodes to agree on slot ownership and Search roles before the migration test issues FT.DROPINDEX DD.
+  The former primary must also follow the promoted node and catch up within the existing takeover deadline.
+
 ### RateLimit cost options
 
 - Share COST and NOW parsing between RL.ACQUIRE and RL.PEEK. Preserve their distinct LEASE handling, error

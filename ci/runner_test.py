@@ -128,6 +128,39 @@ class RunnerTest(unittest.TestCase):
             with queries:
                 pass
 
+    def test_takeover_requires_matching_slot_replica_and_ddl_views(self):
+        def client(moved=True, upstream="B2", search_role=b"replica", offset=42, replid="id", link="up"):
+            a_slots = "8192-13361 13363-16383" if moved else "8192-16383"
+            b2_slots = "0-8191 13362" if moved else "0-8191"
+            nodes = (
+                f"A ip master - 0 0 1 connected {a_slots}\n"
+                f"B ip myself,slave {upstream} 0 0 4 connected\n"
+                f"B2 ip master - 0 0 4 connected {b2_slots}\n"
+            )
+            roles = {b"A": b"master", b"B": search_role, b"B2": b"master"}
+            search = [[b"node_id", key, b"role", role] for key, role in roles.items()]
+            replies = {("CLUSTER", "NODES"): nodes.encode(), ("FT._DEBUG", "CLUSTER"): [b"nodes", search]}
+            c = Mock()
+            c.execute_command.side_effect = lambda *cmd: replies[cmd]
+            c.info.return_value = dict(master_link_status=link, master_replid=replid,
+                                       master_repl_offset=42, slave_repl_offset=offset)
+            return c
+
+        for observer, stale in (("B", dict(moved=False)), ("A", dict(upstream="A")),
+                                ("B2", dict(search_role=b"master")), ("B", dict(offset=41)),
+                                ("B", dict(replid="old")), ("B", dict(link="down"))):
+            clients = {"A": client(), "B": client(), "B2": client()}
+            clients[observer] = client(**stale)
+            with self.subTest(observer=observer, **stale):
+                with self.assertRaisesRegex(AssertionError, "DDL takeover incomplete"):
+                    asm.wait_ddl_takeover(clients, 13362, "B", "B2", deadline=0)
+                # Only a fraction of a polling interval remains on the original takeover clock.
+                with patch.object(asm, "time") as clock:
+                    clock.monotonic.side_effect = [0, 1]
+                    clock.sleep.side_effect = lambda delay: clients.update({observer: client()})
+                    asm.wait_ddl_takeover(clients, 13362, "B", "B2", deadline=0.01)
+                    clock.sleep.assert_called_once_with(0.01)
+
     def test_crdt_checks_each_writer_and_propagates_exceptions(self):
         for outcome, reason in ((0, "No successful writes"), (RuntimeError("injected"), "injected")):
             stop, results = threading.Event(), {"dc1-0": 100}
