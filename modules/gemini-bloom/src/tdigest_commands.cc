@@ -2,6 +2,7 @@
 #include "tdigest_rdb.h"
 #include "tdigest_sketch.h"
 #include "gemini_alloc.h"
+#include "sketch_merge.h"
 #include "bloom_mem_guard.h"
 
 #include <algorithm>
@@ -11,41 +12,7 @@
 #include <strings.h>
 #include <string_view>
 
-namespace {
-template <typename T, size_t InlineCap = 32>
-class SmallBuf {
-public:
-  SmallBuf() = default;
-  ~SmallBuf() {
-    if (heap_) RMFree(heap_);
-  }
-  SmallBuf(const SmallBuf&) = delete;
-  SmallBuf& operator=(const SmallBuf&) = delete;
-
-  bool Init(size_t n) {
-    size_ = n;
-    if (n <= InlineCap) {
-      ptr_ = stack_;
-      return true;
-    }
-    if (n > SIZE_MAX / sizeof(T)) return false;
-    heap_ = static_cast<T*>(RMAlloc(n * sizeof(T)));
-    if (!heap_) return false;
-    ptr_ = heap_;
-    return true;
-  }
-
-  T* data() { return ptr_; }
-  size_t size() const { return size_; }
-  T& operator[](size_t i) { return ptr_[i]; }
-
-private:
-  T stack_[InlineCap];
-  T* heap_ = nullptr;
-  T* ptr_ = stack_;
-  size_t size_ = 0;
-};
-}  // namespace
+using gemini_bloom::SmallBuf;
 
 // --- Helpers ---
 
@@ -443,136 +410,102 @@ static int CmdReset(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 }
 
 // --- TDIGEST.MERGE ---
-static int CmdMerge(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  // Handle getkeys-api requests first: ctx->client is NULL during key-position
-  // queries (including Valkey 9 command prefetching), so Reply/WrongArity APIs
-  // must never be called before checking IsKeysPositionRequest.
-  if (ValkeyModule_IsKeysPositionRequest(ctx)) {
-    if (argc < 4) return VALKEYMODULE_OK;
-    long long numKeys = 0;
-    if (ValkeyModule_StringToLongLong(argv[2], &numKeys) != VALKEYMODULE_OK ||
-        numKeys <= 0 || numKeys > argc - 3) {
-      return VALKEYMODULE_OK;
-    }
-    ValkeyModule_KeyAtPos(ctx, 1);
-    for (long long i = 0; i < numKeys; i++) {
-      ValkeyModule_KeyAtPos(ctx, 3 + static_cast<int>(i));
-    }
-    return VALKEYMODULE_OK;
-  }
+struct MergeOptions {
+  bool replace = false;
+  std::optional<double> compression;
+};
 
-  if (argc < 4) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  long long numKeys;
-  if (ValkeyModule_StringToLongLong(argv[2], &numKeys) != VALKEYMODULE_OK || numKeys <= 0) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR invalid numKeys");
-  }
-
-  int sourcesStart = 3;
-  if (numKeys > argc - sourcesStart) return ValkeyModule_WrongArity(ctx);
-  int cursor = sourcesStart + static_cast<int>(numKeys);
-
-  bool override = false;
-  bool haveCompression = false;
-  double explicitCompression = kTdigestDefaultCompression;
-
-  while (cursor < argc) {
+static bool ParseMergeOptions(ValkeyModuleCtx* ctx, std::span<ValkeyModuleString*> options, MergeOptions& out) {
+  while (!options.empty()) {
     size_t len;
-    const char* opt = ValkeyModule_StringPtrLen(argv[cursor], &len);
+    const char* opt = ValkeyModule_StringPtrLen(options.front(), &len);
+    options = options.subspan(1);
     if (MatchArg({opt, len}, "OVERRIDE")) {
-      override = true;
-      cursor++;
+      out.replace = true;
     } else if (MatchArg({opt, len}, "COMPRESSION")) {
-      if (cursor + 1 >= argc) return ValkeyModule_WrongArity(ctx);
-      if (ValkeyModule_StringToDouble(argv[cursor + 1], &explicitCompression) != VALKEYMODULE_OK) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid compression");
+      if (options.empty()) {
+        ValkeyModule_WrongArity(ctx);
+        return false;
       }
-      haveCompression = true;
-      cursor += 2;
+      double compression;
+      if (ValkeyModule_StringToDouble(options.front(), &compression) != VALKEYMODULE_OK) {
+        ValkeyModule_ReplyWithError(ctx, "ERR invalid compression");
+        return false;
+      }
+      out.compression = compression;
+      options = options.subspan(1);
     } else {
-      return ValkeyModule_ReplyWithError(ctx, "ERR unrecognized option");
+      ValkeyModule_ReplyWithError(ctx, "ERR unrecognized option");
+      return false;
     }
   }
+  return true;
+}
 
-  SmallBuf<const TdigestSketch*> sources;
-  if (!sources.Init(static_cast<size_t>(numKeys))) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
-  }
-  double maxSourceCompression = 0.0;
-  for (long long i = 0; i < numKeys; i++) {
-    auto* srcKey = static_cast<ValkeyModuleKey*>(
-      ValkeyModule_OpenKey(ctx, argv[sourcesStart + i], VALKEYMODULE_READ));
-    if (ValkeyModule_KeyType(srcKey) == VALKEYMODULE_KEYTYPE_EMPTY) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
-    }
-    auto* src = GetSketch(srcKey);
-    if (!src) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-    sources[static_cast<size_t>(i)] = src;
-    maxSourceCompression = std::max(maxSourceCompression, src->Compression());
-  }
+using DigestSources = std::span<const TdigestSketch* const>;
 
-  auto* destKey = static_cast<ValkeyModuleKey*>(
-    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
-  bool destExists = ValkeyModule_KeyType(destKey) != VALKEYMODULE_KEYTYPE_EMPTY;
-
-  if (!destExists) {
-    double compression = haveCompression ? explicitCompression : maxSourceCompression;
-    if (!std::isfinite(compression) || compression < kTdigestMinCompression ||
-        compression > kTdigestMaxCompression) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR invalid compression");
-    }
-    CreationBudget budget(ctx);
-    auto maybeSketch = budget.Create([&]() -> std::optional<TdigestSketch> {
-      auto s = TdigestSketch::Create(compression);
-      if (!s) return std::nullopt;
-      if (!s->Merge({sources.data(), static_cast<size_t>(numKeys)})) return std::nullopt;
-      return s;
-    });
-    if (budget.Rejected()) return VALKEYMODULE_OK;
-    if (!maybeSketch) return ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
-    if (!SetKeyValue(ctx, destKey, std::move(maybeSketch))) return VALKEYMODULE_OK;
-  } else if (override) {
-    auto* dest = GetSketch(destKey);
-    if (!dest) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-    double compression = haveCompression ? explicitCompression : maxSourceCompression;
-    if (!std::isfinite(compression) || compression < kTdigestMinCompression ||
-        compression > kTdigestMaxCompression) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR invalid compression");
-    }
-    // Build into a fresh sketch under CreationBudget so self-aliasing (dest
-    // also listed in sources) and OOM failures leave dest completely untouched.
-    CreationBudget budget(ctx);
-    auto maybeFresh = budget.Create([&]() -> std::optional<TdigestSketch> {
-      auto s = TdigestSketch::Create(compression);
-      if (!s) return std::nullopt;
-      if (!s->Merge({sources.data(), static_cast<size_t>(numKeys)})) return std::nullopt;
-      return s;
-    });
-    if (budget.Rejected()) return VALKEYMODULE_OK;
-    if (!maybeFresh) return ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
-    *dest = std::move(*maybeFresh);
+// New and OVERRIDE both build a fresh sketch. Keep an aliased source live
+// until the budgeted merge succeeds. Each failure sends its own reply.
+static bool ReplaceDigest(ValkeyModuleCtx* ctx, ValkeyModuleKey* key, TdigestSketch* dest, DigestSources sources,
+                          const MergeOptions& options) {
+  double compression = 0;
+  if (options.compression) {
+    compression = *options.compression;
   } else {
-    auto* dest = GetSketch(destKey);
-    if (!dest) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-    double savedCompression = dest->Compression();
-    if (haveCompression && !dest->SetCompression(explicitCompression)) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR invalid compression");
-    }
-    CreationBudget budget(ctx);
-    bool merged = budget.Create([&] {
-      return dest->Merge({sources.data(), static_cast<size_t>(numKeys)});
-    });
-    if (budget.Rejected()) {
-      (void)dest->SetCompression(savedCompression);
-      return VALKEYMODULE_OK;
-    }
-    if (!merged) {
-      (void)dest->SetCompression(savedCompression);
-      return ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
-    }
+    for (const auto* src : sources) compression = std::max(compression, src->Compression());
   }
+  if (!std::isfinite(compression) || compression < kTdigestMinCompression || compression > kTdigestMaxCompression) {
+    ValkeyModule_ReplyWithError(ctx, "ERR invalid compression");
+    return false;
+  }
+  CreationBudget budget(ctx);
+  auto fresh = budget.Create([&]() -> std::optional<TdigestSketch> {
+    auto sketch = TdigestSketch::Create(compression);
+    if (!sketch || !sketch->Merge(sources)) return std::nullopt;
+    return sketch;
+  });
+  if (budget.Rejected()) return false;
+  if (!dest) return SetKeyValue(ctx, key, std::move(fresh)) != nullptr;
+  if (!fresh) {
+    ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
+    return false;
+  }
+  *dest = std::move(*fresh);
+  return true;
+}
 
+static bool MergeIntoDigest(ValkeyModuleCtx* ctx, TdigestSketch& dest, DigestSources sources,
+                            const MergeOptions& options) {
+  const double saved = dest.Compression();
+  if (options.compression && !dest.SetCompression(*options.compression)) {
+    ValkeyModule_ReplyWithError(ctx, "ERR invalid compression");
+    return false;
+  }
+  CreationBudget budget(ctx);
+  const bool merged = budget.Create([&] { return dest.Merge(sources); });
+  if (merged && !budget.Rejected()) return true;
+  (void)dest.SetCompression(saved);
+  if (!budget.Rejected()) ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
+  return false;
+}
+
+static int CmdMerge(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  auto args = gemini_bloom::ParseMergeArguments(ctx, argv, argc);
+  if (!args) return VALKEYMODULE_OK;
+  MergeOptions options;
+  if (!ParseMergeOptions(ctx, args->options, options)) return VALKEYMODULE_OK;
+  SmallBuf<const TdigestSketch*> sources;
+  if (!gemini_bloom::ReadMergeSources(ctx, *args, GetSketch, sources)) return VALKEYMODULE_OK;
+
+  auto* key = ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE);
+  TdigestSketch* dest = nullptr;
+  if (ValkeyModule_KeyType(key) != VALKEYMODULE_KEYTYPE_EMPTY) {
+    dest = GetSketch(key);
+    if (!dest) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
+  }
+  const bool ok = !dest || options.replace ? ReplaceDigest(ctx, key, dest, sources.Values(), options)
+                                           : MergeIntoDigest(ctx, *dest, sources.Values(), options);
+  if (!ok) return VALKEYMODULE_OK;
   ValkeyModule_ReplicateVerbatim(ctx);
   return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }

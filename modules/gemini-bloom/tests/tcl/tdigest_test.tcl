@@ -489,6 +489,27 @@ test_assert "TDIGEST.ADD rejects NaN atomically without partial writes" {
   if {abs($lo - 100.0) > 0.0001} { error "expected atomic rejection (min=100), got $lo" }
 }
 
+test_assert "TDIGEST.MERGE separates option names used as keys and commits only on success" {
+  r DEL td_edge_d OVERRIDE COMPRESSION
+  r TDIGEST.CREATE OVERRIDE COMPRESSION 200
+  r TDIGEST.CREATE COMPRESSION COMPRESSION 300
+  r TDIGEST.ADD OVERRIDE 7
+  r TDIGEST.ADD COMPRESSION 9
+  set args [list TDIGEST.MERGE td_edge_d 2 OVERRIDE COMPRESSION]
+  if {[r COMMAND GETKEYS {*}$args] ne "td_edge_d OVERRIDE COMPRESSION"} { error "bad key positions" }
+  r {*}$args
+  if {[r TDIGEST.MIN td_edge_d] != 7 || [r TDIGEST.MAX td_edge_d] != 9} { error "wrong sources" }
+  if {[lindex [r TDIGEST.INFO td_edge_d] 1] != 300} { error "wrong inherited compression" }
+  r TDIGEST.MERGE td_edge_d 33 {*}[lrepeat 33 OVERRIDE] OVERRIDE COMPRESSION 123
+  if {[r TDIGEST.MAX td_edge_d] != 7 || [lindex [r TDIGEST.INFO td_edge_d] 1] != 123} { error "wrong override" }
+  set before [r DUMP td_edge_d]
+  foreach tail {{0 OVERRIDE} {2 OVERRIDE} {1 OVERRIDE COMPRESSION} {1 OVERRIDE OVERRIDE COMPRESSION -1}} {
+    if {![catch {r TDIGEST.MERGE td_edge_d {*}$tail}]} { error "accepted $tail" }
+    if {[r DUMP td_edge_d] ne $before} { error "failed merge modified destination" }
+  }
+  r DEL td_edge_d OVERRIDE COMPRESSION
+}
+
 test_assert "TDIGEST.MERGE Redis 7 COMMAND GETKEYS returns dest and sources" {
   set keys [r COMMAND GETKEYS TDIGEST.MERGE dst 2 s1 s2 COMPRESSION 200 OVERRIDE]
   if {$keys ne "dst s1 s2"} { error "expected 'dst s1 s2', got '$keys'" }

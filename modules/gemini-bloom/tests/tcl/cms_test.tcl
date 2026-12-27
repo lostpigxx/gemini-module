@@ -478,6 +478,29 @@ test_assert "CMS.INCRBY multi-item overflow rolls back atomically" {
   if {$q1 != 10} { error "expected atomic rollback to 10, got $q1" }
 }
 
+test_assert "CMS.MERGE uses the declared key count at the inline buffer boundary" {
+  r DEL cms_edge_d cms_edge_s
+  r CMS.INITBYDIM cms_edge_d 8 2
+  r CMS.INITBYDIM cms_edge_s 8 2
+  r CMS.INCRBY cms_edge_s x 2
+  foreach n {1 32 33} {
+    set keys [lrepeat $n cms_edge_s]
+    set args [list CMS.MERGE cms_edge_d $n {*}$keys WEIGHTS {*}[lrepeat $n 0.5]]
+    if {[r COMMAND GETKEYS {*}$args] ne [linsert $keys 0 cms_edge_d]} { error "bad key positions for $n" }
+    r {*}$args
+    if {[r CMS.QUERY cms_edge_d x] != $n} { error "lost contributions for $n" }
+  }
+  foreach weights {{0.75 0.25} {0.25 0.75}} {
+    r CMS.MERGE cms_edge_d 2 cms_edge_s cms_edge_s WEIGHTS {*}$weights
+    if {[r CMS.QUERY cms_edge_d x] != 2} { error "order-dependent fractional weights" }
+  }
+  set before [r DUMP cms_edge_d]
+  foreach tail {{0 cms_edge_s} {2 cms_edge_s} {1 cms_edge_s WEIGHTS} {2 cms_edge_s absent}} {
+    if {![catch {r CMS.MERGE cms_edge_d {*}$tail}]} { error "accepted $tail" }
+    if {[r DUMP cms_edge_d] ne $before} { error "failed merge modified destination" }
+  }
+}
+
 test_assert "CMS.MERGE Redis 7 COMMAND GETKEYS returns dest and sources" {
   set keys [r COMMAND GETKEYS CMS.MERGE dst 2 s1 s2 WEIGHTS 1 2]
   if {$keys ne "dst s1 s2"} { error "expected 'dst s1 s2', got '$keys'" }
