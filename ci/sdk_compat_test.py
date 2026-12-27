@@ -162,6 +162,67 @@ def test_bloom_sdk(r: redis.Redis) -> None:
     assert int(info_get(td_info, "compression", "Compression")) == 100
 
 
+def test_tdigest_reads(raw: redis.Redis, protocol: int) -> None:
+    # Use the raw client so redis-py command callbacks cannot hide a reply type change.
+    run = raw.execute_command
+    empty, pending, merged = "sdk:td:empty", "sdk:td:pending", "sdk:td:merged"
+    run("TDIGEST.CREATE", empty)
+    run("TDIGEST.CREATE", pending)
+    run("TDIGEST.ADD", pending, 30, 10, 20)
+    run("TDIGEST.MERGE", merged, 1, pending)
+    raw.set("sdk:td:string", "not a sketch")
+
+    cases = (
+        ("QUANTILE", [0, 0.5, 1], [10, 20, 30], "invalid quantile"),
+        ("CDF", ["-inf", 20, "+inf"], [0, 0.5, 1], "invalid value"),
+        ("RANK", ["-inf", 10, "+inf"], [-1, 0, 3], "invalid value"),
+        ("REVRANK", ["-inf", 10, "+inf"], [3, 2, -1], "invalid value"),
+        ("BYRANK", [0, 2, 3], [10, 30, math.inf], "invalid rank"),
+        ("BYREVRANK", [0, 2, 3], [30, 10, -math.inf], "invalid rank"),
+    )
+
+    def reject(message, *args):
+        try:
+            run(*args)
+        except redis.ResponseError as exc:
+            assert str(exc).startswith(message), (args, exc)
+        else:
+            raise AssertionError(f"Expected {message} for {args}")
+
+    for key, buffered in ((empty, 0), (pending, 3), (merged, 0)):
+        info = run("TDIGEST.INFO", key)
+        fields = info if protocol == 3 else dict(zip(info[::2], info[1::2]))
+        assert fields[b"Unmerged nodes"] == buffered, fields
+        before = raw.dump(key)
+        for op, inputs, expected, message in cases:
+            command = "TDIGEST." + op
+            integer = op in ("RANK", "REVRANK")
+            wire_type = int if integer else (float if protocol == 3 else bytes)
+            # Exercise both the inline buffer and its first heap-backed size.
+            for count in (32, 33):
+                args = (inputs * 11)[:count]
+                result = run(command, key, *args)
+                assert type(result) is list and len(result) == count, (command, key, result)
+                for i, item in enumerate(result):
+                    assert type(item) is wire_type, (protocol, command, key, item)
+                    if key == empty:
+                        assert (item == -2 if integer else math.isnan(float(item))), (command, item)
+                    else:
+                        assert float(item) == expected[i % len(expected)], (command, key, i, item)
+            reject(message, command, key, *(inputs * 11), "nan")
+        assert raw.dump(key) == before, f"Queries changed {key}"
+
+    for op, _, _, _ in cases:
+        command = "TDIGEST." + op
+        reject("wrong number of arguments", command, "sdk:td:missing")
+        reject("key does not exist", command, "sdk:td:missing", "bad")
+        reject("WRONGTYPE", command, "sdk:td:string", "bad")
+    reject("T-Digest: quantile should be in [0,1]", "TDIGEST.QUANTILE", pending, 0, "inf", "bad")
+    for op in ("TDIGEST.BYRANK", "TDIGEST.BYREVRANK"):
+        reject("invalid rank", op, pending, 1, "0.5")
+        reject("T-Digest: rank needs to be non negative", op, pending, 0, -1, "bad")
+
+
 def as_json_val(v):
     if isinstance(v, (str, bytes)):
         return json.loads(v)
@@ -698,6 +759,7 @@ def run_protocol(port: int, protocol: int) -> None:
     try:
         r.flushdb()
         test_bloom_sdk(r)
+        test_tdigest_reads(r_raw, protocol)
         print(f"  PASS: gemini-bloom SDK (BF/CF/CMS/TopK/T-Digest) [RESP{protocol}]")
         test_json_sdk(r)
         print(f"  PASS: gemini-json SDK (JSON.*) [RESP{protocol}]")
