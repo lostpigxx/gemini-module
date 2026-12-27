@@ -3177,9 +3177,9 @@ test_assert "FT.DROPINDEX DD deletes underlying indexed keys" {
 }
 
 # Compare document IDs for default field replies and scored, content-free replies.
-proc assert_filter_hits {index options expected} {
+proc assert_filter_hits {index options expected {query *}} {
   foreach mode {{} {WITHSCORES NOCONTENT}} {
-    set hits [r FT.SEARCH $index "*" {*}$options {*}$mode]
+    set hits [r FT.SEARCH $index $query {*}$options {*}$mode]
     set ids {}
     foreach {id value} [lrange $hits 1 end] {
       if {[llength $mode] && ![string is double -strict $value]} {
@@ -3188,8 +3188,30 @@ proc assert_filter_hits {index options expected} {
       lappend ids $id
     }
     if {[lindex $hits 0] != [llength $expected] || [lsort $ids] ne $expected} {
-      error "$options $mode expected $expected, got $hits"
+      error "$query $options $mode expected $expected, got $hits"
     }
+  }
+}
+
+test_assert "English stem expansion respects field and query options after reindexing" {
+  r FT.CREATE p101stem ON HASH PREFIX 1 p101: SCHEMA body TEXT exact TEXT NOSTEM
+  set saved [lindex [r FT.CONFIG GET ASYNC_MIN_DOCS] 0 1]
+  try {
+    r HSET p101:2 body "quick gener sky" exact "quick gener sky"
+    foreach threshold {0 1} {
+      r FT.CONFIG SET ASYNC_MIN_DOCS $threshold
+      r HSET p101:1 body "quickly generous skies" exact "quickly generous skies"
+      foreach query {@body:quick @body:quickly @body:gener @body:sky} {
+        assert_filter_hits p101stem {} {p101:1 p101:2} $query
+      }
+      assert_filter_hits p101stem VERBATIM p101:1 @body:quickly
+      assert_filter_hits p101stem {} p101:2 @exact:quick
+      r HSET p101:1 body "unrelated"
+      assert_filter_hits p101stem {} p101:2 @body:quickly
+    }
+  } finally {
+    r FT.CONFIG SET ASYNC_MIN_DOCS $saved
+    r FT.DROPINDEX p101stem DD
   }
 }
 
