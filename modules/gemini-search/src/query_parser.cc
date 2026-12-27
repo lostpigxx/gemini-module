@@ -1290,95 +1290,119 @@ std::vector<ScoredResult> EvaluateQueryScored(
   return ScoredEvaluator{evaluator}.Evaluate(node);
 }
 
-std::vector<LocalFieldBm25Stats> CollectQueryTermStats(
-    const QueryNode& node, const IndexSpec& spec, const TextFieldIndices& text_indices,
-    const QueryOptions& qopts, const SynonymMap* synonyms) {
-  std::unordered_map<std::string, std::unordered_set<std::string>> field_terms;
-  std::unordered_set<std::string> infield_set(qopts.infields.begin(), qopts.infields.end());
+namespace {
+template <class Fn>
+void VisitTextMatches(const QueryNode& node, const Fn& visit) {
+  if (node.type == QueryNode::Type::kTextMatch) {
+    visit(node);
+    return;
+  }
+  for (const auto& child : node.children) VisitTextMatches(child, visit);
+}
 
-  auto CollectField = [&](const FieldSpec& fspec, const QueryNode& qn) {
-    const auto* idx = text_indices.Get(fspec.name);
-    auto& tset = field_terms[fspec.name];
-    if (!idx) return;
-    if (qn.is_phrase) {
-      for (const auto& t : qn.text_terms) tset.insert(t);
-      return;
-    }
-    TextTermModifier default_mod;
-    for (size_t i = 0; i < qn.text_terms.size(); i++) {
-      const auto& term = qn.text_terms[i];
-      const auto& mod = (i < qn.text_term_mods.size()) ? qn.text_term_mods[i] : default_mod;
-      if (mod.is_infix) {
-        for (const auto& t : idx->ExpandInfixTerms(term, qopts.max_expansions)) tset.insert(t);
-      } else if (mod.is_suffix) {
-        for (const auto& t : idx->ExpandSuffixTerms(term, qopts.max_expansions)) tset.insert(t);
-      } else if (mod.is_prefix) {
-        for (const auto& t : idx->ExpandPrefixTerms(term, qopts.max_expansions)) tset.insert(t);
-      } else if (mod.fuzzy_dist > 0) {
-        for (const auto& t : idx->ExpandFuzzyTerms(term, mod.fuzzy_dist, qopts.max_expansions)) {
-          tset.insert(t);
-        }
-      } else {
-        auto ExpandOne = [&](const std::string& t) {
-          if (qopts.stem && !fspec.nostem && IsSupportedStemLanguage(qopts.language)) {
-            for (const auto& et : idx->ExpandStemTerms(t, qopts.language, qopts.min_stem_len)) {
-              tset.insert(et);
-            }
-          } else {
-            tset.insert(t);
-          }
-        };
-        ExpandOne(term);
-        if (synonyms && qopts.stem) {
-          for (const auto& syn : synonyms->Expand(term)) ExpandOne(syn);
-        }
-        if (!fspec.phonetic.empty() && qopts.stem) {
-          for (const auto& pt : idx->ExpandPhoneticTerms(term)) tset.insert(pt);
-        }
-      }
-    }
+struct DfsTerms {
+  using Terms = std::unordered_map<std::string, uint64_t>;
+
+  struct FieldTerms {
+    const TextIndex* index = nullptr;  // Borrowed for this DFS pass.
+    Terms terms;
   };
 
-  auto Walk = [&](auto& self, const QueryNode& cur) -> void {
-    if (cur.type == QueryNode::Type::kTextMatch) {
-      if (!cur.field_name.empty()) {
-        const auto* fspec = spec.FindField(cur.field_name);
-        if (fspec && fspec->type == FieldType::kText) {
-          CollectField(*fspec, cur);
-        }
-      } else {
-        for (const auto& f : spec.fields) {
-          if (f.type != FieldType::kText) continue;
-          if (!infield_set.empty() && infield_set.find(f.name) == infield_set.end()) continue;
-          CollectField(f, cur);
-        }
-      }
+  TextCandidates text;
+  const SynonymMap* synonyms;
+  std::unordered_map<std::string, FieldTerms> fields;
+
+  DfsTerms(const IndexSpec& spec, const TextFieldIndices& indices, const QueryOptions& opts, const SynonymMap* syn)
+      : text{spec, indices, opts}, synonyms(syn) {}
+
+  void CollectText(const QueryNode& node) {
+    if (!node.field_name.empty()) {
+      const auto* field = text.spec.FindField(node.field_name);
+      if (field && field->type == FieldType::kText) CollectField(*field, node);
       return;
     }
-    for (const auto& ch : cur.children) self(self, ch);
-  };
+    for (const auto& field : text.spec.fields) {
+      if (text.Selected(field)) CollectField(field, node);
+    }
+  }
 
-  Walk(Walk, node);
+  void CollectField(const FieldSpec& field, const QueryNode& node) {
+    // Unlike candidate lookup, DFS must report even an empty shard for a referenced field.
+    auto [it, inserted] = fields.try_emplace(field.name);
+    auto& [index, terms] = it->second;
+    if (inserted) index = text.text_indices.Get(field.name);
+    if (!index) return;
+    if (node.is_phrase) {
+      for (const auto& word : node.text_terms) terms.try_emplace(word);
+      return;
+    }
+    const TextTermModifier plain;
+    for (size_t i = 0; i < node.text_terms.size(); ++i) {
+      const auto& mod = i < node.text_term_mods.size() ? node.text_term_mods[i] : plain;
+      ExpandTerm(field, *index, node.text_terms[i], mod, terms);
+    }
+  }
+
+  void ExpandTerm(const FieldSpec& field, const TextIndex& index, const std::string& term, const TextTermModifier& mod,
+                  Terms& terms) const {
+    const auto& opts = text.qopts;
+    auto add = [&](std::vector<std::string> expanded) {
+      for (auto& word : expanded) terms.try_emplace(std::move(word));
+    };
+    if (mod.is_infix) return add(index.ExpandInfixTerms(term, opts.max_expansions));
+    if (mod.is_suffix) return add(index.ExpandSuffixTerms(term, opts.max_expansions));
+    if (mod.is_prefix) return add(index.ExpandPrefixTerms(term, opts.max_expansions));
+    if (mod.fuzzy_dist > 0) return add(index.ExpandFuzzyTerms(term, mod.fuzzy_dist, opts.max_expansions));
+
+    // NOSTEM applies to the term and its synonyms, but still permits synonym and phonetic matches.
+    const bool stem = text.Stem(field);
+    auto expand = [&](const std::string& word) {
+      if (stem)
+        add(index.ExpandStemTerms(word, opts.language, opts.min_stem_len));
+      else
+        terms.try_emplace(word);
+    };
+    expand(term);
+    if (!opts.stem) return;
+    if (synonyms) {
+      for (const auto& synonym : synonyms->Expand(term)) expand(synonym);
+    }
+    if (!field.phonetic.empty()) add(index.ExpandPhoneticTerms(term));
+  }
+};
+}  // namespace
+
+std::vector<LocalFieldBm25Stats> CollectQueryTermStats(const QueryNode& node, const IndexSpec& spec,
+                                                       const TextFieldIndices& text_indices, const QueryOptions& qopts,
+                                                       const SynonymMap* synonyms) {
+  // Match-all and filter-only queries never need a field selection or term table.
+  std::optional<DfsTerms> collected;
+  VisitTextMatches(node, [&](const QueryNode& match) {
+    if (!collected) collected.emplace(spec, text_indices, qopts, synonyms);
+    collected->CollectText(match);
+  });
+  if (!collected) return {};
 
   std::vector<LocalFieldBm25Stats> result;
-  result.reserve(field_terms.size());
-  for (const auto& [fname, terms] : field_terms) {
-    LocalFieldBm25Stats st;
-    st.field_name = fname;
-    if (const auto* idx = text_indices.Get(fname)) {
-      st.live_docs = static_cast<uint64_t>(idx->NumDocs());
-      st.total_doc_len = idx->TotalDocLen();
-      for (const auto& t : terms) {
-        uint64_t df = idx->TermDocFreq(t);
-        if (df > 0) st.term_df[t] = df;
-      }
+  result.reserve(collected->fields.size());
+  for (auto& [name, field] : collected->fields) {
+    auto& stats = result.emplace_back();
+    stats.field_name = name;
+    auto& [index, terms] = field;
+    if (!index) continue;
+    stats.live_docs = index->NumDocs();
+    stats.total_doc_len = index->TotalDocLen();
+    // Fill each distinct term once, then transfer the map without copying the expanded words.
+    for (auto it = terms.begin(); it != terms.end();) {
+      it->second = index->TermDocFreq(it->first);
+      if (it->second == 0)
+        it = terms.erase(it);
+      else
+        ++it;
     }
-    result.push_back(std::move(st));
+    stats.term_df = std::move(terms);
   }
-  std::sort(result.begin(), result.end(),
-            [](const LocalFieldBm25Stats& a, const LocalFieldBm25Stats& b) {
-              return a.field_name < b.field_name;
-            });
+  std::ranges::sort(result, {}, &LocalFieldBm25Stats::field_name);
   return result;
 }
 
