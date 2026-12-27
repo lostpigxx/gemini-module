@@ -419,6 +419,44 @@ int CmdCreate(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
 
+struct RuleWriteResult {
+  RlErr error;
+  bool allowed = true;  // Only THROTTLE can reject a valid request.
+};
+
+// Borrow existing limiters, including those with no rules. A missing key owns
+// nothing until the engine accepts the write. Close before signaling or replicating.
+template <typename Apply>
+const char* WriteLimiterRule(ValkeyModuleCtx* ctx, ValkeyModuleString* name, Apply apply) {
+  ValkeyModuleKey* key = nullptr;
+  bool wrong_type = false;
+  QuotaLimiter* lim = OpenExistingLimiter(ctx, name, VALKEYMODULE_READ | VALKEYMODULE_WRITE, &key, &wrong_type);
+  const bool borrowed = lim != nullptr;
+  if (!borrowed) {
+    if (wrong_type) {
+      ValkeyModule_CloseKey(key);
+      return VALKEYMODULE_ERRORMSG_WRONGTYPE;
+    }
+    void* raw = RMAlloc(sizeof(QuotaLimiter));
+    if (!raw) {
+      ValkeyModule_CloseKey(key);
+      return "ERR out of memory";
+    }
+    lim = new (raw) QuotaLimiter();
+  }
+
+  const RuleWriteResult result = apply(*lim);
+  if (!borrowed) {
+    if (result.error == RlErr::kOk && result.allowed) {
+      ValkeyModule_ModuleTypeSetValue(key, RateLimitModuleType, lim);
+    } else {
+      FreeRateLimit(lim);
+    }
+  }
+  ValkeyModule_CloseKey(key);
+  return result.error == RlErr::kOk ? nullptr : RlErrToMessage(result.error);
+}
+
 // RL.RULE.SET key <name> <type> ... [NOW <ms>]
 int CmdRuleSet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc < 6) return ValkeyModule_WrongArity(ctx);
@@ -439,41 +477,12 @@ int CmdRuleSet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     return ValkeyModule_ReplyWithError(ctx, err_msg.empty() ? "ERR trailing arguments" : err_msg.c_str());
   }
 
-  ValkeyModuleKey* key = nullptr;
-  bool wrong_type = false;
-  QuotaLimiter* lim = OpenExistingLimiter(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE, &key, &wrong_type);
-  if (wrong_type) {
-    ValkeyModule_CloseKey(key);
-    return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-  }
-
-  bool created = false;
-  if (!lim) {
-    void* raw = RMAlloc(sizeof(QuotaLimiter));
-    if (!raw) {
-      ValkeyModule_CloseKey(key);
-      return ValkeyModule_ReplyWithError(ctx, "ERR out of memory");
-    }
-    lim = new (raw) QuotaLimiter();
-    created = true;
-  }
-
   bool changed = false;
   uint64_t evicted = 0;
-  RlErr err = lim->SetRule(cfg, limits.max_rules, now_ms, &changed, &evicted);
-  if (err != RlErr::kOk) {
-    if (created) {
-      lim->~QuotaLimiter();
-      RMFree(lim);
-    }
-    ValkeyModule_CloseKey(key);
-    return ValkeyModule_ReplyWithError(ctx, RlErrToMessage(err));
-  }
-
-  if (created) {
-    ValkeyModule_ModuleTypeSetValue(key, RateLimitModuleType, lim);
-  }
-  ValkeyModule_CloseKey(key);
+  const char* error = WriteLimiterRule(ctx, argv[1], [&](QuotaLimiter& lim) {
+    return RuleWriteResult{lim.SetRule(cfg, limits.max_rules, now_ms, &changed, &evicted)};
+  });
+  if (error) return ValkeyModule_ReplyWithError(ctx, error);
   if (!changed) return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
   ValkeyModule_SignalModifiedKey(ctx, argv[1]);
   GetRateLimitMetrics().expired_leases.fetch_add(evicted, std::memory_order_relaxed);
@@ -1005,48 +1014,15 @@ int CmdThrottle(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     }
   }
 
-  ValkeyModuleKey* key = nullptr;
-  bool wrong_type = false;
-  QuotaLimiter* lim = OpenExistingLimiter(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE, &key, &wrong_type);
-  if (wrong_type) {
-    ValkeyModule_CloseKey(key);
-    return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-  }
-
-  bool created = false;
-  if (!lim) {
-    void* raw = RMAlloc(sizeof(QuotaLimiter));
-    if (!raw) {
-      ValkeyModule_CloseKey(key);
-      return ValkeyModule_ReplyWithError(ctx, "ERR out of memory");
-    }
-    lim = new (raw) QuotaLimiter();
-    created = true;
-  }
-
   RuleEvalResult ev;
   bool changed = false;
   uint64_t evicted = 0;
-  RlErr err = lim->Throttle(limit, period_ms, burst, cost, now_ms, &ev, SnapshotLimiterLimits(ctx).max_rules,
-                            &changed, &evicted);
-  if (err != RlErr::kOk) {
-    if (created) {
-      lim->~QuotaLimiter();
-      RMFree(lim);
-    }
-    ValkeyModule_CloseKey(key);
-    return ValkeyModule_ReplyWithError(ctx, RlErrToMessage(err));
-  }
-
-  if (created) {
-    if (ev.allowed) {
-      ValkeyModule_ModuleTypeSetValue(key, RateLimitModuleType, lim);
-    } else {
-      lim->~QuotaLimiter();
-      RMFree(lim);
-    }
-  }
-  ValkeyModule_CloseKey(key);
+  const char* error = WriteLimiterRule(ctx, argv[1], [&](QuotaLimiter& lim) {
+    const auto err = lim.Throttle(limit, period_ms, burst, cost, now_ms, &ev, SnapshotLimiterLimits(ctx).max_rules,
+                                  &changed, &evicted);
+    return RuleWriteResult{err, ev.allowed};
+  });
+  if (error) return ValkeyModule_ReplyWithError(ctx, error);
 
   auto& metrics = GetRateLimitMetrics();
   metrics.throttles.fetch_add(1, std::memory_order_relaxed);

@@ -381,6 +381,51 @@ if {[catch {
     redis_command $watch PING
     assert_eq [redis_command $watch EXEC] "(nil)" "WATCH detects mutation by $call"
   }
+
+  # RULE.SET and THROTTLE may both create a key. Only an admitted write may publish it.
+  redis_command $fd SET rl:foreign marker
+  foreach {call pattern} {
+    {RL.RULE.SET rl:foreign g GCRA LIMIT 1 PERIOD 1000} "WRONGTYPE*"
+    {RL.THROTTLE rl:foreign 1 1000 1} "WRONGTYPE*"
+    {RL.RULE.SET rl:foreign g GCRA LIMIT 1 PERIOD 1000 NOW bad} "ERR invalid NOW timestamp"
+    {RL.THROTTLE rl:foreign 1 1000 1 COST -1} "ERR invalid COST"
+  } {
+    assert_err {redis_command $fd {*}$call} $pattern "validation order for $call"
+  }
+  assert_eq [redis_command $fd GET rl:foreign] marker "wrong type remains untouched"
+
+  # An empty limiter remains a live key after deleting its last rule.
+  redis_command $fd RL.CREATE rl:empty TTL 60000 RULE g GCRA LIMIT 1 PERIOD 1000
+  redis_command $fd RL.RULE.DEL rl:empty g
+  set expires [redis_command $fd PEXPIRETIME rl:empty]
+  assert_eq [expr {$expires > 0}] 1 "empty limiter retains its expiration"
+  redis_command $watch WATCH rl:empty rl:absent
+  foreach key {rl:empty rl:absent} {
+    set before [redis_command $fd DEBUG DIGEST-VALUE $key]
+    set denied [redis_command $fd RL.THROTTLE $key 1 1000 1 COST 2 NOW 0]
+    assert_eq [lindex $denied 0] 0 "reject first throttle on $key"
+    assert_eq [redis_command $fd DEBUG DIGEST-VALUE $key] $before "reject preserves $key"
+  }
+  redis_command $watch MULTI
+  redis_command $watch PING
+  assert_eq [redis_command $watch EXEC] PONG "rejections preserve both watches"
+
+  foreach {call result} {
+    {RL.THROTTLE rl:absent 1 1000 1 COST 0 NOW 0} "(nil)"
+    {RL.THROTTLE rl:empty 1 1000 1 COST 0 NOW 0} "(nil)"
+    {RL.THROTTLE rl:empty 1 1000 1 COST 0 NOW 0} PONG
+    {RL.RULE.SET rl:empty default GCRA LIMIT 1 PERIOD 1000 NOW 0} PONG
+    {RL.RULE.SET rl:empty default GCRA LIMIT 2 PERIOD 1000 NOW 0} "(nil)"
+    {RL.THROTTLE rl:empty 1 1000 1 COST 2 NOW 0} PONG
+  } {
+    redis_command $watch WATCH rl:empty rl:absent
+    redis_command $fd {*}$call
+    redis_command $watch MULTI
+    redis_command $watch PING
+    assert_eq [redis_command $watch EXEC] $result "WATCH after $call"
+    assert_eq [redis_command $fd PEXPIRETIME rl:empty] $expires "preserve TTL after $call"
+  }
+  redis_command $fd DEL rl:empty rl:foreign rl:absent
   close $watch
   set info [redis_command $fd RL.INFO rl:guard NOW 10]
   assert_eq [dict get $info rules b remaining] 10 "full reset restores balance"
@@ -697,7 +742,7 @@ if {[catch {
   redis_command $fd CONFIG SET appendonly yes
   WaitForAof $fd 5000
   assert_aof_chunks $tmpdir RL.LOADCHUNK rl:big 2
-  # Append commands after rewrite so replay goes through RL.CREATE and RL.RULE.SET.
+  # Exercise both auto-creating writes above the startup rule limit during replay.
   redis_command $fd CONFIG SET GeminiRateLimit.max-rules-per-key 32
   set rules {}
   for {set i 0} {$i < 17} {incr i} {
@@ -705,6 +750,7 @@ if {[catch {
   }
   redis_command $fd RL.CREATE rl:quota {*}$rules
   redis_command $fd RL.RULE.SET rl:quota extra GCRA LIMIT 10 PERIOD 1000
+  redis_command $fd RL.THROTTLE rl:quota 10 1000 2 COST 1 NOW 17
   redis_command $fd RL.RULE.SET rl:carry b TOKEN_BUCKET CAPACITY 3 REFILL 3 PERIOD 60000 NOW 30000
   set carry_digest [redis_command $fd DEBUG DIGEST-VALUE rl:carry]
   set incremental_digest [create_period_credit $fd rl:period_incr]

@@ -104,6 +104,7 @@ if {[catch {
   redis_command $mfd RL.RULE.SET rl:quota two GCRA LIMIT 5 PERIOD 1000
   # RULE.SET must also transmit the resolved primary default, even on a replica with a different TTL.
   redis_command $mfd RL.RULE.SET rl:quota more CONCURRENCY LIMIT 2 NOW 0
+  redis_command $mfd RL.THROTTLE rl:quota 2 1000 1 NOW 0
   # Exercise both rule storage and canonical replication beyond their inline capacity.
   set rules {}
   for {set i 1} {$i <= 9} {incr i} {
@@ -174,7 +175,7 @@ if {[catch {
   # Wait for replication sync
   assert_eq [AssertReplicaCaughtUp $mfd $rfd] 1 "replica acknowledged all writes"
   assert_eq [redis_command $rfd DEBUG DIGEST-VALUE rl:quota] [redis_command $mfd DEBUG DIGEST-VALUE rl:quota] \
-    "Replica replays RL.RULE.SET and RL.ACQUIRE above local quotas"
+    "Replica replays RULE.SET, THROTTLE and ACQUIRE above local quotas"
 
   assert_eq [redis_command $rfd DEBUG DIGEST-VALUE rl:many] [redis_command $mfd DEBUG DIGEST-VALUE rl:many] \
     "Replica received all nine token buckets, costs and the lease"
