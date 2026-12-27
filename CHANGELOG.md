@@ -6,6 +6,12 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### TimeSeries read options
+
+- Share label and filter parsing across TS.MGET and both multi-series range commands. Forward and reverse
+  range queries now validate bounds, alignment and aggregation options together, preserving error order and
+  the GROUPBY input limit for EMPTY buckets.
+
 ### Bloom and Cuckoo filter creation and transfer
 
 - Share filter creation, memory checks and key ownership for explicit reserves, first writes and chunk imports.

@@ -6,8 +6,10 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <span>
 #include <string>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "ts_aggregation.h"
@@ -880,8 +882,97 @@ int TsGetCmd(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 }
 
 // ============================================================================
-// TS.MGET
+// Multi-series read options
 // ============================================================================
+// QueryArgs borrows the command's argument array. A clause consumes its operands
+// on success and returns nullptr. On error, discard the partially parsed options.
+using QueryArgs = std::span<ValkeyModuleString*>;
+
+struct LabelOptions {
+  bool with_labels = false;
+  std::vector<std::string> selected_labels;
+  std::vector<LabelFilter> filters;
+
+  bool WantsLabels() const { return with_labels || !selected_labels.empty(); }
+};
+
+struct MultiRangeOptions : LabelOptions {
+  bool has_groupby = false;
+  std::string groupby_label;
+  AggType reducer = AggType::kNone;
+};
+
+enum class ReadOption {
+  kLatest,
+  kFilterByTs,
+  kFilterByValue,
+  kCount,
+  kAlign,
+  kAggregation,
+  kGroupBy,
+  kWithLabels,
+  kSelectedLabels,
+  kFilter,
+  kUnknown,
+};
+
+// SELECTED_LABELS ends at the next option in this command's grammar. For MGET,
+// range-only keywords such as COUNT and GROUPBY remain valid label names.
+ReadOption ReadKeyword(ValkeyModuleString* arg, bool range) {
+  if (EqCase(arg, "LATEST")) return ReadOption::kLatest;
+  if (range) {
+    if (EqCase(arg, "FILTER_BY_TS")) return ReadOption::kFilterByTs;
+    if (EqCase(arg, "FILTER_BY_VALUE")) return ReadOption::kFilterByValue;
+    if (EqCase(arg, "COUNT")) return ReadOption::kCount;
+    if (EqCase(arg, "ALIGN")) return ReadOption::kAlign;
+    if (EqCase(arg, "AGGREGATION")) return ReadOption::kAggregation;
+    if (EqCase(arg, "GROUPBY")) return ReadOption::kGroupBy;
+  }
+  if (EqCase(arg, "WITHLABELS")) return ReadOption::kWithLabels;
+  if (EqCase(arg, "SELECTED_LABELS")) return ReadOption::kSelectedLabels;
+  if (EqCase(arg, "FILTER")) return ReadOption::kFilter;
+  return ReadOption::kUnknown;
+}
+
+const char* ParseLabelOption(ReadOption option, QueryArgs& args, LabelOptions& labels, bool range) {
+  constexpr auto kLabelConflict = "ERR TSDB: WITHLABELS and SELECTED_LABELS are mutually exclusive";
+  if (option == ReadOption::kWithLabels) {
+    if (!labels.selected_labels.empty()) return kLabelConflict;
+    labels.with_labels = true;
+  } else if (option == ReadOption::kSelectedLabels) {
+    if (labels.with_labels) return kLabelConflict;
+    const size_t before = labels.selected_labels.size();
+    while (!args.empty() && ReadKeyword(args.front(), range) == ReadOption::kUnknown) {
+      labels.selected_labels.push_back(StrFromArg(args.front()));
+      args = args.subspan(1);
+    }
+    if (labels.selected_labels.size() == before) return "ERR TSDB: missing SELECTED_LABELS arguments";
+  } else if (option == ReadOption::kFilter) {
+    while (!args.empty() && !(range && EqCase(args.front(), "GROUPBY"))) {
+      LabelFilter filter;
+      if (!ParseFilterExpr(StrFromArg(args.front()), &filter)) return "ERR TSDB: failed parsing labels";
+      labels.filters.push_back(std::move(filter));
+      args = args.subspan(1);
+    }
+  } else {
+    return "ERR TSDB: syntax error";
+  }
+  return nullptr;
+}
+
+const char* ParseMgetOptions(QueryArgs args, bool& latest, LabelOptions& labels) {
+  while (!args.empty()) {
+    const auto option = ReadKeyword(args.front(), false);
+    args = args.subspan(1);
+    if (option == ReadOption::kLatest) {
+      latest = true;
+    } else if (const auto* err = ParseLabelOption(option, args, labels, false)) {
+      return err;
+    }
+  }
+  return nullptr;
+}
+
 // Label filters resolve keys dynamically. Filter before opening any series,
 // calculating reply lengths, or collecting GROUPBY sources and samples.
 static void KeepReadableSeries(ValkeyModuleCtx* ctx, std::vector<std::string>& keys) {
@@ -891,69 +982,28 @@ static void KeepReadableSeries(ValkeyModuleCtx* ctx, std::vector<std::string>& k
   });
 }
 
+// Resolve matchers only after parsing all options, including ALIGN and GROUPBY.
+const char* MatchReadableSeries(ValkeyModuleCtx* ctx, const LabelOptions& labels, std::vector<std::string>& keys) {
+  const int dbid = ValkeyModule_GetSelectedDb(ctx);
+  if (labels.filters.empty() || !LabelIndexManager::Instance().GetDb(dbid).Query(labels.filters, &keys)) {
+    return "ERR TSDB: please provide at least one matcher";
+  }
+  KeepReadableSeries(ctx, keys);
+  return nullptr;
+}
+
+// ============================================================================
+// TS.MGET
+// ============================================================================
 int TsMgetCmd(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc < 3) return ValkeyModule_WrongArity(ctx);
 
   bool latest = false;
-  bool with_labels = false;
-  bool has_selected_labels = false;
-  std::vector<std::string> selected_labels;
-  std::vector<LabelFilter> filters;
-
-  int idx = 1;
-  bool saw_filter = false;
-  while (idx < argc) {
-    if (EqCase(argv[idx], "LATEST")) {
-      latest = true;
-      idx++;
-    } else if (EqCase(argv[idx], "WITHLABELS")) {
-      if (has_selected_labels) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR TSDB: WITHLABELS and SELECTED_LABELS are mutually exclusive");
-      }
-      with_labels = true;
-      idx++;
-    } else if (EqCase(argv[idx], "SELECTED_LABELS")) {
-      if (with_labels) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR TSDB: WITHLABELS and SELECTED_LABELS are mutually exclusive");
-      }
-      has_selected_labels = true;
-      idx++;
-      size_t added = 0;
-      while (idx < argc && !EqCase(argv[idx], "FILTER") && !EqCase(argv[idx], "LATEST") &&
-             !EqCase(argv[idx], "WITHLABELS") && !EqCase(argv[idx], "SELECTED_LABELS")) {
-        selected_labels.push_back(StrFromArg(argv[idx]));
-        idx++;
-        added++;
-      }
-      if (added == 0) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR TSDB: missing SELECTED_LABELS arguments");
-      }
-    } else if (EqCase(argv[idx], "FILTER")) {
-      saw_filter = true;
-      idx++;
-      while (idx < argc) {
-        LabelFilter f;
-        if (!ParseFilterExpr(StrFromArg(argv[idx]), &f)) {
-          return ValkeyModule_ReplyWithError(ctx, "ERR TSDB: failed parsing labels");
-        }
-        filters.push_back(std::move(f));
-        idx++;
-      }
-    } else {
-      return ValkeyModule_ReplyWithError(ctx, "ERR TSDB: syntax error");
-    }
-  }
-
-  if (!saw_filter || filters.empty()) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR TSDB: please provide at least one matcher");
-  }
-
-  int dbid = ValkeyModule_GetSelectedDb(ctx);
+  LabelOptions labels;
+  QueryArgs args(argv + 1, static_cast<size_t>(argc - 1));
+  if (const auto* err = ParseMgetOptions(args, latest, labels)) return ValkeyModule_ReplyWithError(ctx, err);
   std::vector<std::string> matched_keys;
-  if (!LabelIndexManager::Instance().GetDb(dbid).Query(filters, &matched_keys)) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR TSDB: please provide at least one matcher");
-  }
-  KeepReadableSeries(ctx, matched_keys);
+  if (const auto* err = MatchReadableSeries(ctx, labels, matched_keys)) return ValkeyModule_ReplyWithError(ctx, err);
 
   struct MgetItem {
     std::string key;
@@ -972,7 +1022,7 @@ int TsMgetCmd(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
       const auto* ts = static_cast<const TimeSeries*>(ValkeyModule_ModuleTypeGetValue(key));
       MgetItem item;
       item.key = k;
-      if (with_labels || !selected_labels.empty()) item.labels = ts->Labels();
+      if (labels.WantsLabels()) item.labels = ts->Labels();
       Sample last;
       bool has_last = ts->GetLastSample(&last);
       Sample latest_comp;
@@ -996,7 +1046,7 @@ int TsMgetCmd(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     for (const auto& item : items) {
       ValkeyModule_ReplyWithStringBuffer(ctx, item.key.data(), item.key.size());
       ValkeyModule_ReplyWithArray(ctx, 2);
-      ReplyWithLabels(ctx, item.labels, with_labels, selected_labels, true);
+      ReplyWithLabels(ctx, item.labels, labels.with_labels, labels.selected_labels, true);
       if (item.has_sample) {
         ReplyWithSample(ctx, item.sample);
       } else {
@@ -1008,7 +1058,7 @@ int TsMgetCmd(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     for (const auto& item : items) {
       ValkeyModule_ReplyWithArray(ctx, 3);
       ValkeyModule_ReplyWithStringBuffer(ctx, item.key.data(), item.key.size());
-      ReplyWithLabels(ctx, item.labels, with_labels, selected_labels, false);
+      ReplyWithLabels(ctx, item.labels, labels.with_labels, labels.selected_labels, false);
       if (item.has_sample) {
         ReplyWithSample(ctx, item.sample);
       } else {
@@ -1019,203 +1069,152 @@ int TsMgetCmd(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   return VALKEYMODULE_OK;
 }
 
-struct MultiRangeOptions {
-  bool with_labels = false;
-  std::vector<std::string> selected_labels;
-  std::vector<LabelFilter> filters;
-  bool has_groupby = false;
-  std::string groupby_label;
-  AggType reducer = AggType::kNone;
-};
+// ============================================================================
+// TS.RANGE / TS.REVRANGE / TS.MRANGE / TS.MREVRANGE options
+// ============================================================================
+const char* ParseTimestampFilter(QueryArgs& args, RangeQueryOptions& opts) {
+  const size_t before = opts.filter_ts.size();
+  while (!args.empty()) {
+    long long ts = 0;
+    if (ValkeyModule_StringToLongLong(args.front(), &ts) != VALKEYMODULE_OK) break;
+    opts.filter_ts.push_back(static_cast<int64_t>(ts));
+    args = args.subspan(1);
+  }
+  if (opts.filter_ts.size() == before) return "ERR TSDB: missing FILTER_BY_TS arguments";
+  opts.has_filter_by_ts = true;
+  return nullptr;
+}
 
-// ============================================================================
-// Common Range Option Parser (shared by RANGE / REVRANGE / MRANGE / MREVRANGE)
-// ============================================================================
-bool ParseRangeOptions(ValkeyModuleString** argv, int argc, int idx, RangeQueryOptions* opts, MultiRangeOptions* multi,
-                       std::string* err) {
-  const bool is_multi = (multi != nullptr);
-  bool saw_filter = false;
-  bool has_align = false;
-  bool has_selected_labels = false;
-  while (idx < argc) {
-    if (EqCase(argv[idx], "LATEST")) {
-      opts->latest = true;
-      idx++;
-    } else if (EqCase(argv[idx], "FILTER_BY_TS")) {
-      idx++;
-      opts->has_filter_by_ts = true;
-      size_t added = 0;
-      while (idx < argc) {
-        long long t = 0;
-        if (ValkeyModule_StringToLongLong(argv[idx], &t) != VALKEYMODULE_OK) break;
-        opts->filter_ts.push_back(static_cast<int64_t>(t));
-        idx++;
-        added++;
-      }
-      if (added == 0) {
-        *err = "ERR TSDB: missing FILTER_BY_TS arguments";
-        return false;
-      }
-      std::sort(opts->filter_ts.begin(), opts->filter_ts.end());
-    } else if (EqCase(argv[idx], "FILTER_BY_VALUE")) {
-      if (idx + 2 >= argc) {
-        *err = "ERR TSDB: missing FILTER_BY_VALUE arguments";
-        return false;
-      }
-      if (!ParseDoubleArg(argv[idx + 1], &opts->filter_min_val) ||
-          !ParseDoubleArg(argv[idx + 2], &opts->filter_max_val)) {
-        *err = "ERR TSDB: invalid FILTER_BY_VALUE arguments";
-        return false;
-      }
-      opts->has_filter_by_value = true;
-      idx += 3;
-    } else if (is_multi && EqCase(argv[idx], "WITHLABELS")) {
-      if (has_selected_labels) {
-        *err = "ERR TSDB: WITHLABELS and SELECTED_LABELS are mutually exclusive";
-        return false;
-      }
-      multi->with_labels = true;
-      idx++;
-    } else if (is_multi && EqCase(argv[idx], "SELECTED_LABELS")) {
-      if (multi->with_labels) {
-        *err = "ERR TSDB: WITHLABELS and SELECTED_LABELS are mutually exclusive";
-        return false;
-      }
-      has_selected_labels = true;
-      idx++;
-      size_t added = 0;
-      while (idx < argc && !EqCase(argv[idx], "FILTER") && !EqCase(argv[idx], "COUNT") &&
-             !EqCase(argv[idx], "ALIGN") && !EqCase(argv[idx], "AGGREGATION") &&
-             !EqCase(argv[idx], "GROUPBY") && !EqCase(argv[idx], "LATEST") &&
-             !EqCase(argv[idx], "WITHLABELS") && !EqCase(argv[idx], "SELECTED_LABELS") &&
-             !EqCase(argv[idx], "FILTER_BY_TS") && !EqCase(argv[idx], "FILTER_BY_VALUE")) {
-        multi->selected_labels.push_back(StrFromArg(argv[idx]));
-        idx++;
-        added++;
-      }
-      if (added == 0) {
-        *err = "ERR TSDB: missing SELECTED_LABELS arguments";
-        return false;
-      }
-    } else if (EqCase(argv[idx], "COUNT")) {
-      if (idx + 1 >= argc) {
-        *err = "ERR TSDB: missing COUNT value";
-        return false;
-      }
-      long long c = 0;
-      if (ValkeyModule_StringToLongLong(argv[idx + 1], &c) != VALKEYMODULE_OK || c < 0) {
-        *err = "ERR TSDB: invalid COUNT value";
-        return false;
-      }
-      opts->has_count_limit = true;
-      opts->count_limit = static_cast<uint64_t>(c);
-      idx += 2;
-    } else if (EqCase(argv[idx], "ALIGN")) {
-      if (idx + 1 >= argc) {
-        *err = "ERR TSDB: missing ALIGN value";
-        return false;
-      }
-      has_align = true;
-      if (EqCase(argv[idx + 1], "-") || EqCase(argv[idx + 1], "start")) {
-        opts->align_mode = AlignMode::kStart;
-      } else if (EqCase(argv[idx + 1], "+") || EqCase(argv[idx + 1], "end")) {
-        opts->align_mode = AlignMode::kEnd;
+const char* ParseValueFilter(QueryArgs& args, RangeQueryOptions& opts) {
+  if (args.size() < 2) return "ERR TSDB: missing FILTER_BY_VALUE arguments";
+  if (!ParseDoubleArg(args[0], &opts.filter_min_val) || !ParseDoubleArg(args[1], &opts.filter_max_val)) {
+    return "ERR TSDB: invalid FILTER_BY_VALUE arguments";
+  }
+  opts.has_filter_by_value = true;
+  args = args.subspan(2);
+  return nullptr;
+}
+
+const char* ParseCount(QueryArgs& args, RangeQueryOptions& opts) {
+  if (args.empty()) return "ERR TSDB: missing COUNT value";
+  long long count = 0;
+  if (ValkeyModule_StringToLongLong(args.front(), &count) != VALKEYMODULE_OK || count < 0) {
+    return "ERR TSDB: invalid COUNT value";
+  }
+  opts.has_count_limit = true;
+  opts.count_limit = static_cast<uint64_t>(count);
+  args = args.subspan(1);
+  return nullptr;
+}
+
+const char* ParseAlignment(QueryArgs& args, RangeQueryOptions& opts) {
+  if (args.empty()) return "ERR TSDB: missing ALIGN value";
+  auto* arg = args.front();
+  if (EqCase(arg, "-") || EqCase(arg, "start")) {
+    opts.align_mode = AlignMode::kStart;
+  } else if (EqCase(arg, "+") || EqCase(arg, "end")) {
+    opts.align_mode = AlignMode::kEnd;
+  } else {
+    long long ts = 0;
+    if (ValkeyModule_StringToLongLong(arg, &ts) != VALKEYMODULE_OK) return "ERR TSDB: invalid ALIGN value";
+    opts.align_mode = AlignMode::kExplicit;
+    opts.align_ts = static_cast<int64_t>(ts);
+  }
+  args = args.subspan(1);
+  return nullptr;
+}
+
+const char* ParseAggregation(QueryArgs& args, RangeQueryOptions& opts) {
+  if (args.size() < 2) return "ERR TSDB: missing AGGREGATION arguments";
+  if (!ParseAggType(args[0], &opts.agg_type)) return "ERR TSDB: unknown aggregation type";
+  long long duration = 0;
+  if (ValkeyModule_StringToLongLong(args[1], &duration) != VALKEYMODULE_OK || duration <= 0) {
+    return "ERR TSDB: invalid bucket duration";
+  }
+  opts.bucket_duration = static_cast<int64_t>(duration);
+  args = args.subspan(2);
+
+  // EMPTY and BUCKETTIMESTAMP are only legal immediately after AGGREGATION.
+  while (!args.empty()) {
+    if (EqCase(args.front(), "EMPTY")) {
+      opts.report_empty = true;
+      args = args.subspan(1);
+    } else if (EqCase(args.front(), "BUCKETTIMESTAMP")) {
+      if (args.size() < 2) return "ERR TSDB: missing BUCKETTIMESTAMP value";
+      auto* arg = args[1];
+      if (EqCase(arg, "-") || EqCase(arg, "low")) {
+        opts.bucket_ts_align = BucketTsAlign::kStart;
+      } else if (EqCase(arg, "+") || EqCase(arg, "high")) {
+        opts.bucket_ts_align = BucketTsAlign::kEnd;
+      } else if (EqCase(arg, "~") || EqCase(arg, "mid")) {
+        opts.bucket_ts_align = BucketTsAlign::kMid;
       } else {
-        long long a = 0;
-        if (ValkeyModule_StringToLongLong(argv[idx + 1], &a) != VALKEYMODULE_OK) {
-          *err = "ERR TSDB: invalid ALIGN value";
-          return false;
-        }
-        opts->align_mode = AlignMode::kExplicit;
-        opts->align_ts = static_cast<int64_t>(a);
+        return "ERR TSDB: invalid BUCKETTIMESTAMP value";
       }
-      idx += 2;
-    } else if (EqCase(argv[idx], "AGGREGATION")) {
-      if (idx + 2 >= argc) {
-        *err = "ERR TSDB: missing AGGREGATION arguments";
-        return false;
-      }
-      if (!ParseAggType(argv[idx + 1], &opts->agg_type, true)) {
-        *err = "ERR TSDB: unknown aggregation type";
-        return false;
-      }
-      long long dur = 0;
-      if (ValkeyModule_StringToLongLong(argv[idx + 2], &dur) != VALKEYMODULE_OK || dur <= 0) {
-        *err = "ERR TSDB: invalid bucket duration";
-        return false;
-      }
-      opts->bucket_duration = static_cast<int64_t>(dur);
-      idx += 3;
-      // Optional BUCKETTIMESTAMP and EMPTY right after AGGREGATION
-      while (idx < argc) {
-        if (EqCase(argv[idx], "BUCKETTIMESTAMP")) {
-          if (idx + 1 >= argc) {
-            *err = "ERR TSDB: missing BUCKETTIMESTAMP value";
-            return false;
-          }
-          if (EqCase(argv[idx + 1], "-") || EqCase(argv[idx + 1], "low")) {
-            opts->bucket_ts_align = BucketTsAlign::kStart;
-          } else if (EqCase(argv[idx + 1], "+") || EqCase(argv[idx + 1], "high")) {
-            opts->bucket_ts_align = BucketTsAlign::kEnd;
-          } else if (EqCase(argv[idx + 1], "~") || EqCase(argv[idx + 1], "mid")) {
-            opts->bucket_ts_align = BucketTsAlign::kMid;
-          } else {
-            *err = "ERR TSDB: invalid BUCKETTIMESTAMP value";
-            return false;
-          }
-          idx += 2;
-        } else if (EqCase(argv[idx], "EMPTY")) {
-          opts->report_empty = true;
-          idx++;
-        } else {
-          break;
-        }
-      }
-    } else if (is_multi && EqCase(argv[idx], "FILTER")) {
-      saw_filter = true;
-      idx++;
-      while (idx < argc && !EqCase(argv[idx], "GROUPBY")) {
-        LabelFilter f;
-        if (!ParseFilterExpr(StrFromArg(argv[idx]), &f)) {
-          *err = "ERR TSDB: failed parsing labels";
-          return false;
-        }
-        multi->filters.push_back(std::move(f));
-        idx++;
-      }
-    } else if (is_multi && EqCase(argv[idx], "GROUPBY")) {
-      if (idx + 3 >= argc || !EqCase(argv[idx + 2], "REDUCE")) {
-        *err = "ERR TSDB: invalid GROUPBY REDUCE syntax";
-        return false;
-      }
-      multi->has_groupby = true;
-      multi->groupby_label = StrFromArg(argv[idx + 1]);
-      if (!ParseAggType(argv[idx + 3], &multi->reducer, false)) {
-        *err = "ERR TSDB: invalid REDUCE aggregation type";
-        return false;
-      }
-      idx += 4;
+      args = args.subspan(2);
     } else {
-      *err = "ERR TSDB: syntax error";
-      return false;
+      break;
     }
   }
+  return nullptr;
+}
 
-  if (has_align && opts->agg_type == AggType::kNone) {
-    *err = "ERR TSDB: ALIGN cannot be specified without AGGREGATION";
-    return false;
+const char* ParseGroupBy(QueryArgs& args, MultiRangeOptions& multi) {
+  if (args.size() < 3 || !EqCase(args[1], "REDUCE")) return "ERR TSDB: invalid GROUPBY REDUCE syntax";
+  if (!ParseAggType(args[2], &multi.reducer, false)) return "ERR TSDB: invalid REDUCE aggregation type";
+  multi.has_groupby = true;
+  multi.groupby_label = StrFromArg(args[0]);
+  args = args.subspan(3);
+  return nullptr;
+}
+
+const char* ParseRangeOption(QueryArgs& args, RangeQueryOptions& opts, MultiRangeOptions* multi, bool& has_align) {
+  const auto option = ReadKeyword(args.front(), true);
+  args = args.subspan(1);
+  switch (option) {
+    case ReadOption::kLatest:
+      opts.latest = true;
+      return nullptr;
+    case ReadOption::kFilterByTs:
+      return ParseTimestampFilter(args, opts);
+    case ReadOption::kFilterByValue:
+      return ParseValueFilter(args, opts);
+    case ReadOption::kCount:
+      return ParseCount(args, opts);
+    case ReadOption::kAlign:
+      has_align = true;
+      return ParseAlignment(args, opts);
+    case ReadOption::kAggregation:
+      return ParseAggregation(args, opts);
+    case ReadOption::kGroupBy:
+      if (!multi) return "ERR TSDB: syntax error";
+      return ParseGroupBy(args, *multi);
+    default:
+      if (!multi) return "ERR TSDB: syntax error";
+      return ParseLabelOption(option, args, *multi, true);
   }
-  const int bound = is_multi ? 1 : 2;
-  if ((opts->align_mode == AlignMode::kStart && EqCase(argv[bound], "-")) ||
-      (opts->align_mode == AlignMode::kEnd && EqCase(argv[bound + 1], "+"))) {
-    *err = "ERR TSDB: ALIGN requires a finite matching range bound";
-    return false;
+}
+
+// Arity is checked by the command. Parse both bounds before the clauses, but
+// defer ALIGN validation until all clauses have had a chance to report errors.
+const char* ParseRangeOptions(ValkeyModuleString** argv, int argc, RangeQueryOptions& opts, MultiRangeOptions* multi) {
+  const int bound = multi ? 1 : 2;
+  if (!ParseRangeBound(argv[bound], &opts.from_ts, true) || !ParseRangeBound(argv[bound + 1], &opts.to_ts, false)) {
+    return "ERR TSDB: invalid timestamp";
   }
-  if (is_multi && (!saw_filter || multi->filters.empty())) {
-    *err = "ERR TSDB: please provide at least one matcher";
-    return false;
+  QueryArgs args(argv + bound + 2, static_cast<size_t>(argc - bound - 2));
+  bool has_align = false;
+  while (!args.empty()) {
+    if (const auto* err = ParseRangeOption(args, opts, multi, has_align)) return err;
   }
-  return true;
+  if (has_align && opts.agg_type == AggType::kNone) return "ERR TSDB: ALIGN cannot be specified without AGGREGATION";
+  if ((opts.align_mode == AlignMode::kStart && EqCase(argv[bound], "-")) ||
+      (opts.align_mode == AlignMode::kEnd && EqCase(argv[bound + 1], "+"))) {
+    return "ERR TSDB: ALIGN requires a finite matching range bound";
+  }
+  // Repeated FILTER_BY_TS clauses contribute to a single sorted filter.
+  if (opts.has_filter_by_ts) std::sort(opts.filter_ts.begin(), opts.filter_ts.end());
+  return nullptr;
 }
 
 void ReplyMrangeEntry(ValkeyModuleCtx* ctx, const std::string& key, const std::vector<Label>& labels,
@@ -1274,14 +1273,7 @@ int TsRangeCommonCmd(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc, 
 
   RangeQueryOptions opts;
   opts.reverse = reverse;
-  if (!ParseRangeBound(argv[2], &opts.from_ts, true) || !ParseRangeBound(argv[3], &opts.to_ts, false)) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR TSDB: invalid timestamp");
-  }
-
-  std::string err;
-  if (!ParseRangeOptions(argv, argc, 4, &opts, nullptr, &err)) {
-    return ValkeyModule_ReplyWithError(ctx, err.c_str());
-  }
+  if (const auto* err = ParseRangeOptions(argv, argc, opts, nullptr)) return ValkeyModule_ReplyWithError(ctx, err);
 
   ValkeyModuleKey* key = nullptr;
   TimeSeries* ts = OpenExistingTs(ctx, argv[1], VALKEYMODULE_READ, &key);
@@ -1316,133 +1308,115 @@ int TsRevRangeCmd(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 // ============================================================================
 // TS.MRANGE / TS.MREVRANGE
 // ============================================================================
+// GROUPBY validates the original EMPTY expansion budget before computing
+// per-series samples. Missing buckets do not contribute to the timestamp union,
+// so the first K non-missing samples per series suffice for the first K timestamps in each group.
+RangeQueryOptions GroupInputOptions(const RangeQueryOptions& opts) {
+  RangeQueryOptions series = opts;
+  series.group_budget = nullptr;
+  if (AggEmptyBucketIsMissing(series.agg_type)) series.report_empty = false;
+  // BUCKETTIMESTAMP + can clamp consecutive buckets to INT64_MAX. Include both
+  // in the reduction and apply the requested COUNT to the final group.
+  if (series.has_count_limit && series.bucket_ts_align == BucketTsAlign::kEnd &&
+      series.to_ts == std::numeric_limits<int64_t>::max() &&
+      series.count_limit < std::numeric_limits<uint64_t>::max()) {
+    ++series.count_limit;
+  }
+  return series;
+}
+
+void ReplyMrangeGroup(ValkeyModuleCtx* ctx, const MultiRangeOptions& multi, const std::string& reducer,
+                      const GroupReduceOutput& group, const std::vector<std::string>& sources, bool is_resp3) {
+  const auto key = multi.groupby_label + "=" + group.group_value;
+  std::vector<Label> labels;
+  if (multi.WantsLabels()) labels.push_back(Label{multi.groupby_label, group.group_value});
+  if (is_resp3) {
+    ReplyMrangeGroupEntryResp3(ctx, key, labels, reducer, sources, group.samples, multi.with_labels,
+                               multi.selected_labels);
+    return;
+  }
+  if (multi.WantsLabels()) {
+    labels.push_back(Label{"__reducer__", reducer});
+    std::string joined;
+    for (size_t i = 0; i < sources.size(); ++i) {
+      if (i > 0) joined.push_back(',');
+      joined.append(sources[i]);
+    }
+    labels.push_back(Label{"__source__", std::move(joined)});
+    std::sort(labels.begin(), labels.end(), [](const Label& a, const Label& b) { return a.key < b.key; });
+  }
+  ReplyMrangeEntry(ctx, key, labels, group.samples, multi.with_labels, multi.selected_labels, AggType::kNone, false);
+}
+
+int ExecuteGroupedRange(ValkeyModuleCtx* ctx, const RangeQueryOptions& opts, const MultiRangeOptions& multi,
+                        const std::vector<std::string>& matched_keys, bool is_resp3) {
+  GroupExpansionBudget budget;
+  RangeQueryOptions budget_opts = opts;
+  budget_opts.has_count_limit = false;
+  budget_opts.group_budget = &budget;
+  const auto series_opts = GroupInputOptions(opts);
+
+  std::vector<GroupReduceInput> inputs;
+  std::unordered_map<std::string, std::vector<std::string>> group_sources;
+
+  for (const auto& k : matched_keys) {
+    ValkeyModuleString* kstr = ValkeyModule_CreateString(ctx, k.data(), k.size());
+    ValkeyModuleKey* key = static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, kstr, VALKEYMODULE_READ));
+    if (ValkeyModule_KeyType(key) != VALKEYMODULE_KEYTYPE_EMPTY &&
+        ValkeyModule_ModuleTypeGetType(key) == TsModuleType) {
+      const auto* ts = static_cast<const TimeSeries*>(ValkeyModule_ModuleTypeGetValue(key));
+      const std::string* gv = ts->GetLabel(multi.groupby_label);
+      if (gv) {
+        Sample latest_comp;
+        const Sample* latest_ptr = nullptr;
+        if (series_opts.latest && FetchLatestCompactionSample(ctx, ts, k, &latest_comp)) {
+          latest_ptr = &latest_comp;
+        }
+        if (!CheckGroupExpansionBudget(*ts, budget_opts, latest_ptr)) {
+          ValkeyModule_CloseKey(key);
+          ValkeyModule_FreeString(ctx, kstr);
+          return ValkeyModule_ReplyWithError(ctx, "ERR TSDB: GROUPBY EMPTY exceeds 1000000 input buckets");
+        }
+        GroupReduceInput inp;
+        inp.group_value = *gv;
+        ExecuteRangeQuery(*ts, series_opts, latest_ptr, &inp.samples, &inp.is_missing);
+        group_sources[*gv].push_back(k);
+        inputs.push_back(std::move(inp));
+      }
+    }
+    ValkeyModule_CloseKey(key);
+    ValkeyModule_FreeString(ctx, kstr);
+  }
+
+  std::vector<GroupReduceOutput> groups;
+  ExecuteGroupByReduce(inputs, multi.reducer, opts.reverse, &groups);
+
+  const auto reducer = LowerAggName(multi.reducer);
+  if (is_resp3) {
+    ValkeyModule_ReplyWithMap(ctx, static_cast<long>(groups.size()));
+  } else {
+    ValkeyModule_ReplyWithArray(ctx, static_cast<long>(groups.size()));
+  }
+  for (auto& group : groups) {
+    if (opts.has_count_limit && group.samples.size() > opts.count_limit) group.samples.resize(opts.count_limit);
+    ReplyMrangeGroup(ctx, multi, reducer, group, group_sources[group.group_value], is_resp3);
+  }
+  return VALKEYMODULE_OK;
+}
+
 int TsMrangeCommonCmd(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc, bool reverse) {
   if (argc < 5) return ValkeyModule_WrongArity(ctx);
 
   RangeQueryOptions opts;
   opts.reverse = reverse;
-  if (!ParseRangeBound(argv[1], &opts.from_ts, true) || !ParseRangeBound(argv[2], &opts.to_ts, false)) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR TSDB: invalid timestamp");
-  }
-
   MultiRangeOptions multi;
-  std::string err;
-  if (!ParseRangeOptions(argv, argc, 3, &opts, &multi, &err)) {
-    return ValkeyModule_ReplyWithError(ctx, err.c_str());
-  }
-
-  int dbid = ValkeyModule_GetSelectedDb(ctx);
+  if (const auto* err = ParseRangeOptions(argv, argc, opts, &multi)) return ValkeyModule_ReplyWithError(ctx, err);
   std::vector<std::string> matched_keys;
-  if (!LabelIndexManager::Instance().GetDb(dbid).Query(multi.filters, &matched_keys)) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR TSDB: please provide at least one matcher");
-  }
-  KeepReadableSeries(ctx, matched_keys);
+  if (const auto* err = MatchReadableSeries(ctx, multi, matched_keys)) return ValkeyModule_ReplyWithError(ctx, err);
 
   GetTsMetrics().mranges_executed.fetch_add(1, std::memory_order_relaxed);
-
-  const bool want_labels = multi.with_labels || !multi.selected_labels.empty();
   const bool is_resp3 = IsResp3(ctx);
-
-  if (multi.has_groupby) {
-    GroupExpansionBudget budget;
-    RangeQueryOptions budget_opts = opts;
-    budget_opts.has_count_limit = false;
-    budget_opts.group_budget = &budget;
-
-    // For GROUPBY REDUCE:
-    // 1. Validate the #61 EMPTY expansion budget in O(log B) per series before materializing buckets.
-    // 2. Skip missing (NaN) empty buckets so they never pollute reductions.
-    // 3. Since every non-missing series bucket enters the group's timestamp union, the K-th union
-    //    timestamp can never lie past any single series' K-th non-missing bucket, so per-series COUNT K
-    //    is mathematically exact while bounding memory to O(COUNT).
-    RangeQueryOptions series_opts = opts;
-    series_opts.group_budget = nullptr;
-    if (series_opts.report_empty && AggEmptyBucketIsMissing(series_opts.agg_type)) {
-      series_opts.report_empty = false;
-    }
-    // Under BUCKETTIMESTAMP + at INT64_MAX, two consecutive buckets can clamp to INT64_MAX;
-    // allow +1 per series so both buckets reach the reducer before post-reduction COUNT truncation.
-    if (series_opts.has_count_limit && series_opts.bucket_ts_align == BucketTsAlign::kEnd &&
-        series_opts.to_ts == std::numeric_limits<int64_t>::max() &&
-        series_opts.count_limit < std::numeric_limits<uint64_t>::max()) {
-      series_opts.count_limit += 1;
-    }
-
-    std::vector<GroupReduceInput> inputs;
-    std::unordered_map<std::string, std::vector<std::string>> group_sources;
-
-    for (const auto& k : matched_keys) {
-      ValkeyModuleString* kstr = ValkeyModule_CreateString(ctx, k.data(), k.size());
-      ValkeyModuleKey* key = static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, kstr, VALKEYMODULE_READ));
-      if (ValkeyModule_KeyType(key) != VALKEYMODULE_KEYTYPE_EMPTY &&
-          ValkeyModule_ModuleTypeGetType(key) == TsModuleType) {
-        const auto* ts = static_cast<const TimeSeries*>(ValkeyModule_ModuleTypeGetValue(key));
-        const std::string* gv = ts->GetLabel(multi.groupby_label);
-        if (gv) {
-          Sample latest_comp;
-          const Sample* latest_ptr = nullptr;
-          if (series_opts.latest && FetchLatestCompactionSample(ctx, ts, k, &latest_comp)) {
-            latest_ptr = &latest_comp;
-          }
-          if (!CheckGroupExpansionBudget(*ts, budget_opts, latest_ptr)) {
-            ValkeyModule_CloseKey(key);
-            ValkeyModule_FreeString(ctx, kstr);
-            return ValkeyModule_ReplyWithError(ctx, "ERR TSDB: GROUPBY EMPTY exceeds 1000000 input buckets");
-          }
-          GroupReduceInput inp;
-          inp.group_value = *gv;
-          ExecuteRangeQuery(*ts, series_opts, latest_ptr, &inp.samples, &inp.is_missing);
-          group_sources[*gv].push_back(k);
-          inputs.push_back(std::move(inp));
-        }
-      }
-      ValkeyModule_CloseKey(key);
-      ValkeyModule_FreeString(ctx, kstr);
-    }
-
-    std::vector<GroupReduceOutput> groups;
-    ExecuteGroupByReduce(inputs, multi.reducer, reverse, &groups);
-
-    std::string red_lower = LowerAggName(multi.reducer);
-
-    if (is_resp3) {
-      ValkeyModule_ReplyWithMap(ctx, static_cast<long>(groups.size()));
-    } else {
-      ValkeyModule_ReplyWithArray(ctx, static_cast<long>(groups.size()));
-    }
-    for (auto& g : groups) {
-      if (opts.has_count_limit && g.samples.size() > opts.count_limit) {
-        g.samples.resize(opts.count_limit);
-      }
-      std::string gkey = multi.groupby_label + "=" + g.group_value;
-      const auto& skeys = group_sources[g.group_value];
-      if (is_resp3) {
-        std::vector<Label> glabels;
-        if (want_labels) {
-          glabels.push_back(Label{multi.groupby_label, g.group_value});
-        }
-        ReplyMrangeGroupEntryResp3(ctx, gkey, glabels, red_lower, skeys, g.samples, multi.with_labels,
-                                   multi.selected_labels);
-      } else {
-        std::vector<Label> glabels;
-        if (want_labels) {
-          glabels.push_back(Label{multi.groupby_label, g.group_value});
-          glabels.push_back(Label{"__reducer__", red_lower});
-          std::string srcs;
-          for (size_t i = 0; i < skeys.size(); i++) {
-            if (i > 0) srcs.push_back(',');
-            srcs.append(skeys[i]);
-          }
-          glabels.push_back(Label{"__source__", srcs});
-          std::sort(glabels.begin(), glabels.end(),
-                    [](const Label& a, const Label& b) { return a.key < b.key; });
-        }
-        ReplyMrangeEntry(ctx, gkey, glabels, g.samples, multi.with_labels, multi.selected_labels, AggType::kNone,
-                         false);
-      }
-    }
-    return VALKEYMODULE_OK;
-  }
+  if (multi.has_groupby) return ExecuteGroupedRange(ctx, opts, multi, matched_keys, is_resp3);
 
   if (is_resp3) ValkeyModule_ReplyWithMap(ctx, VALKEYMODULE_POSTPONED_LEN);
   else ValkeyModule_ReplyWithArray(ctx, VALKEYMODULE_POSTPONED_LEN);
