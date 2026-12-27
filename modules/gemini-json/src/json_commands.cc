@@ -707,37 +707,47 @@ static int CmdDel(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   return ValkeyModule_ReplyWithLongLong(ctx, deleted);
 }
 
-// --- JSON.TYPE ---
-static int CmdType(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+using PathReply = int (*)(ValkeyModuleCtx*, const std::vector<PathMatch>&, bool legacy);
+
+// Check the key before parsing. Borrow the cached path only for evaluation.
+// The reply must consume matches synchronously because the budget owns
+// temporary scalar views into compact arrays.
+static int ReadOptionalPath(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc, PathReply reply) {
   if (argc < 2 || argc > 3) return ValkeyModule_WrongArity(ctx);
   ValkeyModule_AutoMemory(ctx);
 
   auto* root = OpenReadOnly(ctx, argv[1], nullptr);
   if (!root) return VALKEYMODULE_OK;
 
-  JsonPath path;
-  if (argc == 3) {
-    if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
-  } else {
-    path.segments.push_back({PathSegType::kRoot, {}, 0, {}});
-    path.is_legacy = true;
-  }
-
+  static const JsonPath legacy_root{{PathSegment{}}, true};
+  const auto* path = argc == 3 ? ParsePathFromArgCached(ctx, argv[2]) : &legacy_root;
+  if (!path) return VALKEYMODULE_OK;
+  const bool legacy = path->is_legacy;
   EvalBudget budget;
   budget.read_only = true;
-  auto matches = EvaluatePath(path, root, budget);
+  const auto matches = EvaluatePath(*path, root, budget);
   if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
+  if (legacy && matches.empty()) return ValkeyModule_ReplyWithNull(ctx);
+  return reply(ctx, matches, legacy);
+}
 
-  if (path.is_legacy) {
-    if (matches.empty()) return ValkeyModule_ReplyWithNull(ctx);
-    return ValkeyModule_ReplyWithSimpleString(ctx, JsonTypeName(matches[0].value->Type()));
-  }
-
+// A legacy miss has already returned null. JSONPath retains every match,
+// including duplicates and null replies for values of the wrong type.
+template <auto ReplyValue>
+static int ReplyScalars(ValkeyModuleCtx* ctx, const std::vector<PathMatch>& matches, bool legacy) {
+  if (legacy) return ReplyValue(ctx, *matches.front().value);
   ValkeyModule_ReplyWithArray(ctx, matches.size());
-  for (auto& m : matches) {
-    ValkeyModule_ReplyWithSimpleString(ctx, JsonTypeName(m.value->Type()));
-  }
+  for (const auto& match : matches) ReplyValue(ctx, *match.value);
   return VALKEYMODULE_OK;
+}
+
+// --- JSON.TYPE ---
+static int ReplyType(ValkeyModuleCtx* ctx, const JsonValue& value) {
+  return ValkeyModule_ReplyWithSimpleString(ctx, JsonTypeName(value.Type()));
+}
+
+static int CmdType(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  return ReadOptionalPath(ctx, argv, argc, ReplyScalars<ReplyType>);
 }
 
 // --- JSON array commands ---
@@ -1039,38 +1049,13 @@ static int CmdArrIndex(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc
 }
 
 // --- JSON.ARRLEN ---
+static int ReplyArrLen(ValkeyModuleCtx* ctx, const JsonValue& value) {
+  if (!value.IsArray()) return ValkeyModule_ReplyWithNull(ctx);
+  return ValkeyModule_ReplyWithLongLong(ctx, value.ArrayLen());
+}
+
 static int CmdArrLen(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  if (argc < 2 || argc > 3) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  auto* root = OpenReadOnly(ctx, argv[1], nullptr);
-  if (!root) return VALKEYMODULE_OK;
-
-  JsonPath path;
-  if (argc == 3) {
-    if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
-  } else {
-    path.segments.push_back({PathSegType::kRoot, {}, 0, {}});
-    path.is_legacy = true;
-  }
-
-  EvalBudget budget;
-  budget.read_only = true;
-  auto matches = EvaluatePath(path, root, budget);
-  if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
-
-  if (path.is_legacy) {
-    if (matches.empty()) return ValkeyModule_ReplyWithNull(ctx);
-    if (!matches[0].value->IsArray()) return ValkeyModule_ReplyWithNull(ctx);
-    return ValkeyModule_ReplyWithLongLong(ctx, matches[0].value->ArrayLen());
-  }
-
-  ValkeyModule_ReplyWithArray(ctx, matches.size());
-  for (auto& m : matches) {
-    if (!m.value->IsArray()) ValkeyModule_ReplyWithNull(ctx);
-    else ValkeyModule_ReplyWithLongLong(ctx, m.value->ArrayLen());
-  }
-  return VALKEYMODULE_OK;
+  return ReadOptionalPath(ctx, argv, argc, ReplyScalars<ReplyArrLen>);
 }
 
 // --- JSON.ARRPOP ---
@@ -1236,38 +1221,13 @@ static int CmdStrAppend(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int arg
 }
 
 // --- JSON.STRLEN ---
+static int ReplyStrLen(ValkeyModuleCtx* ctx, const JsonValue& value) {
+  if (!value.IsString()) return ValkeyModule_ReplyWithNull(ctx);
+  return ValkeyModule_ReplyWithLongLong(ctx, value.GetString().size());
+}
+
 static int CmdStrLen(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  if (argc < 2 || argc > 3) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  auto* root = OpenReadOnly(ctx, argv[1], nullptr);
-  if (!root) return VALKEYMODULE_OK;
-
-  JsonPath path;
-  if (argc == 3) {
-    if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
-  } else {
-    path.segments.push_back({PathSegType::kRoot, {}, 0, {}});
-    path.is_legacy = true;
-  }
-
-  EvalBudget budget;
-  budget.read_only = true;
-  auto matches = EvaluatePath(path, root, budget);
-  if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
-
-  if (path.is_legacy) {
-    if (matches.empty() || !matches[0].value->IsString())
-      return ValkeyModule_ReplyWithNull(ctx);
-    return ValkeyModule_ReplyWithLongLong(ctx, matches[0].value->GetString().size());
-  }
-
-  ValkeyModule_ReplyWithArray(ctx, matches.size());
-  for (auto& m : matches) {
-    if (!m.value->IsString()) ValkeyModule_ReplyWithNull(ctx);
-    else ValkeyModule_ReplyWithLongLong(ctx, m.value->GetString().size());
-  }
-  return VALKEYMODULE_OK;
+  return ReadOptionalPath(ctx, argv, argc, ReplyScalars<ReplyStrLen>);
 }
 
 __extension__ using JsonInt128 = __int128;
@@ -1622,62 +1582,19 @@ static int ReplyStructured(ValkeyModuleCtx* ctx, const std::vector<PathMatch>& m
 
 // --- JSON.OBJKEYS ---
 static int CmdObjKeys(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  if (argc < 2 || argc > 3) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  auto* root = OpenReadOnly(ctx, argv[1], nullptr);
-  if (!root) return VALKEYMODULE_OK;
-
-  JsonPath path;
-  if (argc == 3) {
-    if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
-  } else {
-    path.segments.push_back({PathSegType::kRoot, {}, 0, {}});
-    path.is_legacy = true;
-  }
-
-  EvalBudget budget;
-  budget.read_only = true;
-  auto matches = EvaluatePath(path, root, budget);
-  if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
-
-  if (path.is_legacy && matches.empty()) return ValkeyModule_ReplyWithNull(ctx);
-  return ReplyStructured(ctx, matches, path.is_legacy, true);
+  return ReadOptionalPath(ctx, argv, argc, [](ValkeyModuleCtx* out, const auto& matches, bool legacy) {
+    return ReplyStructured(out, matches, legacy, true);
+  });
 }
 
 // --- JSON.OBJLEN ---
+static int ReplyObjLen(ValkeyModuleCtx* ctx, const JsonValue& value) {
+  if (!value.IsObject()) return ValkeyModule_ReplyWithNull(ctx);
+  return ValkeyModule_ReplyWithLongLong(ctx, value.ObjectLen());
+}
+
 static int CmdObjLen(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  if (argc < 2 || argc > 3) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  auto* root = OpenReadOnly(ctx, argv[1], nullptr);
-  if (!root) return VALKEYMODULE_OK;
-
-  JsonPath path;
-  if (argc == 3) {
-    if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
-  } else {
-    path.segments.push_back({PathSegType::kRoot, {}, 0, {}});
-    path.is_legacy = true;
-  }
-
-  EvalBudget budget;
-  budget.read_only = true;
-  auto matches = EvaluatePath(path, root, budget);
-  if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
-
-  if (path.is_legacy) {
-    if (matches.empty() || !matches[0].value->IsObject())
-      return ValkeyModule_ReplyWithNull(ctx);
-    return ValkeyModule_ReplyWithLongLong(ctx, matches[0].value->ObjectLen());
-  }
-
-  ValkeyModule_ReplyWithArray(ctx, matches.size());
-  for (auto& m : matches) {
-    if (!m.value->IsObject()) ValkeyModule_ReplyWithNull(ctx);
-    else ValkeyModule_ReplyWithLongLong(ctx, m.value->ObjectLen());
-  }
-  return VALKEYMODULE_OK;
+  return ReadOptionalPath(ctx, argv, argc, ReplyScalars<ReplyObjLen>);
 }
 
 // --- JSON.CLEAR ---
@@ -2175,27 +2092,9 @@ static int CmdDebug(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 
 // --- JSON.RESP ---
 static int CmdResp(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  if (argc < 2 || argc > 3) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  auto* root = OpenReadOnly(ctx, argv[1], nullptr);
-  if (!root) return VALKEYMODULE_OK;
-
-  JsonPath path;
-  if (argc == 3) {
-    if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
-  } else {
-    path.segments.push_back({PathSegType::kRoot, {}, 0, {}});
-    path.is_legacy = true;
-  }
-
-  EvalBudget budget;
-  budget.read_only = true;
-  auto matches = EvaluatePath(path, root, budget);
-  if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
-
-  if (path.is_legacy && matches.empty()) return ValkeyModule_ReplyWithNull(ctx);
-  return ReplyStructured(ctx, matches, path.is_legacy, false);
+  return ReadOptionalPath(ctx, argv, argc, [](ValkeyModuleCtx* out, const auto& matches, bool legacy) {
+    return ReplyStructured(out, matches, legacy, false);
+  });
 }
 
 // --- Command Registration ---
