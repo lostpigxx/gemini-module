@@ -3491,6 +3491,48 @@ test_assert "INDEXMISSING and INDEXEMPTY predicates work and validate schema" {
   r FT.DROPINDEX p41me
 }
 
+test_assert "FT.SUG checks arguments before key type and leaves missing keys absent" {
+  set key p99suggest
+  if {[r FT.SUGLEN $key] != 0 || [r FT.SUGGET $key item] ne {} ||
+      [r FT.SUGDEL $key item] != 0 || [r EXISTS $key]} {
+    error "An empty suggestion operation created a key"
+  }
+  r SET $key sentinel
+  foreach args {{FT.SUGLEN} {FT.SUGGET item} {FT.SUGDEL item} {FT.SUGADD item 1}} {
+    lassign $args cmd
+    if {![catch {r $cmd $key {*}[lrange $args 1 end]} msg] || ![string match "WRONGTYPE*" $msg]} {
+      error "$cmd should report the existing key type, got $msg"
+    }
+  }
+  foreach {term expected} [list item "ERR invalid score" [string repeat x 1025] "ERR suggestion exceeds maximum length"] {
+    if {![catch {r FT.SUGADD $key $term nan} msg] || $msg ne $expected} {
+      error "Expected $expected before the key type error, got $msg"
+    }
+  }
+  if {[r GET $key] ne "sentinel"} { error "Wrong-type suggestion operation changed the key" }
+  r DEL $key
+}
+
+test_assert "FT.SUG updates preserve expiry and delete the key only after the last entry" {
+  set key p99ttl
+  r FT.SUGADD $key Red 2 PAYLOAD first
+  r PEXPIRE $key 60000
+  set expiry [r PEXPIRETIME $key]
+  if {$expiry <= 0 || [r FT.SUGADD $key RED 3 INCR] != 1 ||
+      [r FT.SUGADD $key redwood 4 PAYLOAD ignored PAYLOAD second] != 2} {
+    error "Expected an increment followed by a new entry"
+  }
+  set result [r FT.SUGGET $key re WITHSCORES WITHPAYLOADS]
+  if {$result ne {red 5.000000 first redwood 4.000000 second} || [r FT.SUGGET $key re MAX 1] ne "red"} {
+    error "Wrong suggestion score, payload, or limit: $result"
+  }
+  if {[r FT.SUGDEL $key missing] != 0 || [r FT.SUGDEL $key RED] != 1 ||
+      [r FT.SUGGET $key re] ne "redwood" || [r PEXPIRETIME $key] != $expiry} {
+    error "Deleting a prefix changed the remaining entry or its TTL"
+  }
+  if {[r FT.SUGDEL $key redwood] != 1 || [r EXISTS $key]} { error "Empty dictionary key survived deletion" }
+}
+
 test_assert "Master-Replica PSYNC full sync and live command replication" {
   global port module_path
 
@@ -3535,6 +3577,15 @@ test_assert "Master-Replica PSYNC full sync and live command replication" {
   if {[lindex $r_sug 0] ne "redis" || [lindex $r_sug 1] ne "db"} {
     ShutdownTestServer NOSAVE $rep_port
     error "Full PSYNC suggest dict mismatch on replica: $r_sug"
+  }
+
+  # Exercise incremental suggestion replay separately from the snapshot.
+  r FT.SUGADD p41sug redis 2.5 INCR
+  r FT.SUGADD p41sug redwood 1 PAYLOAD tree
+  r FT.SUGDEL p41sug redwood
+  if {[r WAIT 1 2000] != 1 ||
+      [redis_command $rep_fd FT.SUGGET p41sug red WITHSCORES WITHPAYLOADS] ne {redis 12.500000 db}} {
+    error "Replica did not replay suggestion increment and deletion"
   }
 
   # Live command replication after PSYNC

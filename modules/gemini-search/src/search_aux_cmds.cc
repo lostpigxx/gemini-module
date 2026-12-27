@@ -461,6 +461,49 @@ int FtSugLoadCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) 
   return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
 
+namespace {
+
+bool ParseSuggestScore(const std::string& text, double& score) {
+  char* end = nullptr;
+  score = std::strtod(text.c_str(), &end);
+  return !text.empty() && *end == '\0' && std::isfinite(score);
+}
+
+// The caller owns the open key. An empty key has no dictionary until the first ADD.
+const char* LookupSuggestDict(ValkeyModuleKey* key, SuggestDict*& dict) {
+  dict = nullptr;
+  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) return nullptr;
+  if (ValkeyModule_ModuleTypeGetType(key) != g_sug_dict_type) return VALKEYMODULE_ERRORMSG_WRONGTYPE;
+  dict = static_cast<SuggestDict*>(ValkeyModule_ModuleTypeGetValue(key));
+  return nullptr;
+}
+
+// Both live writes and replay mutate existing dictionaries in place, preserving expiry.
+// Reject overflow and capacity errors before changing the entry or its payload.
+const char* AddSuggestion(ValkeyModuleKey* key, SuggestDict*& dict, const std::string& term, double score, bool incr,
+                          const std::string& payload) {
+  if (dict) {
+    bool is_new = true;
+    if (!dict->CanAdd(term, score, incr, &is_new)) return "ERR suggestion score overflow";
+    if (is_new && dict->Len() >= kMaxSugLoadEntries) return "ERR suggestion dictionary entry limit exceeded";
+  } else {
+    dict = new SuggestDict();
+    g_live_sug_dicts.fetch_add(1, std::memory_order_relaxed);
+    ValkeyModule_ModuleTypeSetValue(key, g_sug_dict_type, dict);
+  }
+  dict->Add(term, score, incr, payload);
+  return nullptr;
+}
+
+bool DeleteSuggestion(ValkeyModuleKey* key, SuggestDict* dict, const std::string& term) {
+  if (!dict) return false;
+  const bool removed = dict->Del(term);
+  if (dict->Len() == 0) ValkeyModule_DeleteKey(key);
+  return removed;
+}
+
+}  // namespace
+
 int FtSugApplyCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc < 4) return ValkeyModule_WrongArity(ctx);
   int flags = ValkeyModule_GetContextFlags(ctx);
@@ -474,14 +517,10 @@ int FtSugApplyCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc)
   std::string_view op = ArgView(argv[2]);
   auto* key = static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_WRITE));
   if (!key) return ValkeyModule_ReplyWithError(ctx, "ERR failed to open suggest key");
-  int ktype = ValkeyModule_KeyType(key);
   SuggestDict* dict = nullptr;
-  if (ktype != VALKEYMODULE_KEYTYPE_EMPTY) {
-    if (ValkeyModule_ModuleTypeGetType(key) != g_sug_dict_type) {
-      ValkeyModule_CloseKey(key);
-      return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-    }
-    dict = static_cast<SuggestDict*>(ValkeyModule_ModuleTypeGetValue(key));
+  if (const char* error = LookupSuggestDict(key, dict)) {
+    ValkeyModule_CloseKey(key);
+    return ValkeyModule_ReplyWithError(ctx, error);
   }
 
   if (MatchArg(op, "ADD")) {
@@ -494,10 +533,8 @@ int FtSugApplyCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc)
       ValkeyModule_CloseKey(key);
       return ValkeyModule_ReplyWithError(ctx, "ERR suggestion exceeds maximum length");
     }
-    std::string score_s = ArgStr(argv[4]);
-    char* ep = nullptr;
-    double score = std::strtod(score_s.c_str(), &ep);
-    if (score_s.empty() || *ep != '\0' || !std::isfinite(score)) {
+    double score = 0;
+    if (!ParseSuggestScore(ArgStr(argv[4]), score)) {
       ValkeyModule_CloseKey(key);
       return ValkeyModule_ReplyWithError(ctx, "ERR invalid score");
     }
@@ -507,23 +544,9 @@ int FtSugApplyCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc)
       ValkeyModule_CloseKey(key);
       return ValkeyModule_ReplyWithError(ctx, "ERR suggestion payload exceeds maximum length");
     }
-    if (dict) {
-      bool is_new = true;
-      if (!dict->CanAdd(str, score, incr, &is_new)) {
-        ValkeyModule_CloseKey(key);
-        return ValkeyModule_ReplyWithError(ctx, "ERR suggestion score overflow");
-      }
-      if (is_new && dict->Len() >= kMaxSugLoadEntries) {
-        ValkeyModule_CloseKey(key);
-        return ValkeyModule_ReplyWithError(ctx, "ERR suggestion dictionary entry limit exceeded");
-      }
-    } else {
-      dict = new SuggestDict();
-      g_live_sug_dicts.fetch_add(1, std::memory_order_relaxed);
-      ValkeyModule_ModuleTypeSetValue(key, g_sug_dict_type, dict);
-    }
-    dict->Add(str, score, incr, payload);
+    const char* error = AddSuggestion(key, dict, str, score, incr, payload);
     ValkeyModule_CloseKey(key);
+    if (error) return ValkeyModule_ReplyWithError(ctx, error);
     if (!loading) ValkeyModule_ReplicateVerbatim(ctx);
     return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
   }
@@ -533,13 +556,7 @@ int FtSugApplyCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc)
       ValkeyModule_CloseKey(key);
       return ValkeyModule_WrongArity(ctx);
     }
-    std::string str = ArgStr(argv[3]);
-    if (dict) {
-      dict->Del(str);
-      if (dict->Len() == 0) {
-        ValkeyModule_DeleteKey(key);
-      }
-    }
+    DeleteSuggestion(key, dict, ArgStr(argv[3]));
     ValkeyModule_CloseKey(key);
     if (!loading) ValkeyModule_ReplicateVerbatim(ctx);
     return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
@@ -549,206 +566,137 @@ int FtSugApplyCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc)
   return ValkeyModule_ReplyWithError(ctx, "ERR invalid FT._SUGAPPLY op");
 }
 
-bool ApplyLocalSuggestCommand(ValkeyModuleCtx* ctx,
-                              const std::string& cmd_name,
-                              const std::vector<std::string>& args,
-                              bool& out_mutated,
-                              gemini_search::RpcSuggestResponse& resp) {
+namespace {
+
+enum class SuggestOp { kAdd, kDelete, kLength, kGet };
+
+const std::string kEmptyPayload;
+
+// Only used while args is alive. PAYLOAD borrows the last supplied value.
+struct SuggestCommand {
+  SuggestOp op;
+  double score = 0;
+  bool incr = false;
+  const std::string* payload = &kEmptyPayload;
+  bool fuzzy = false;
+  size_t max_results = 5;
+};
+
+// Live commands validate arguments before looking up the key. FT._SUGAPPLY has a
+// different wire format and checks the key type first.
+bool ParseSuggestCommand(const std::string& name, const std::vector<std::string>& args, SuggestCommand& cmd,
+                         std::string& error) {
+  auto fail = [&error](std::string_view message) {
+    error = message;
+    return false;
+  };
+  if (MatchArg(name, "FT.SUGADD")) {
+    if (args.size() < 3) return fail("ERR wrong number of arguments for 'FT.SUGADD' command");
+    if (args[1].size() > SuggestDict::kMaxSuggestionBytes) return fail("ERR suggestion exceeds maximum length");
+    if (!ParseSuggestScore(args[2], cmd.score)) return fail("ERR invalid score");
+    cmd.op = SuggestOp::kAdd;
+    for (size_t i = 3; i < args.size(); ++i) {
+      if (MatchArg(args[i], "INCR")) {
+        cmd.incr = true;
+      } else if (MatchArg(args[i], "PAYLOAD") && i + 1 < args.size()) {
+        cmd.payload = &args[++i];
+      }
+    }
+    if (cmd.payload->size() > kMaxSugPayloadBytes) return fail("ERR suggestion payload exceeds maximum length");
+  } else if (MatchArg(name, "FT.SUGDEL")) {
+    if (args.size() != 2) return fail("ERR wrong number of arguments for 'FT.SUGDEL' command");
+    cmd.op = SuggestOp::kDelete;
+  } else if (MatchArg(name, "FT.SUGLEN")) {
+    if (args.size() != 1) return fail("ERR wrong number of arguments for 'FT.SUGLEN' command");
+    cmd.op = SuggestOp::kLength;
+  } else if (MatchArg(name, "FT.SUGGET")) {
+    if (args.size() < 2) return fail("ERR wrong number of arguments for 'FT.SUGGET' command");
+    cmd.op = SuggestOp::kGet;
+    for (size_t i = 2; i < args.size(); ++i) {
+      if (MatchArg(args[i], "FUZZY")) {
+        cmd.fuzzy = true;
+      } else if (MatchArg(args[i], "MAX") && i + 1 < args.size()) {
+        char* end = nullptr;
+        const long count = std::strtol(args[++i].c_str(), &end, 10);
+        if (*end == '\0' && count > 0) cmd.max_results = static_cast<size_t>(count);
+      }
+    }
+  } else {
+    return fail("ERR unsupported suggest command: " + name);
+  }
+  return true;
+}
+
+// Called with a validated request and a borrowed key. Only owned results may
+// escape to the RPC worker after the key closes.
+const char* ExecuteSuggestCommand(ValkeyModuleKey* key, const SuggestCommand& cmd, const std::vector<std::string>& args,
+                                  bool& mutated, gemini_search::RpcSuggestResponse& resp) {
+  SuggestDict* dict = nullptr;
+  if (auto* error = LookupSuggestDict(key, dict)) return error;
+  switch (cmd.op) {
+    case SuggestOp::kAdd:
+      if (auto* error = AddSuggestion(key, dict, args[1], cmd.score, cmd.incr, *cmd.payload)) return error;
+      mutated = true;
+      resp.int_reply = static_cast<int64_t>(dict->Len());
+      break;
+    case SuggestOp::kDelete:
+      mutated = DeleteSuggestion(key, dict, args[1]);
+      resp.int_reply = mutated ? 1 : 0;
+      break;
+    case SuggestOp::kLength:
+      if (dict) resp.int_reply = static_cast<int64_t>(dict->Len());
+      break;
+    case SuggestOp::kGet:
+      if (dict) {
+        auto results = dict->Get(args[1], cmd.fuzzy, cmd.max_results);
+        resp.entries.reserve(results.size());
+        for (auto& entry : results) {
+          resp.entries.push_back({std::move(entry.str), entry.score, std::move(entry.payload)});
+        }
+      }
+      break;
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+bool ApplyLocalSuggestCommand(ValkeyModuleCtx* ctx, const std::string& cmd_name, const std::vector<std::string>& args,
+                              bool& out_mutated, gemini_search::RpcSuggestResponse& resp) {
   out_mutated = false;
   resp = gemini_search::RpcSuggestResponse{};
   if (!ctx || !g_sug_dict_type) {
     resp.error_msg = "ERR suggest subsystem unavailable";
     return false;
   }
-  const bool loading = (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_LOADING) != 0;
+  SuggestCommand cmd;
+  if (!ParseSuggestCommand(cmd_name, args, cmd, resp.error_msg)) return false;
 
-  if (MatchArg(cmd_name, "FT.SUGADD")) {
-    if (args.size() < 3) {
-      resp.error_msg = "ERR wrong number of arguments for 'FT.SUGADD' command";
-      return false;
-    }
-    if (args[1].size() > SuggestDict::kMaxSuggestionBytes) {
-      resp.error_msg = "ERR suggestion exceeds maximum length";
-      return false;
-    }
-    char* ep = nullptr;
-    double score = std::strtod(args[2].c_str(), &ep);
-    if (args[2].empty() || *ep != '\0' || !std::isfinite(score)) {
-      resp.error_msg = "ERR invalid score";
-      return false;
-    }
-    bool incr = false;
-    std::string payload;
-    for (size_t i = 3; i < args.size(); i++) {
-      if (MatchArg(args[i], "INCR")) {
-        incr = true;
-      } else if (MatchArg(args[i], "PAYLOAD") && i + 1 < args.size()) {
-        i++;
-        payload = args[i];
-      }
-    }
-    if (payload.size() > kMaxSugPayloadBytes) {
-      resp.error_msg = "ERR suggestion payload exceeds maximum length";
-      return false;
-    }
-    ValkeyModuleString* kstr = ValkeyModule_CreateString(ctx, args[0].data(), args[0].size());
-    auto* key = static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, kstr, VALKEYMODULE_WRITE));
-    ValkeyModule_FreeString(ctx, kstr);
-    if (!key) {
-      resp.error_msg = "ERR failed to open suggest key";
-      return false;
-    }
-    int ktype = ValkeyModule_KeyType(key);
-    SuggestDict* dict = nullptr;
-    if (ktype != VALKEYMODULE_KEYTYPE_EMPTY) {
-      if (ValkeyModule_ModuleTypeGetType(key) != g_sug_dict_type) {
-        ValkeyModule_CloseKey(key);
-        resp.error_msg = VALKEYMODULE_ERRORMSG_WRONGTYPE;
-        return false;
-      }
-      dict = static_cast<SuggestDict*>(ValkeyModule_ModuleTypeGetValue(key));
-    }
-    if (dict) {
-      bool is_new = true;
-      if (!dict->CanAdd(args[1], score, incr, &is_new)) {
-        ValkeyModule_CloseKey(key);
-        resp.error_msg = "ERR suggestion score overflow";
-        return false;
-      }
-      if (is_new && dict->Len() >= kMaxSugLoadEntries) {
-        ValkeyModule_CloseKey(key);
-        resp.error_msg = "ERR suggestion dictionary entry limit exceeded";
-        return false;
-      }
-    } else {
-      dict = new SuggestDict();
-      g_live_sug_dicts.fetch_add(1, std::memory_order_relaxed);
-      ValkeyModule_ModuleTypeSetValue(key, g_sug_dict_type, dict);
-    }
-    dict->Add(args[1], score, incr, payload);
-    size_t new_len = dict->Len();
+  const bool write = cmd.op == SuggestOp::kAdd || cmd.op == SuggestOp::kDelete;
+  auto* name = ValkeyModule_CreateString(ctx, args[0].data(), args[0].size());
+  auto* key = ValkeyModule_OpenKey(ctx, name, write ? VALKEYMODULE_WRITE : VALKEYMODULE_READ);
+  ValkeyModule_FreeString(ctx, name);
+  if (!key && write) {
+    resp.error_msg = "ERR failed to open suggest key";
+    return false;
+  }
+  if (key) {
+    const char* error = ExecuteSuggestCommand(key, cmd, args, out_mutated, resp);
     ValkeyModule_CloseKey(key);
-    out_mutated = true;
-    if (!loading) {
-      ReplicateSugApplyAdd(ctx, args[0], args[1], score, incr, payload);
+    if (error) {
+      resp.error_msg = error;
+      return false;
     }
-    resp.ok = true;
-    resp.int_reply = static_cast<int64_t>(new_len);
-    return true;
   }
 
-  if (MatchArg(cmd_name, "FT.SUGDEL")) {
-    if (args.size() != 2) {
-      resp.error_msg = "ERR wrong number of arguments for 'FT.SUGDEL' command";
-      return false;
-    }
-    ValkeyModuleString* kstr = ValkeyModule_CreateString(ctx, args[0].data(), args[0].size());
-    auto* key = static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, kstr, VALKEYMODULE_WRITE));
-    ValkeyModule_FreeString(ctx, kstr);
-    if (!key) {
-      resp.error_msg = "ERR failed to open suggest key";
-      return false;
-    }
-    int ktype = ValkeyModule_KeyType(key);
-    SuggestDict* dict = nullptr;
-    if (ktype != VALKEYMODULE_KEYTYPE_EMPTY) {
-      if (ValkeyModule_ModuleTypeGetType(key) != g_sug_dict_type) {
-        ValkeyModule_CloseKey(key);
-        resp.error_msg = VALKEYMODULE_ERRORMSG_WRONGTYPE;
-        return false;
-      }
-      dict = static_cast<SuggestDict*>(ValkeyModule_ModuleTypeGetValue(key));
-    }
-    bool removed = false;
-    if (dict) {
-      removed = dict->Del(args[1]);
-      if (dict->Len() == 0) {
-        ValkeyModule_DeleteKey(key);
-      }
-    }
-    ValkeyModule_CloseKey(key);
-    out_mutated = removed;
-    if (removed && !loading) {
+  if (out_mutated && (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_LOADING) == 0) {
+    if (cmd.op == SuggestOp::kAdd)
+      ReplicateSugApplyAdd(ctx, args[0], args[1], cmd.score, cmd.incr, *cmd.payload);
+    else
       ReplicateSugApplyDel(ctx, args[0], args[1]);
-    }
-    resp.ok = true;
-    resp.int_reply = removed ? 1 : 0;
-    return true;
   }
-
-  if (MatchArg(cmd_name, "FT.SUGLEN")) {
-    if (args.size() != 1) {
-      resp.error_msg = "ERR wrong number of arguments for 'FT.SUGLEN' command";
-      return false;
-    }
-    ValkeyModuleString* kstr = ValkeyModule_CreateString(ctx, args[0].data(), args[0].size());
-    auto* key = static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, kstr, VALKEYMODULE_READ));
-    ValkeyModule_FreeString(ctx, kstr);
-    size_t len = 0;
-    if (key) {
-      int ktype = ValkeyModule_KeyType(key);
-      if (ktype != VALKEYMODULE_KEYTYPE_EMPTY) {
-        if (ValkeyModule_ModuleTypeGetType(key) != g_sug_dict_type) {
-          ValkeyModule_CloseKey(key);
-          resp.error_msg = VALKEYMODULE_ERRORMSG_WRONGTYPE;
-          return false;
-        }
-        auto* dict = static_cast<const SuggestDict*>(ValkeyModule_ModuleTypeGetValue(key));
-        if (dict) len = dict->Len();
-      }
-      ValkeyModule_CloseKey(key);
-    }
-    resp.ok = true;
-    resp.int_reply = static_cast<int64_t>(len);
-    return true;
-  }
-
-  if (MatchArg(cmd_name, "FT.SUGGET")) {
-    if (args.size() < 2) {
-      resp.error_msg = "ERR wrong number of arguments for 'FT.SUGGET' command";
-      return false;
-    }
-    bool fuzzy = false;
-    size_t max_results = 5;
-    for (size_t i = 2; i < args.size(); i++) {
-      if (MatchArg(args[i], "FUZZY")) {
-        fuzzy = true;
-      } else if (MatchArg(args[i], "MAX") && i + 1 < args.size()) {
-        i++;
-        char* ep = nullptr;
-        long v = std::strtol(args[i].c_str(), &ep, 10);
-        if (*ep == '\0' && v > 0) max_results = static_cast<size_t>(v);
-      }
-    }
-    ValkeyModuleString* kstr = ValkeyModule_CreateString(ctx, args[0].data(), args[0].size());
-    auto* key = static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, kstr, VALKEYMODULE_READ));
-    ValkeyModule_FreeString(ctx, kstr);
-    resp.ok = true;
-    if (key) {
-      int ktype = ValkeyModule_KeyType(key);
-      if (ktype != VALKEYMODULE_KEYTYPE_EMPTY) {
-        if (ValkeyModule_ModuleTypeGetType(key) != g_sug_dict_type) {
-          ValkeyModule_CloseKey(key);
-          resp.ok = false;
-          resp.error_msg = VALKEYMODULE_ERRORMSG_WRONGTYPE;
-          return false;
-        }
-        auto* dict = static_cast<const SuggestDict*>(ValkeyModule_ModuleTypeGetValue(key));
-        if (dict) {
-          auto results = dict->Get(args[1], fuzzy, max_results);
-          resp.entries.reserve(results.size());
-          for (auto& e : results) {
-            resp.entries.push_back({std::move(e.str), e.score, std::move(e.payload)});
-          }
-        }
-      }
-      ValkeyModule_CloseKey(key);
-    }
-    return true;
-  }
-
-  resp.error_msg = "ERR unsupported suggest command: " + cmd_name;
-  return false;
+  resp.ok = true;
+  return true;
 }
 
 // FT.SUGADD <dict> <string> <score> [INCR] [PAYLOAD <payload>]
@@ -761,10 +709,8 @@ int FtSugAddCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
   if (ArgView(argv[2]).size() > SuggestDict::kMaxSuggestionBytes) {
     return ValkeyModule_ReplyWithError(ctx, "ERR suggestion exceeds maximum length");
   }
-  std::string score_str(ArgView(argv[3]));
-  char* ep = nullptr;
-  double score_check = std::strtod(score_str.c_str(), &ep);
-  if (score_str.empty() || *ep != '\0' || !std::isfinite(score_check)) {
+  double score_check = 0;
+  if (!ParseSuggestScore(ArgStr(argv[3]), score_check)) {
     return ValkeyModule_ReplyWithError(ctx, "ERR invalid score");
   }
   for (int i = 4; i < argc; i++) {
@@ -807,7 +753,6 @@ int FtSugGetCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
   if (argc < 3) return ValkeyModule_WrongArity(ctx);
   ValkeyModule_AutoMemory(ctx);
 
-  std::string dict_name(ArgView(argv[1]));
   bool withscores = false;
   bool withpayloads = false;
   for (int i = 3; i < argc; i++) {
@@ -822,8 +767,8 @@ int FtSugGetCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
   if (gemini_search::ClusterManager::Instance().IsClusterScatterEnabled()) {
     gemini_search::ClusterSuggestPlan splan;
     splan.cmd_name = "FT.SUGGET";
+    splan.dict_name = args.front();
     splan.args = std::move(args);
-    splan.dict_name = dict_name;
     splan.is_write = false;
     splan.sugget_withscores = withscores;
     splan.sugget_withpayloads = withpayloads;
