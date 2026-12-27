@@ -2,6 +2,7 @@
 #include "stemmer.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <cmath>
@@ -1432,13 +1433,13 @@ struct Parser {
         params(opts.params),
         schema(opts.schema.get()) {}
 
-  bool ResolveParam(const std::string& tok, std::string& resolved) {
+  bool ResolveParam(std::string_view tok, std::string& resolved) {
     if (tok.size() >= 2 && tok[0] == '$') {
       if (!params) {
         error_msg = "ERR query param not found";
         return false;
       }
-      auto it = params->find(tok.substr(1));
+      auto it = params->find(std::string(tok.substr(1)));
       if (it == params->end()) {
         error_msg = "ERR query param not found";
         return false;
@@ -1474,16 +1475,14 @@ struct Parser {
     return std::string::npos;
   }
 
-  // Detect and strip prefix/fuzzy/optional modifiers from a raw token.
-  // Returns the cleaned base term and fills the modifier.
-  static std::string StripModifiers(const std::string& raw, TextTermModifier& mod) {
-    std::string s = raw;
+  // Strip modifiers on a borrowed token. Only the lowercased base needs storage.
+  static std::string StripModifiers(std::string_view s, TextTermModifier& mod) {
     mod = {};
 
     // Optional: leading ~
     if (!s.empty() && s[0] == '~') {
       mod.is_optional = true;
-      s = s.substr(1);
+      s.remove_prefix(1);
     }
 
     // Fuzzy: wrapped in % pairs (1-3 deep)
@@ -1503,22 +1502,21 @@ struct Parser {
       s = s.substr(1, s.size() - 2);
     } else if (lead_star) {
       mod.is_suffix = true;
-      s = s.substr(1);
+      s.remove_prefix(1);
     } else if (!s.empty() && s.back() == '*') {
       mod.is_prefix = true;
-      s.pop_back();
+      s.remove_suffix(1);
     }
 
-    // Lowercase the base
-    for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return s;
+    std::string base(s);
+    for (auto& c : base) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return base;
   }
 
   // Parse a text body (possibly multi-word) into terms with modifiers.
   // Used for @field:(term1 %term2% hel*) and bare terms.
-  bool ParseTextTermsWithModifiers(const std::string& body,
-                                    std::vector<std::string>& terms,
-                                    std::vector<TextTermModifier>& mods) {
+  bool ParseTextTermsWithModifiers(std::string_view body, std::vector<std::string>& terms,
+                                   std::vector<TextTermModifier>& mods) {
     terms.clear();
     mods.clear();
     bool removed_stopword = false;
@@ -1528,9 +1526,8 @@ struct Parser {
       if (i >= body.size()) break;
       size_t start = i;
       while (i < body.size() && body[i] != ' ' && body[i] != '\t') i++;
-      std::string raw = body.substr(start, i - start);
       TextTermModifier mod;
-      std::string base = StripModifiers(raw, mod);
+      std::string base = StripModifiers(body.substr(start, i - start), mod);
       if (base.empty()) continue;
       if (!mod.is_prefix && !mod.is_suffix && !mod.is_infix &&
           !mod.fuzzy_dist && !mod.is_optional) {
@@ -1555,354 +1552,325 @@ struct Parser {
     return removed_stopword && terms.empty();
   }
 
-  // Parse a @field:{...} or @field:[...] leaf, starting at '@'
-  bool ParseFieldExpr(QueryNode& out) {
-    if (Peek() != '@') {
-      error_msg = "ERR syntax error: expected @";
-      return false;
-    }
-    pos++;
+  static std::string_view TrimSpaces(std::string_view text) {
+    const auto first = text.find_first_not_of(" \t");
+    if (first == std::string_view::npos) return {};
+    return text.substr(first, text.find_last_not_of(" \t") - first + 1);
+  }
 
-    size_t field_start = pos;
-    while (pos < input.size() && input[pos] != ':') {
-      pos++;
+  static bool IsKeyword(std::string_view token, std::string_view uppercase) {
+    if (token.size() != uppercase.size()) return false;
+    for (size_t i = 0; i < token.size(); ++i) {
+      if (std::toupper(static_cast<unsigned char>(token[i])) != uppercase[i]) return false;
     }
-    if (pos >= input.size() || input[pos] != ':') {
-      error_msg = "ERR syntax error: expected : after field name";
-      return false;
-    }
-    std::string field_name = input.substr(field_start, pos - field_start);
-    if (field_name.empty()) {
-      error_msg = "ERR syntax error: empty field name";
-      return false;
-    }
-    pos++;  // skip ':'
+    return true;
+  }
 
-    if (pos >= input.size()) {
-      error_msg = "ERR syntax error: unexpected end after :";
+  bool ParseTagValues(std::string_view body, QueryNode& out) {
+    if (body.empty()) {
+      error_msg = "ERR syntax error: empty tag value";
+      return false;
+    }
+    if (body.back() == '|') {
+      error_msg = "ERR syntax error: trailing | in tag value list";
       return false;
     }
 
-    if (input[pos] == '{') {
-      // TAG match
-      size_t close = FindClosing('{', '}', pos + 1);
-      if (close == std::string::npos) {
-        error_msg = "ERR syntax error: expected closing }";
+    std::vector<std::string> values;
+    while (!body.empty()) {
+      const auto pipe = body.find('|');
+      const auto value = body.substr(0, pipe);
+      if (value.empty()) {
+        error_msg = "ERR syntax error: empty tag value in OR list";
         return false;
       }
-      std::string body = input.substr(pos + 1, close - pos - 1);
-      pos = close + 1;
-
-      if (body.empty()) {
-        error_msg = "ERR syntax error: empty tag value";
-        return false;
+      // Only parameter references are trimmed. Spaces in literal tags are significant.
+      const auto token = TrimSpaces(value);
+      if (token.starts_with('$')) {
+        if (!ResolveParam(token, values.emplace_back())) return false;
+      } else {
+        values.emplace_back(value);
       }
-      if (body.back() == '|') {
-        error_msg = "ERR syntax error: trailing | in tag value list";
-        return false;
-      }
+      if (pipe == std::string_view::npos) break;
+      body.remove_prefix(pipe + 1);
+    }
 
-      std::vector<std::string> values;
-      size_t vp = 0;
-      while (vp < body.size()) {
-        size_t pipe = body.find('|', vp);
-        if (pipe == std::string::npos) pipe = body.size();
-        std::string val = body.substr(vp, pipe - vp);
-        if (val.empty()) {
-          error_msg = "ERR syntax error: empty tag value in OR list";
-          return false;
-        }
-        size_t ts = val.find_first_not_of(" \t");
-        size_t te = val.find_last_not_of(" \t");
-        if (ts != std::string::npos && val[ts] == '$') {
-          std::string param_tok = val.substr(ts, te - ts + 1);
-          std::string resolved;
-          if (!ResolveParam(param_tok, resolved)) return false;
-          val = std::move(resolved);
-        }
-        values.push_back(std::move(val));
-        vp = pipe + 1;
-      }
+    out.type = QueryNode::Type::kTagMatch;
+    out.tag_values = std::move(values);
+    return true;
+  }
 
-      out.type = QueryNode::Type::kTagMatch;
-      out.field_name = std::move(field_name);
-      out.tag_values = std::move(values);
+  bool ResolveNumericToken(std::string_view token, std::string& resolved) {
+    if (token.size() >= 3 && token.starts_with("($")) {
+      if (!ResolveParam(token.substr(1), resolved)) return false;
+      resolved.insert(0, 1, '(');
       return true;
     }
+    return ResolveParam(token, resolved);
+  }
 
-    if (input[pos] == '[') {
-      // Numeric range or GEO filter
-      size_t close = FindClosing('[', ']', pos + 1);
-      if (close == std::string::npos) {
-        error_msg = "ERR syntax error: expected closing ]";
-        return false;
-      }
-      std::string body = input.substr(pos + 1, close - pos - 1);
-      pos = close + 1;
+  bool ParseNumericRange(std::string_view lower, std::string_view upper, QueryNode& out) {
+    // Missing parameters on either side take precedence over an invalid bound.
+    std::string min_token, max_token;
+    if (!ResolveNumericToken(lower, min_token) || !ResolveNumericToken(upper, max_token)) return false;
+    double min, max;
+    bool min_exclusive, max_exclusive;
+    if (!ParseNumericBound(min_token, min, min_exclusive)) {
+      error_msg = "ERR syntax error: invalid numeric min value";
+      return false;
+    }
+    if (!ParseNumericBound(max_token, max, max_exclusive)) {
+      error_msg = "ERR syntax error: invalid numeric max value";
+      return false;
+    }
 
-      if (body.empty()) {
-        error_msg = "ERR syntax error: empty range expression";
-        return false;
-      }
+    out.type = QueryNode::Type::kNumericRange;
+    out.range_min = min;
+    out.range_max = max;
+    out.min_exclusive = min_exclusive;
+    out.max_exclusive = max_exclusive;
+    return true;
+  }
 
-      // Tokenize by spaces to distinguish numeric (2 tokens) from geo (4 tokens)
-      std::vector<std::string> tokens;
-      {
-        size_t ti = 0;
-        while (ti < body.size()) {
-          while (ti < body.size() && body[ti] == ' ') ti++;
-          if (ti >= body.size()) break;
-          size_t ts = ti;
-          while (ti < body.size() && body[ti] != ' ') ti++;
-          tokens.push_back(body.substr(ts, ti - ts));
-        }
-      }
+  static std::optional<GeoShapeOp> ShapeOperator(std::string_view token) {
+    if (IsKeyword(token, "WITHIN")) return GeoShapeOp::kWithin;
+    if (IsKeyword(token, "CONTAINS")) return GeoShapeOp::kContains;
+    if (IsKeyword(token, "INTERSECTS")) return GeoShapeOp::kIntersects;
+    if (IsKeyword(token, "DISJOINT")) return GeoShapeOp::kDisjoint;
+    return std::nullopt;
+  }
 
-      if (tokens.size() == 4) {
-        // GEO filter: @field:[lon lat radius unit]
-        std::string t0, t1, t2, t3;
-        if (!ResolveParam(tokens[0], t0) || !ResolveParam(tokens[1], t1) ||
-            !ResolveParam(tokens[2], t2) || !ResolveParam(tokens[3], t3)) {
-          return false;
-        }
-        char* ep1 = nullptr;
-        char* ep2 = nullptr;
-        char* ep3 = nullptr;
-        double lon = std::strtod(t0.c_str(), &ep1);
-        double lat = std::strtod(t1.c_str(), &ep2);
-        double radius = std::strtod(t2.c_str(), &ep3);
-        GeoUnit unit;
-        if (*ep1 != '\0' || *ep2 != '\0' || *ep3 != '\0' ||
-            std::isnan(lon) || std::isnan(lat) || std::isnan(radius) ||
-            radius < 0 || !ParseGeoUnit(t3, unit)) {
-          error_msg = "ERR syntax error: expected [lon lat radius m|km|mi|ft]";
-          return false;
-        }
-        out.type = QueryNode::Type::kGeoFilter;
-        out.field_name = std::move(field_name);
-        out.geo_lon = lon;
-        out.geo_lat = lat;
-        out.geo_radius = radius;
-        out.geo_unit = unit;
-        return true;
-      }
+  bool ParseGeoFilter(const std::array<std::string_view, 4>& tokens, QueryNode& out) {
+    std::array<std::string, 4> args;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+      if (!ResolveParam(tokens[i], args[i])) return false;
+    }
+    char* lon_end = nullptr;
+    char* lat_end = nullptr;
+    char* radius_end = nullptr;
+    const double lon = std::strtod(args[0].c_str(), &lon_end);
+    const double lat = std::strtod(args[1].c_str(), &lat_end);
+    const double radius = std::strtod(args[2].c_str(), &radius_end);
+    GeoUnit unit;
+    if (*lon_end != '\0' || *lat_end != '\0' || *radius_end != '\0' || std::isnan(lon) || std::isnan(lat) ||
+        std::isnan(radius) || radius < 0 || !ParseGeoUnit(args[3], unit)) {
+      error_msg = "ERR syntax error: expected [lon lat radius m|km|mi|ft]";
+      return false;
+    }
+    out.type = QueryNode::Type::kGeoFilter;
+    out.geo_lon = lon;
+    out.geo_lat = lat;
+    out.geo_radius = radius;
+    out.geo_unit = unit;
+    return true;
+  }
 
-      if (tokens.size() == 3) {
-        std::string op_upper = tokens[0];
-        for (auto& c : op_upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-        if (op_upper == "VECTOR_RANGE" && !tokens[2].empty() && tokens[2][0] == '$') {
-          std::string rad_str;
-          if (!ResolveParam(tokens[1], rad_str)) return false;
-          char* ep = nullptr;
-          double radius = std::strtod(rad_str.c_str(), &ep);
-          if (*ep != '\0' || std::isnan(radius) || radius < 0) {
-            error_msg = "ERR syntax error: VECTOR_RANGE radius must be a non-negative number";
-            return false;
-          }
-          out.type = QueryNode::Type::kVectorRange;
-          out.field_name = std::move(field_name);
-          out.vec_radius = radius;
-          out.vec_param_name = tokens[2].substr(1);
-          // Optional =>{$YIELD_DISTANCE_AS: alias}
-          size_t save_pos = pos;
-          SkipSpaces();
-          if (pos + 2 < input.size() && input[pos] == '=' && input[pos + 1] == '>') {
-            size_t p2 = pos + 2;
-            while (p2 < input.size() && (input[p2] == ' ' || input[p2] == '\t')) p2++;
-            if (p2 < input.size() && input[p2] == '{') {
-              size_t c2 = FindClosing('{', '}', p2 + 1);
-              if (c2 != std::string::npos) {
-                std::string attrs = input.substr(p2 + 1, c2 - p2 - 1);
-                size_t colon = attrs.find(':');
-                if (colon != std::string::npos) {
-                  std::string k = attrs.substr(0, colon);
-                  std::string v = attrs.substr(colon + 1);
-                  auto Trim = [](std::string& s) {
-                    size_t a = s.find_first_not_of(" \t");
-                    if (a == std::string::npos) { s.clear(); return; }
-                    size_t b = s.find_last_not_of(" \t");
-                    s = s.substr(a, b - a + 1);
-                  };
-                  Trim(k);
-                  Trim(v);
-                  std::string ku = k;
-                  for (auto& ch : ku) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-                  if (ku == "$YIELD_DISTANCE_AS" && !v.empty()) {
-                    out.vec_score_alias = v;
-                  }
-                }
-                pos = c2 + 1;
-              } else {
-                pos = save_pos;
-              }
-            } else {
-              pos = save_pos;
-            }
-          } else {
-            pos = save_pos;
-          }
-          return true;
-        }
-      }
+  // Commit the cursor only for a complete =>{...} block. Unknown attributes
+  // consume the block too. A dangling arrow stays visible to the enclosing query.
+  void ParseVectorAttributes(QueryNode& out) {
+    const auto arrow = input.find_first_not_of(" \t", pos);
+    if (arrow == std::string::npos || input.compare(arrow, 2, "=>") != 0) return;
+    const auto open = input.find_first_not_of(" \t", arrow + 2);
+    if (open == std::string::npos || input[open] != '{') return;
+    const auto close = FindClosing('{', '}', open + 1);
+    if (close == std::string::npos) return;
+    pos = close + 1;
 
-      if (tokens.size() == 2) {
-        // Check for GEOSHAPE query: @field:[WITHIN|CONTAINS|INTERSECTS|DISJOINT $param]
-        std::string op_upper = tokens[0];
-        for (auto& c : op_upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-        if ((op_upper == "WITHIN" || op_upper == "CONTAINS" ||
-             op_upper == "INTERSECTS" || op_upper == "DISJOINT") &&
-            !tokens[1].empty() && tokens[1][0] == '$') {
-          GeoShapeOp gs_op;
-          if (op_upper == "WITHIN") gs_op = GeoShapeOp::kWithin;
-          else if (op_upper == "CONTAINS") gs_op = GeoShapeOp::kContains;
-          else if (op_upper == "INTERSECTS") gs_op = GeoShapeOp::kIntersects;
-          else gs_op = GeoShapeOp::kDisjoint;
+    const auto attrs = std::string_view(input).substr(open + 1, close - open - 1);
+    const auto colon = attrs.find(':');
+    if (colon == std::string_view::npos) return;
+    const auto key = TrimSpaces(attrs.substr(0, colon));
+    const auto value = TrimSpaces(attrs.substr(colon + 1));
+    if (IsKeyword(key, "$YIELD_DISTANCE_AS") && !value.empty()) out.vec_score_alias = value;
+  }
+
+  bool ParseVectorRange(std::string_view radius_token, std::string_view param, QueryNode& out) {
+    std::string text;
+    if (!ResolveParam(radius_token, text)) return false;
+    char* end = nullptr;
+    const double radius = std::strtod(text.c_str(), &end);
+    if (*end != '\0' || std::isnan(radius) || radius < 0) {
+      error_msg = "ERR syntax error: VECTOR_RANGE radius must be a non-negative number";
+      return false;
+    }
+    out.type = QueryNode::Type::kVectorRange;
+    out.vec_radius = radius;
+    out.vec_param_name = param.substr(1);
+    ParseVectorAttributes(out);
+    return true;
+  }
+
+  // Range tokens borrow input and use spaces only, unlike text tokens. A fifth
+  // token is sufficient to reject the arity before resolving any parameters.
+  bool ParseRange(std::string_view body, QueryNode& out) {
+    if (body.empty()) {
+      error_msg = "ERR syntax error: empty range expression";
+      return false;
+    }
+    std::array<std::string_view, 4> tokens;
+    size_t count = 0;
+    size_t start = body.find_first_not_of(' ');
+    while (start != std::string_view::npos && count < tokens.size()) {
+      const auto end = body.find(' ', start);
+      tokens[count++] = body.substr(start, end - start);
+      start = end == std::string_view::npos ? end : body.find_first_not_of(' ', end);
+    }
+    if (count == 4 && start == std::string_view::npos) return ParseGeoFilter(tokens, out);
+    if (count == 3 && IsKeyword(tokens[0], "VECTOR_RANGE") && tokens[2].starts_with('$')) {
+      return ParseVectorRange(tokens[1], tokens[2], out);
+    }
+    if (count == 2) {
+      if (tokens[1].starts_with('$')) {
+        if (auto op = ShapeOperator(tokens[0])) {
           out.type = QueryNode::Type::kGeoShapeQuery;
-          out.field_name = std::move(field_name);
-          out.geoshape_op = gs_op;
+          out.geoshape_op = *op;
           out.geoshape_param_name = tokens[1].substr(1);
           return true;
         }
       }
-
-      if (tokens.size() != 2) {
-        error_msg = "ERR syntax error: expected numeric range [min max] or geo filter [lon lat radius unit]";
-        return false;
-      }
-
-      // Numeric range (2 tokens), supporting $param and ($param
-      auto ResolveNumericTok = [&](const std::string& tok, std::string& resolved) -> bool {
-        if (tok.size() >= 3 && tok[0] == '(' && tok[1] == '$') {
-          std::string inner;
-          if (!ResolveParam(tok.substr(1), inner)) return false;
-          resolved = "(" + inner;
-          return true;
-        }
-        return ResolveParam(tok, resolved);
-      };
-      std::string min_tok, max_tok;
-      if (!ResolveNumericTok(tokens[0], min_tok) || !ResolveNumericTok(tokens[1], max_tok)) {
-        return false;
-      }
-      double min_val, max_val;
-      bool min_excl, max_excl;
-      if (!ParseNumericBound(min_tok, min_val, min_excl)) {
-        error_msg = "ERR syntax error: invalid numeric min value";
-        return false;
-      }
-      if (!ParseNumericBound(max_tok, max_val, max_excl)) {
-        error_msg = "ERR syntax error: invalid numeric max value";
-        return false;
-      }
-
-      out.type = QueryNode::Type::kNumericRange;
-      out.field_name = std::move(field_name);
-      out.range_min = min_val;
-      out.range_max = max_val;
-      out.min_exclusive = min_excl;
-      out.max_exclusive = max_excl;
-      return true;
+      return ParseNumericRange(tokens[0], tokens[1], out);
     }
+    error_msg = "ERR syntax error: expected numeric range [min max] or geo filter [lon lat radius unit]";
+    return false;
+  }
 
-    // TEXT phrase match: @field:"phrase"
-    if (input[pos] == '"') {
-      pos++;
-      size_t start = pos;
-      while (pos < input.size() && input[pos] != '"') pos++;
-      if (pos >= input.size()) {
-        error_msg = "ERR syntax error: unclosed quote";
-        return false;
-      }
-      std::string body = input.substr(start, pos - start);
-      pos++;
-      auto terms = (custom_dict && !custom_dict->empty())
-                       ? TextIndex::TokenizeWithDict(body, *custom_dict, false)
-                       : TextIndex::TokenizeRaw(body);
-      if (terms.empty()) {
-        error_msg = "ERR syntax error: empty phrase";
-        return false;
-      }
-      out.type = QueryNode::Type::kTextMatch;
-      out.field_name = std::move(field_name);
-      out.text_terms = std::move(terms);
-      out.is_phrase = true;
-      return true;
+  bool ParsePhrase(QueryNode& out, std::string_view field = {}) {
+    const size_t start = ++pos;
+    while (pos < input.size() && input[pos] != '"') pos++;
+    if (pos >= input.size()) {
+      error_msg = "ERR syntax error: unclosed quote";
+      return false;
     }
+    const std::string body = input.substr(start, pos - start);
+    pos++;
+    auto terms = (custom_dict && !custom_dict->empty()) ? TextIndex::TokenizeWithDict(body, *custom_dict, false)
+                                                        : TextIndex::TokenizeRaw(body);
+    if (terms.empty()) {
+      error_msg = "ERR syntax error: empty phrase";
+      return false;
+    }
+    out.type = QueryNode::Type::kTextMatch;
+    out.field_name = field;
+    out.text_terms = std::move(terms);
+    out.is_phrase = true;
+    return true;
+  }
 
-    // TEXT match: @field:(expr) — parse full boolean expression and scope unscoped text leaves to field_name
-    if (input[pos] == '(') {
-      pos++;  // skip '('
+  static void ApplyTextScope(QueryNode& node, std::string_view field) {
+    if (node.type == QueryNode::Type::kTextMatch && node.field_name.empty()) node.field_name = field;
+    for (auto& child : node.children) ApplyTextScope(child, field);
+  }
+
+  bool ParseGroup(QueryNode& out, std::string_view field = {}) {
+    pos++;  // '('
+    if (!field.empty()) {
       SkipSpaces();
       if (Peek() == ')') {
         error_msg = "ERR syntax error: empty text query";
         return false;
       }
-      depth++;
-      bool ok = ParseOr(out);
-      depth--;
-      if (!ok) return false;
-      SkipSpaces();
-      if (Peek() != ')') {
-        error_msg = "ERR syntax error: expected closing )";
-        return false;
-      }
-      pos++;  // skip ')'
-      auto ApplyFieldScope = [&](auto& self, QueryNode& node) -> void {
-        if (node.type == QueryNode::Type::kTextMatch && node.field_name.empty()) {
-          node.field_name = field_name;
-        }
-        for (auto& ch : node.children) {
-          self(self, ch);
-        }
-      };
-      ApplyFieldScope(ApplyFieldScope, out);
+    }
+    depth++;
+    const bool ok = ParseOr(out);
+    depth--;
+    if (!ok) return false;
+    SkipSpaces();
+    if (Peek() != ')') {
+      error_msg = "ERR syntax error: expected closing )";
+      return false;
+    }
+    pos++;
+    if (!field.empty()) ApplyTextScope(out, field);
+    return true;
+  }
+
+  static bool IsTextDelimiter(char c) { return c == ' ' || c == '\t' || c == ')' || c == '|' || c == '='; }
+
+  static bool CanStartBareTerm(unsigned char c) {
+    return std::isalnum(c) || c == '%' || c == '*' || c == '$' || c >= 0x80;
+  }
+
+  bool ParseTextTerm(QueryNode& out, std::string_view field = {}) {
+    const size_t start = pos;
+    while (pos < input.size() && input[pos] != '\0' && !IsTextDelimiter(input[pos])) pos++;
+    if (pos == start) {
+      error_msg = "ERR syntax error: expected {, [, or text term after field:";
+      return false;
+    }
+    std::string raw;
+    if (!ResolveParam(std::string_view(input).substr(start, pos - start), raw)) return false;
+    std::vector<std::string> terms;
+    std::vector<TextTermModifier> mods;
+    out.stopword_only = ParseTextTermsWithModifiers(raw, terms, mods);
+    if (terms.size() <= 1) {
+      out.type = QueryNode::Type::kTextMatch;
+      out.field_name = field;
+      out.text_terms = std::move(terms);
+      out.text_term_mods = std::move(mods);
       return true;
     }
 
-    {
-      size_t term_start = pos;
-      while (pos < input.size() && input[pos] != ' ' && input[pos] != '\t' &&
-             input[pos] != ')' && input[pos] != '|' && input[pos] != '=' &&
-             input[pos] != '\0') {
-        pos++;
-      }
-      if (pos == term_start) {
-        error_msg = "ERR syntax error: expected {, [, or text term after field:";
-        return false;
-      }
-      std::string raw = input.substr(term_start, pos - term_start);
-      if (!ResolveParam(raw, raw)) return false;
-      std::vector<std::string> terms;
-      std::vector<TextTermModifier> mods;
-      out.stopword_only = ParseTextTermsWithModifiers(raw, terms, mods);
-      if (terms.size() <= 1) {
-        out.type = QueryNode::Type::kTextMatch;
-        out.field_name = std::move(field_name);
-        out.text_terms = std::move(terms);
-        out.text_term_mods = std::move(mods);
-        return true;
-      }
-      QueryNode acc;
-      acc.type = QueryNode::Type::kTextMatch;
-      acc.field_name = field_name;
-      acc.text_terms = {std::move(terms[0])};
-      acc.text_term_mods = {mods[0]};
-      for (size_t ti = 1; ti < terms.size(); ti++) {
-        QueryNode rhs;
-        rhs.type = QueryNode::Type::kTextMatch;
-        rhs.field_name = field_name;
-        rhs.text_terms = {std::move(terms[ti])};
-        rhs.text_term_mods = {mods[ti]};
-        if (!AllowJoin()) return false;
-        QueryNode combined;
-        combined.type = QueryNode::Type::kAnd;
-        combined.children.push_back(std::move(acc));
-        combined.children.push_back(std::move(rhs));
-        acc = std::move(combined);
-      }
-      out = std::move(acc);
-      return true;
+    // Parameter expansion and CJK tokenization share the parent query's join budget.
+    auto leaf = [&](size_t index) {
+      QueryNode node;
+      node.type = QueryNode::Type::kTextMatch;
+      node.field_name = field;
+      node.text_terms.push_back(std::move(terms[index]));
+      node.text_term_mods.push_back(mods[index]);
+      return node;
+    };
+    QueryNode acc = leaf(0);
+    for (size_t i = 1; i < terms.size(); ++i) {
+      if (!AllowJoin()) return false;
+      QueryNode combined;
+      combined.type = QueryNode::Type::kAnd;
+      combined.children.reserve(2);
+      combined.children.push_back(std::move(acc));
+      combined.children.push_back(leaf(i));
+      acc = std::move(combined);
     }
+    out = std::move(acc);
+    return true;
+  }
+
+  // ParsePrimary has consumed no input yet. Views into input are local to the
+  // parser. Every field name, value and parameter name in the AST is owned.
+  bool ParseFieldExpr(QueryNode& out) {
+    const size_t start = ++pos;  // '@'
+    while (pos < input.size() && input[pos] != ':') pos++;
+    if (pos == input.size()) {
+      error_msg = "ERR syntax error: expected : after field name";
+      return false;
+    }
+    const auto field = std::string_view(input).substr(start, pos - start);
+    if (field.empty()) {
+      error_msg = "ERR syntax error: empty field name";
+      return false;
+    }
+    pos++;  // ':'
+    if (pos == input.size()) {
+      error_msg = "ERR syntax error: unexpected end after :";
+      return false;
+    }
+
+    const char open = input[pos];
+    if (open == '(') return ParseGroup(out, field);
+    if (open == '"') return ParsePhrase(out, field);
+    if (open != '{' && open != '[') return ParseTextTerm(out, field);
+
+    const char closing = open == '{' ? '}' : ']';
+    const auto close = FindClosing(open, closing, pos + 1);
+    if (close == std::string::npos) {
+      error_msg = "ERR syntax error: expected closing ";
+      error_msg += closing;
+      return false;
+    }
+    const auto body = std::string_view(input).substr(pos + 1, close - pos - 1);
+    pos = close + 1;
+    const bool parsed = open == '{' ? ParseTagValues(body, out) : ParseRange(body, out);
+    if (!parsed) return false;
+    out.field_name = field;
+    return true;
   }
 
   // Primary: '(' expr ')', '*', '@field:...'
@@ -1912,23 +1880,8 @@ struct Parser {
       return false;
     }
     SkipSpaces();
-    if (Peek() == '(') {
-      pos++;
-      depth++;
-      bool ok = ParseOr(out);
-      depth--;
-      if (!ok) return false;
-      SkipSpaces();
-      if (Peek() != ')') {
-        error_msg = "ERR syntax error: expected closing )";
-        return false;
-      }
-      pos++;
-      return true;
-    }
-    if (Peek() == '*' && (pos + 1 >= input.size() || input[pos + 1] == ' ' ||
-                          input[pos + 1] == '\t' || input[pos + 1] == ')' ||
-                          input[pos + 1] == '|' || input[pos + 1] == '=')) {
+    if (Peek() == '(') return ParseGroup(out);
+    if (Peek() == '*' && (pos + 1 == input.size() || IsTextDelimiter(input[pos + 1]))) {
       pos++;
       out.type = QueryNode::Type::kMatchAll;
       return true;
@@ -1936,30 +1889,7 @@ struct Parser {
     if (Peek() == '@') {
       return ParseFieldExpr(out);
     }
-    // Quoted phrase: "hello world"
-    if (Peek() == '"') {
-      pos++;
-      size_t start = pos;
-      while (pos < input.size() && input[pos] != '"') pos++;
-      if (pos >= input.size()) {
-        error_msg = "ERR syntax error: unclosed quote";
-        return false;
-      }
-      std::string body = input.substr(start, pos - start);
-      pos++;
-      auto terms = (custom_dict && !custom_dict->empty())
-                       ? TextIndex::TokenizeWithDict(body, *custom_dict, false)
-                       : TextIndex::TokenizeRaw(body);
-      if (terms.empty()) {
-        error_msg = "ERR syntax error: empty phrase";
-        return false;
-      }
-      out.type = QueryNode::Type::kTextMatch;
-      out.field_name = "";
-      out.text_terms = std::move(terms);
-      out.is_phrase = true;
-      return true;
-    }
+    if (Peek() == '"') return ParsePhrase(out);
     // Predicate functions: ismissing(@field), isempty(@field)
     if (std::isalpha(static_cast<unsigned char>(Peek()))) {
       size_t fn_start = pos;
@@ -1990,49 +1920,7 @@ struct Parser {
         }
       }
     }
-    // Bare term (including $param, prefix hel*, suffix *ing, infix *earc*, fuzzy %hello%, UTF-8 CJK)
-    if (std::isalnum(static_cast<unsigned char>(Peek())) || Peek() == '%' ||
-        Peek() == '*' || Peek() == '$' || static_cast<unsigned char>(Peek()) >= 0x80) {
-      size_t term_start = pos;
-      while (pos < input.size() && input[pos] != ' ' && input[pos] != '\t' &&
-             input[pos] != ')' && input[pos] != '|' && input[pos] != '=' &&
-             input[pos] != '\0') {
-        pos++;
-      }
-      std::string raw = input.substr(term_start, pos - term_start);
-      if (!ResolveParam(raw, raw)) return false;
-      std::vector<std::string> terms;
-      std::vector<TextTermModifier> mods;
-      out.stopword_only = ParseTextTermsWithModifiers(raw, terms, mods);
-      if (terms.size() <= 1) {
-        out.type = QueryNode::Type::kTextMatch;
-        out.field_name = "";
-        out.text_terms = std::move(terms);
-        out.text_term_mods = std::move(mods);
-        return true;
-      }
-      // Multiple tokens produced from a single bare token (e.g. CJK bigrams): AND them
-      QueryNode acc;
-      acc.type = QueryNode::Type::kTextMatch;
-      acc.field_name = "";
-      acc.text_terms = {std::move(terms[0])};
-      acc.text_term_mods = {mods[0]};
-      for (size_t ti = 1; ti < terms.size(); ti++) {
-        QueryNode rhs;
-        rhs.type = QueryNode::Type::kTextMatch;
-        rhs.field_name = "";
-        rhs.text_terms = {std::move(terms[ti])};
-        rhs.text_term_mods = {mods[ti]};
-        if (!AllowJoin()) return false;
-        QueryNode combined;
-        combined.type = QueryNode::Type::kAnd;
-        combined.children.push_back(std::move(acc));
-        combined.children.push_back(std::move(rhs));
-        acc = std::move(combined);
-      }
-      out = std::move(acc);
-      return true;
-    }
+    if (CanStartBareTerm(static_cast<unsigned char>(Peek()))) return ParseTextTerm(out);
     error_msg = "ERR syntax error: expected @, *, (, or term";
     return false;
   }

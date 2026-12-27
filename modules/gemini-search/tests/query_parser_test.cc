@@ -5,6 +5,8 @@
 #include <cmath>
 #include <limits>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 // =============================================================
@@ -721,6 +723,178 @@ TEST(VectorQueryParserTest, VectorRangeWithYieldDistanceAlias) {
   EXPECT_DOUBLE_EQ(pq.root.vec_radius, 0.5);
   EXPECT_EQ(pq.root.vec_param_name, "q");
   EXPECT_EQ(pq.root.vec_score_alias, "vdist");
+}
+
+TEST(QueryParserTest, ScopedTextSharesPhraseAndTermExpansionWithoutOverridingInnerFields) {
+  std::unordered_map<std::string, std::string> params{{"words", "hel* ~%%*World*%%"}};
+  QueryOptions opts;
+  opts.params = &params;
+  for (const std::string prefix : {"", "@title:"}) {
+    SCOPED_TRACE(prefix);
+    ParsedQuery pq;
+    std::string err;
+    ASSERT_TRUE(ParseQuery(prefix + R"(("the sky" | $words | @other:moon | @kind:{night}))", pq, err, opts)) << err;
+    const auto& root = pq.root;
+    ASSERT_EQ(root.type, QueryNode::Type::kOr);
+    ASSERT_EQ(root.children.size(), 2u);
+    EXPECT_EQ(root.children[1].type, QueryNode::Type::kTagMatch);
+    EXPECT_EQ(root.children[1].field_name, "kind");
+    const auto& group = root.children[0];
+    ASSERT_EQ(group.children.size(), 2u);
+    EXPECT_EQ(group.children[1].field_name, "other");
+    const auto& inner = group.children[0];
+    ASSERT_EQ(inner.children.size(), 2u);
+    const std::string field = prefix.empty() ? "" : "title";
+    EXPECT_TRUE(inner.children[0].is_phrase);
+    EXPECT_EQ(inner.children[0].field_name, field);
+    EXPECT_EQ(inner.children[0].text_terms, (std::vector<std::string>{"the", "sky"}));
+    const auto& words = inner.children[1];
+    ASSERT_EQ(words.type, QueryNode::Type::kAnd);
+    ASSERT_EQ(words.children.size(), 2u);
+    for (const auto& word : words.children) {
+      EXPECT_EQ(word.field_name, field);
+      ASSERT_EQ(word.text_term_mods.size(), 1u);
+    }
+    EXPECT_TRUE(words.children[0].text_term_mods[0].is_prefix);
+    EXPECT_EQ(words.children[1].text_terms, (std::vector<std::string>{"world"}));
+    const auto& modifier = words.children[1].text_term_mods[0];
+    EXPECT_EQ(modifier.fuzzy_dist, 2);
+    EXPECT_TRUE(modifier.is_optional);
+    EXPECT_TRUE(modifier.is_infix);
+  }
+}
+
+TEST(QueryParserTest, TextBoundariesDistinguishMatchAllFromWildcards) {
+  ParsedQuery pq;
+  std::string err;
+  ASSERT_TRUE(ParseQuery("(*|*tail)\t@title:head*", pq, err)) << err;
+  ASSERT_EQ(pq.root.children.size(), 2u);
+  const auto& alternatives = pq.root.children[0];
+  ASSERT_EQ(alternatives.children.size(), 2u);
+  EXPECT_EQ(alternatives.children[0].type, QueryNode::Type::kMatchAll);
+  ASSERT_EQ(alternatives.children[1].text_term_mods.size(), 1u);
+  EXPECT_TRUE(alternatives.children[1].text_term_mods[0].is_suffix);
+  ASSERT_EQ(pq.root.children[1].text_term_mods.size(), 1u);
+  EXPECT_TRUE(pq.root.children[1].text_term_mods[0].is_prefix);
+
+  for (const auto* prefix : {"*", "word", "@title:word"}) {
+    ParsedQuery invalid;
+    EXPECT_FALSE(ParseQuery(std::string(prefix) + '\0' + "extra", invalid, err));
+    EXPECT_EQ(err, "ERR syntax error: unexpected input after query");
+  }
+}
+
+TEST(QueryParserTest, FieldDelimitersKeepTagWhitespaceAndResolveOnlyParameterTokens) {
+  std::unordered_map<std::string, std::string> params{{"tag", "one|two"}, {"lo", "10"}, {"hi", "+inf"}};
+  QueryOptions opts;
+  opts.params = &params;
+  ParsedQuery pq;
+  std::string err;
+  ASSERT_TRUE(ParseQuery("@kind:{ a |b{c}| \t$tag |red\\,blue} @price:[ ($lo  $hi ]", pq, err, opts)) << err;
+  ASSERT_EQ(pq.root.type, QueryNode::Type::kAnd);
+  ASSERT_EQ(pq.root.children.size(), 2u);
+  EXPECT_EQ(pq.root.children[0].tag_values, (std::vector<std::string>{" a ", "b{c}", "one|two", "red\\,blue"}));
+  const auto& price = pq.root.children[1];
+  EXPECT_EQ(price.type, QueryNode::Type::kNumericRange);
+  EXPECT_EQ(price.field_name, "price");
+  EXPECT_EQ(price.range_min, 10);
+  EXPECT_TRUE(price.min_exclusive);
+  EXPECT_EQ(price.range_max, std::numeric_limits<double>::infinity());
+  EXPECT_FALSE(price.max_exclusive);
+}
+
+TEST(QueryParserTest, RangeArityChoosesGeoOrDeferredShapeAndVectorParameters) {
+  std::unordered_map<std::string, std::string> params{{"r", "3.5"}, {"unit", "km"}};
+  QueryOptions opts;
+  opts.params = &params;
+  std::string err;
+  ParsedQuery pq;
+  ASSERT_TRUE(ParseQuery("@loc:[-1 2 $r $unit] | @region:[InTeRsEcTs $polygon]", pq, err, opts)) << err;
+  ASSERT_EQ(pq.root.children.size(), 2u);
+  const auto& geo = pq.root.children[0];
+  EXPECT_EQ(geo.type, QueryNode::Type::kGeoFilter);
+  EXPECT_EQ(geo.geo_lon, -1);
+  EXPECT_EQ(geo.geo_lat, 2);
+  EXPECT_EQ(geo.geo_radius, 3.5);
+  EXPECT_EQ(geo.geo_unit, GeoUnit::kKm);
+  const auto& shape = pq.root.children[1];
+  EXPECT_EQ(shape.type, QueryNode::Type::kGeoShapeQuery);
+  EXPECT_EQ(shape.geoshape_op, GeoShapeOp::kIntersects);
+  EXPECT_EQ(shape.geoshape_param_name, "polygon");
+
+  for (const auto& [attr, alias] : std::vector<std::pair<std::string, std::string>>{
+           {"", ""}, {" => {unknown: {nested}}", ""}, {"\t=>\t{ $yield_distance_as : distance }", "distance"}}) {
+    ParsedQuery query;
+    ASSERT_TRUE(ParseQuery("@emb:[Vector_Range $r $q]" + attr + " @tag:{x}=>[KNN 2 @v $k]", query, err, opts)) << err;
+    EXPECT_TRUE(query.has_knn);
+    EXPECT_EQ(query.knn_field, "v");
+    ASSERT_EQ(query.root.children.size(), 2u);
+    const auto& vec = query.root.children[0];
+    EXPECT_EQ(vec.type, QueryNode::Type::kVectorRange);
+    EXPECT_EQ(vec.vec_radius, 3.5);
+    EXPECT_EQ(vec.vec_param_name, "q");
+    EXPECT_EQ(vec.vec_score_alias, alias);
+    EXPECT_EQ(query.root.children[1].field_name, "tag");
+  }
+}
+
+TEST(QueryParserTest, FieldErrorsKeepSyntaxAndParameterPrecedence) {
+  const std::string syntax = "ERR syntax error: ";
+  const std::string missing = "ERR query param not found";
+  const std::string arity = syntax + "expected numeric range [min max] or geo filter [lon lat radius unit]";
+  for (const auto& [query, expected] : std::vector<std::pair<std::string, std::string>>{
+           {"@field", syntax + "expected : after field name"},
+           {"@:", syntax + "empty field name"},
+           {"@t:", syntax + "unexpected end after :"},
+           {"@t: foo", syntax + "expected {, [, or text term after field:"},
+           {"@t:( )", syntax + "empty text query"},
+           {"()", syntax + "expected @, *, (, or term"},
+           {"@t:(foo", syntax + "expected closing )"},
+           {"@t:\"foo", syntax + "unclosed quote"},
+           {"@t:\"\"", syntax + "empty phrase"},
+           {"@t:{$missing|", syntax + "expected closing }"},
+           {"@t:{$missing|}", syntax + "trailing | in tag value list"},
+           {"@t:{a||b}", syntax + "empty tag value in OR list"},
+           {"@n:[$missing 2", syntax + "expected closing ]"},
+           {"@n:[]", syntax + "empty range expression"},
+           {"@n:[  ]", arity},
+           {"@n:[1\t2]", arity},
+           {"@n:[bad ($missing]", missing},
+           {"@n:[WITHIN literal]", syntax + "invalid numeric min value"},
+           {"@n:[0 nope]", syntax + "invalid numeric max value"},
+           {"@n:[bad 1 2 $missing]", missing},
+           {"@n:[1 2 -1 km]", syntax + "expected [lon lat radius m|km|mi|ft]"},
+           {"@n:[1 2 3 km $missing]", arity},
+           {"@v:[VECTOR_RANGE -1 literal]", arity},
+           {"@v:[VECTOR_RANGE -1 $q]", syntax + "VECTOR_RANGE radius must be a non-negative number"},
+           {"@v:[VECTOR_RANGE 1 $q] => {bad", syntax + "unexpected input after query"}}) {
+    SCOPED_TRACE(query);
+    ParsedQuery pq;
+    std::string err;
+    EXPECT_FALSE(ParseQuery(query, pq, err));
+    EXPECT_EQ(err, expected);
+  }
+}
+
+TEST(QueryParserTest, FieldGroupsAndWordExpansionShareDepthAndJoinLimits) {
+  std::string nested = "orange";
+  for (int i = 0; i < 63; ++i) nested = "@f:(" + nested + ")";
+  std::string err;
+  ParsedQuery ok, too_deep;
+  ASSERT_TRUE(ParseQuery(nested, ok, err)) << err;
+  EXPECT_FALSE(ParseQuery("(" + nested + ")", too_deep, err));
+  EXPECT_EQ(err, "ERR query exceeds maximum nesting depth");
+
+  std::unordered_map<std::string, std::string> params{{"terms", "red"}};
+  for (int i = 1; i < 127; ++i) params["terms"] += " red";
+  QueryOptions opts;
+  opts.params = &params;
+  for (const auto* query : {"@f:$terms | blue", "@f:($terms | blue)"}) {
+    ParsedQuery accepted, rejected;
+    ASSERT_TRUE(ParseQuery(query, accepted, err, opts)) << err;
+    EXPECT_FALSE(ParseQuery(std::string(query) + " green", rejected, err, opts));
+    EXPECT_EQ(err, "ERR query exceeds maximum of 128 terms");
+  }
 }
 
 TEST(SecurityParserTest, BoundFlatChains) {
