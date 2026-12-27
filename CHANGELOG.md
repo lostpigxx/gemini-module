@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Bloom merge key declarations
+
+- Share command registration and counted key positions for CMS.MERGE and TDIGEST.MERGE. Keep the destination
+  writable and the declared sources read-only, including aliases and keys named like trailing options.
+
 ### Bloom sketch creation and AOF replay
 
 - Share ownership transfer and failure cleanup for newly created and restored sketches. Keep the existing memory

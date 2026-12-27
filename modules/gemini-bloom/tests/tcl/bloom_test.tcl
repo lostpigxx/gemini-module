@@ -1623,6 +1623,56 @@ test_assert "SCANDUMP uses layer-index cursor protocol" {
 
 puts "\n=== Command flags (IMPL-09, TEST-08) ==="
 
+test_assert "Sketch MERGE commands declare destination and counted source keys consistently" {
+  foreach {command option args} {
+    CMS.MERGE     WEIGHTS  {WEIGHTS 1 2 3}
+    TDIGEST.MERGE OVERRIDE {COMPRESSION 100 OVERRIDE}
+  } {
+    set info [lindex [r COMMAND INFO $command] 0]
+    if {[lindex $info 1] != -4 || "movablekeys" ni [lindex $info 2]} {
+      error "$command has unexpected arity or flags: $info"
+    }
+    set specs [lindex $info 8]
+    if {[llength $specs] != 2} { error "$command missing key specifications: $specs" }
+    lassign $specs dest sources
+    if {[dict get $dest begin_search spec index] != 1 || [dict get $dest find_keys type] ne "range" ||
+        [dict get $dest find_keys spec lastkey] != 0 || [dict get $sources begin_search spec index] != 2 ||
+        [dict get $sources find_keys type] ne "keynum" || [dict get $sources find_keys spec keynumidx] != 0 ||
+        [dict get $sources find_keys spec firstkey] != 1 || [dict get $sources find_keys spec keystep] != 1} {
+      error "$command key specifications do not match dest numKeys src...: $specs"
+    }
+
+    # Include an alias, a repeated source and a source named like an option.
+    set request [list $command dst 3 dst $option $option {*}$args]
+    if {[r COMMAND GETKEYS {*}$request] ne [list dst dst $option $option]} {
+      error "$command counted trailing options as keys or lost a source"
+    }
+    set expected [list [list dst {RW update}]]
+    foreach key [list dst $option $option] { lappend expected [list $key {RO access}] }
+    set actual [r COMMAND GETKEYSANDFLAGS {*}$request]
+    if {$actual ne $expected} { error "$command key permissions: expected $expected, got $actual" }
+  }
+}
+
+test_assert "Sketch MERGE reports the first invalid source without changing the destination" {
+  r DEL merge_cms merge_td merge_wrong merge_absent
+  r CMS.INITBYDIM merge_cms 4 2
+  r TDIGEST.CREATE merge_td
+  r SET merge_wrong value
+  foreach {cmd dest other} {CMS.MERGE merge_cms merge_td TDIGEST.MERGE merge_td merge_cms} {
+    set original [r DUMP $dest]
+    foreach wrong [list merge_wrong $other] {
+      foreach {first second expected} [list merge_absent $wrong {ERR key does not exist} $wrong merge_absent WRONGTYPE*] {
+        if {![catch {r $cmd $dest 3 $dest $first $second} msg] || ![string match $expected $msg] ||
+            [r DUMP $dest] ne $original} {
+          error "$cmd did not stop at $first or changed the destination: $msg"
+        }
+      }
+    }
+  }
+  r DEL merge_cms merge_td merge_wrong
+}
+
 test_assert "COMMAND INFO BF.ADD shows write flag" {
   # COMMAND INFO returns: [[name, arity, [flags...], first-key, last-key, step]]
   set info [r COMMAND INFO BF.ADD]
