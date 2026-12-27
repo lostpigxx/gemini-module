@@ -15,6 +15,7 @@ Verifies:
      FT.ALIASUPDATE / FT.AGGREGATE WITHCURSOR honor maxmemory noeviction OOM.
   4. Async INKEYS pipelines drain every queued reply, including a request split across reads.
   5. Sync and async FT.SEARCH, KNN and FT.HYBRID replies preserve RESP2 and RESP3 field and score formats.
+  6. FT.AGGREGATE and PROFILE share option validation and reducer boundaries. Cursor creation stays synchronous.
 """
 
 import os
@@ -357,6 +358,65 @@ def check_hybrid_replies(client, admin, protocol, vector, payload, asynchronous)
         replies.expect_error(args, message, dispatched)
 
 
+def check_aggregate_options(client, admin, protocol, asynchronous):
+    aggregate = CheckedReplies(client, admin, protocol, asynchronous, "FT.AGGREGATE")
+    profile = CheckedReplies(client, admin, protocol, asynchronous, "FT.PROFILE")
+    prefix = ("AGGREGATE", "LIMITED", "QUERY", "*")
+
+    # Consecutive reducers share a group. Even a non-stage option closes it.
+    groups = ("GROUPBY", 1, "@title", "REDUCE", "COUNT", 0, "AS", "n")
+    cases = [
+        (("GROUPBY", 1, "@note", "REDUCE", "COUNT", 0, "AS", "COUNT",
+          "REDUCE", "FIRST_VALUE", 4, "@title", "BY", "@rank", "desc", "AS", "MAXIDLE"),
+         [b"note", b"shared", b"COUNT", b"2", b"MAXIDLE", b"two"]),
+        ((*groups, "TIMEOUT", 0, "REDUCE", "SUM", 1, "@n", "AS", "total"), [b"total", b"2"]),
+        ((*groups, "SORTBY", 3, "@n", "@title", "DESC", "MAX", 1), [b"title", b"two", b"n", b"1"]),
+        (("REDUCE", "QUANTILE", 2, "@rank", 0, "AS", "lo", "REDUCE", "QUANTILE", 2, "@rank", 1, "AS", "hi"),
+         [b"lo", b"1", b"hi", b"2"]),
+        # Keywords in value positions, including ignored COUNT arguments, stay inside their clause.
+        (("PARAMS", 2, "key", "WITHCURSOR", "SCORER", "MAXIDLE", "ADDSCORES", "VERBATIM",
+          "REDUCE", "COUNT", 1, "TIMEOUT", "AS", "DIALECT"), [b"DIALECT", b"2"]),
+        (("LOAD", "*", "APPLY", "@rank", "AS", "WITHCURSOR", "FILTER", "@rank>2", *groups), []),
+    ]
+    for options, row in cases:
+        attrs = dict(zip(row[::2], row[1::2]))
+        aggregate.expect(("*", *options), [1, row] if row else [0], [{b"extra_attributes": attrs}] if row else [])
+        rows = profile.run(*prefix, *options, dispatched=False)[0]
+        assert [dict(zip(r[::2], r[1::2])) for r in rows] == ([attrs] if row else []), (options, rows)
+
+    errors = [
+        (("LOAD", 2, "rank"), "LOAD field must start with @"),
+        (("GROUPBY", 2, "@title"), "not enough GROUPBY fields"),
+        (("APPLY", "@rank", "AS"), "APPLY AS requires alias name"),
+        (("REDUCE", "UNKNOWN"), "unknown REDUCE function"),
+        (("REDUCE", "COUNT", 2**63 - 1), "REDUCE nargs exceeds remaining arguments"),
+        (("REDUCE", "FIRST_VALUE", 1, "@title", "BY", "@rank", "AS", "v"), "REDUCE requires AS alias"),
+        (("REDUCE", "SUM", 1, "rank", "AS", "s"), "REDUCE field must start with @"),
+        (("REDUCE", "QUANTILE", 1, "@rank", "AS", "q"), "reducer requires a field and a numeric argument"),
+        (("REDUCE", "QUANTILE", 2, "@rank", "nan", "AS", "q"), "QUANTILE percentile must be in [0, 1]"),
+        (("REDUCE", "RANDOM_SAMPLE", 2, "@rank", 1000001, "AS", "s"), "RANDOM_SAMPLE count must be in [1, 1000000]"),
+        (("SORTBY", 1, "@rank", "DESC"), "unknown AGGREGATE option"),
+        (("SORTBY", 1, "@rank", "MAX"), "unknown AGGREGATE option"),
+        (("SORTBY", 1, "@rank", "MAX", -1), "SORTBY MAX must be a non-negative integer"),
+        (("PARAMS", 2, "key"), "invalid PARAMS specification"),
+        (("LIMIT", 0, -1), "LIMIT offset and count must be non-negative"),
+        (("WITHCURSOR", "COUNT", 0), "COUNT must be a positive integer"),
+        (("WITHCURSOR", "MAXIDLE", 0), "MAXIDLE must be a positive integer"),
+        (("TIMEOUT",), "option requires a value"),
+    ]
+    for options, message in errors:
+        aggregate.expect_error(("*", *options), message)
+        profile.expect_error((*prefix, *options), message)
+
+    # Cursor creation stays synchronous. READ retains the array format on both protocols.
+    page, cursor = aggregate.run("*", "GROUPBY", 1, "@title", "SORTBY", 2, "@title", "DESC",
+                                 "WITHCURSOR", "COUNT", 1, "MAXIDLE", 30000, dispatched=False)
+    first = [1, [b"title", b"two"]] if protocol == 2 else {
+        b"total_results": 1, b"results": [{b"extra_attributes": {b"title": b"two"}}], b"warning": []}
+    assert cursor and page == first, (page, cursor)
+    assert client.execute_command("FT.CURSOR", "READ", "idx", cursor) == [[1, [b"title", b"one"]], 0]
+
+
 def test_search_replies(search_so: str, workdir: str) -> None:
     port = find_free_port()
     proc = start_redis(port, search_so, os.path.join(workdir, "replies"), ["--save", ""])
@@ -379,9 +439,10 @@ def test_search_replies(search_so: str, workdir: str) -> None:
                             check_search_options(client, admin, protocol, asynchronous)
                             check_search_replies(client, admin, protocol, vector, payload, asynchronous)
                             check_hybrid_replies(client, admin, protocol, vector, payload, asynchronous)
+                            check_aggregate_options(client, admin, protocol, asynchronous)
             finally:
                 admin.execute_command("FT.CONFIG", "SET", "ASYNC_MIN_DOCS", saved)
-        print("  PASS: sync and async FT.SEARCH, KNN and FT.HYBRID replies (RESP2 and RESP3)")
+        print("  PASS: sync and async FT.SEARCH, KNN, FT.HYBRID and FT.AGGREGATE replies (RESP2 and RESP3)")
     finally:
         stop_node(proc)
 
