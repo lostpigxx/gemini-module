@@ -41,6 +41,42 @@ close $listener
 
 source [file join [file dirname [info script]] restart.tcl]
 
+# Force the Linux loopback race before a server has bound its port. A probe
+# must close the self-connected socket without sending INFO to itself.
+if {$tcl_platform(os) eq "Linux"} {
+  set self [socket -myaddr 127.0.0.1 -myport $port 127.0.0.1 $port]
+  fconfigure $self -translation binary -buffering full
+  if {[fconfigure $self -sockname] ne [fconfigure $self -peername]} { error "Expected a self-connection" }
+  rename redis_connect RealConnect
+  proc redis_connect {host port} {
+    if {[incr ::attempts] == 1} { return $::self }
+    error "No listener"
+  }
+  set attempts 0
+  set failed [catch {WaitForServer $port 42 200} err]
+  rename redis_connect {}
+  rename RealConnect redis_connect
+  if {!$failed || ![string match "*did not finish loading*" $err] ||
+      [lsearch -exact [file channels] $self] >= 0} {
+    error "Self-connection was not discarded before INFO: $err"
+  }
+}
+
+# The same bytes from a real listener are still a protocol error.
+proc EchoProbe {fd host port} {
+  set ::echo_peer $fd
+  fconfigure $fd -translation binary -buffering none
+  redis_send_raw $fd INFO server persistence
+}
+set listener [socket -server EchoProbe -myaddr 127.0.0.1 0]
+set port [lindex [fconfigure $listener -sockname] 2]
+set failed [catch {WaitForServer $port 42 1000} err]
+close $listener
+close $echo_peer
+if {!$failed || ![string match "*Unexpected RESP header*" $err]} {
+  error "Expected a protocol error from the listener: $err"
+}
+
 # A successful TCP connection is not proof of readiness or process identity.
 proc SendStatus {fd host port} {
   fconfigure $fd -translation binary -buffering none

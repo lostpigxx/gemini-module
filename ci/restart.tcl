@@ -53,8 +53,8 @@ proc WaitForServer {port pid timeout} {
   set deadline [expr {[clock milliseconds] + $timeout}]
   set state "not connected"
   while {[clock milliseconds] < $deadline} {
-    if {![catch {redis_connect 127.0.0.1 $port} fd]} {
-      set source [fconfigure $fd -sockname]
+    lassign [ConnectForProbe $port] fd source
+    if {$fd ne ""} {
       if {[catch {SyncCommand $fd $deadline INFO server persistence} state]} {
         catch {close $fd}
         error "Probe from $source to port $port (expected pid $pid): $state"

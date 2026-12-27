@@ -10,7 +10,8 @@ proc StartReplicaTestNode {bin module port dir options} {
   lappend ::nodes [list $pid $dir]
   set deadline [expr {[clock milliseconds] + 5000}]
   while {[clock milliseconds] < $deadline} {
-    if {![catch {redis_connect 127.0.0.1 $port} fd]} {
+    lassign [ConnectForProbe $port] fd
+    if {$fd ne ""} {
       set info [SyncCommand $fd $deadline INFO server]
       if {[InfoField $info process_id] ne $pid} {
         close $fd

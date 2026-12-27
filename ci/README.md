@@ -56,8 +56,10 @@ still use the server's implicit clock. DAG enqueue, settlement and release need 
 Bloom BF checks that the active base changes for both preambles on isolated instances. CMS, Top-K and T-Digest
 check LOADCHUNK records in the active base and verify data twice, after DEBUG LOADAOF and on a new PID.
 CMS and Top-K also exceed the 32 MiB chunk boundary and check the sequence of byte offsets.
-Search and JSON use `restart.tcl` for primary, replica and auxiliary servers. Each process owns a verified
-IPv4 socket. Shutdown and process exit share a deadline, and restarts require a new PID. Run
+Search, JSON and Bloom use `restart.tcl` for server readiness. These probes and the Queue and RateLimit
+replication probes discard a socket if its local IPv4 address and port match the loopback destination.
+They still check the server PID under the original deadline. A malformed INFO reply fails immediately.
+Shutdown and process exit share a deadline, and restarts require a new PID. Run
 `tclsh ci/restart_test.tcl build/gemini_json.so` to exercise port conflicts, RDB and AOF restarts, paused INFO,
 client disconnects during shutdown, abnormal exits and startup cleanup.
 The BGSAVE marker is removed from memory before shutdown. The AOF marker is written after the new base is active.
