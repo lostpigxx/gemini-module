@@ -698,18 +698,6 @@ bool TdigestSketch::AllocateForLoad(uint32_t numCentroids, uint32_t numBuffered)
   return true;
 }
 
-void TdigestSketch::AppendCentroidForLoad(double mean, double weight) {
-  centroids_[numCentroids_].mean = mean;
-  centroids_[numCentroids_].weight = weight;
-  numCentroids_++;
-}
-
-void TdigestSketch::AppendBufferedForLoad(double mean, double weight) {
-  buffer_[numBuffered_].mean = mean;
-  buffer_[numBuffered_].weight = weight;
-  numBuffered_++;
-}
-
 void TdigestSketch::SetBookkeepingForLoad(double mergedWeight, double unmergedWeight, double rawMin,
                                            double rawMax, uint64_t numCompressions) {
   mergedWeight_ = mergedWeight;

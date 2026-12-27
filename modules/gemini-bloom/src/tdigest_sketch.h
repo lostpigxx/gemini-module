@@ -132,8 +132,8 @@ public:
   // append counts must match; validation of value ranges happens at the RDB
   // layer before these are called.
   bool AllocateForLoad(uint32_t numCentroids, uint32_t numBuffered);
-  void AppendCentroidForLoad(double mean, double weight);
-  void AppendBufferedForLoad(double mean, double weight);
+  void AppendCentroidForLoad(double mean, double weight) { centroids_[numCentroids_++] = {mean, weight}; }
+  void AppendBufferedForLoad(double mean, double weight) { buffer_[numBuffered_++] = {mean, weight}; }
   void SetBookkeepingForLoad(double mergedWeight, double unmergedWeight, double rawMin, double rawMax,
                               uint64_t numCompressions);
 
