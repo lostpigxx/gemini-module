@@ -137,8 +137,15 @@ test_assert "Numeric array reads preserve compact storage" {
     if {[string length [r JSON.GET compact {$.v[*]}]] < 200000} {error "bad wildcard"}
     r JSON.GET compact {$.v[1,2]} {$.v[1:20]}
     r JSON.MGET compact {$.v[0]}
-    r JSON.TYPE compact {$.v[1]}
-    r JSON.RESP compact {$.v[0]}
+    foreach cmd {TYPE ARRLEN STRLEN OBJLEN OBJKEYS RESP} {
+      set expected (nil)
+      if {$cmd eq "TYPE"} { set expected [expr {$scalar == 7 ? "integer" : "number"}] }
+      if {$cmd eq "RESP"} { set expected $scalar }
+      if {[r JSON.$cmd compact {$.v[1]}] ne [list $expected] ||
+          [r JSON.$cmd compact {$.v[1,0,1]}] ne [lrepeat 3 $expected]} {
+        error "$cmd lost a compact scalar or duplicate match"
+      }
+    }
     r JSON.DEBUG MEMORY compact {$.v[0]}
     if {$before ne [list [r MEMORY USAGE compact] [r JSON.DEBUG MEMORY compact]]} {
       error "numeric read changed resident memory"
@@ -151,7 +158,7 @@ test_assert "Numeric array reads preserve compact storage" {
 
 test_assert "Filter and match limits reject partial writes" {
   r JSON.SET budget $ [format {[%s"x"]} [string repeat {"x",} 500000]]
-  foreach cmd {{JSON.SET budget $[*] 1} {JSON.DEL budget $[*]} {JSON.GET budget $[*]}
+  foreach cmd {{JSON.SET budget $[*] 1} {JSON.DEL budget $[*]} {JSON.GET budget $[*]} {JSON.TYPE budget $[*]}
                {JSON.MSET other $ 1 budget $[*] 1} {JSON.GET budget {$[?(count($[*]) == 0)]}}} {
     if {![catch {r {*}$cmd} err] || ![string match "*evaluation limit*" $err]} {error "$cmd -> $err"}
   }
@@ -305,6 +312,50 @@ test "JSON.FORGET alias works" {
   r JSON.SET deldoc2 $ {{"a":1}}
   r JSON.FORGET deldoc2 $.a
 } {1}
+
+test_assert "Optional read paths preserve legacy, repeated JSONPath and empty replies" {
+  r JSON.SET read_mixed $ {[[4,8],"abc",{"a":1,"b":2},null]}
+  set arr [list "\x5b" 4 8]
+  set obj [list "\x7b" a 1 b 2]
+  # Command, root document, root reply, and expected replies in document order.
+  set cases [list \
+    [list TYPE null null {array string object null}] \
+    [list ARRLEN {[]} 0 {2 (nil) (nil) (nil)}] \
+    [list STRLEN {"\u00e9"} 2 {(nil) 3 (nil) (nil)}] \
+    [list OBJLEN {{"a":1,"b":2}} 2 {(nil) (nil) 2 (nil)}] \
+    [list OBJKEYS {{"a":1,"b":2}} {a b} {(nil) (nil) {a b} (nil)}] \
+    [list RESP {[4,8]} $arr [list $arr abc $obj (nil)]]]
+  foreach row $cases {
+    lassign $row cmd doc root values
+    r JSON.SET read_root $ $doc
+    if {[r JSON.$cmd read_root] ne $root || [r JSON.$cmd read_root .] ne $root ||
+        [r JSON.$cmd read_root $] ne [list $root]} {
+      error "$cmd changed the default root or its reply shape"
+    }
+    set repeated [list [lindex $values 2] [lindex $values 0] [lindex $values 2]]
+    if {[r JSON.$cmd read_mixed {.[*]}] ne [lindex $values 0] ||
+        [r JSON.$cmd read_mixed {$[*]}] ne $values ||
+        [r JSON.$cmd read_mixed {$[2,0,2]}] ne $repeated ||
+        [r JSON.$cmd read_mixed .missing] ne "(nil)" || [r JSON.$cmd read_mixed {$.missing}] ne {}} {
+      error "$cmd changed match order, multiplicity or nulls"
+    }
+  }
+  r DEL read_root read_mixed
+}
+
+test_assert "Optional read paths check arity, then key, then explicit path" {
+  r SET read_plain plain
+  r JSON.SET read_valid $ 42
+  foreach cmd {TYPE ARRLEN STRLEN OBJLEN OBJKEYS RESP} {
+    if {![catch {r JSON.$cmd read_plain {} extra} err] || ![string match "ERR wrong number*" $err] ||
+        [r JSON.$cmd read_absent {}] ne "(nil)" ||
+        ![catch {r JSON.$cmd read_plain {}} err] || ![string match "WRONGTYPE*" $err] ||
+        ![catch {r JSON.$cmd read_valid {}} err] || $err ne "ERR empty path"} {
+      error "$cmd changed error precedence: $err"
+    }
+  }
+  r DEL read_plain read_valid
+}
 
 puts "\n=== JSON.TYPE ==="
 

@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### JSON read-only paths
+
+- Share optional path evaluation for JSON.TYPE, JSON.ARRLEN, JSON.STRLEN, JSON.OBJLEN, JSON.OBJKEYS and JSON.RESP.
+  Preserve legacy root replies, repeated JSONPath matches, compact numeric storage and structured reply limits.
+
 ### Queue snapshot decoding
 
 - Check GMQU v2 job and dedup counts against the shared byte budget before resetting the queue.
