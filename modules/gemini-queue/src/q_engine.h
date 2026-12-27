@@ -632,7 +632,15 @@ class QueueEngine {
 
   void ClearLifecycleDedup(uint32_t slot_id);
   bool IsDedupActive(const DedupRecord& record, int64_t now_ms) const;
+  void RegisterDedup(uint32_t slot_id, int64_t expire_at_ms);
+  struct EnqueueParents;
+  QErr CollectEnqueueParents(const EnqueueOpts& opts, std::string_view job_id, EnqueueParents& parents) const;
+  uint32_t CreateEnqueuedJob(const EnqueueOpts& opts, std::string_view job_id, const EnqueueParents& parents,
+                             int64_t now_ms);
+  void AttachPendingParents(uint32_t slot_id, const std::vector<uint32_t>& parents);
+  void ScheduleRunnable(uint32_t slot_id, int64_t delay_ms, int64_t now_ms);
   bool CollectReplayParents(const JobRecord& job, std::vector<uint32_t>& parents) const;
+  void OrderDependents(RmVector<SlotRef>& dependents) const;
   RmVector<SlotRef> TakeOrderedDependents(JobExtra& parent);
   void ResolveDependency(uint32_t slot_id, const RmString& parent_id, int64_t now_ms, uint32_t* unblocked_ready,
                          uint32_t* unblocked_delayed);
@@ -653,8 +661,7 @@ class QueueEngine {
   void EvictTerminalsIfNeeded(int64_t now_ms, const QueueLimits& limits, uint32_t limit, uint32_t* evicted_out);
   void ExpireDedupEntries(int64_t now_ms, uint32_t limit, uint32_t* expired_out);
 
-  void HandleParentCompleted(uint32_t parent_slot, int64_t now_ms, uint32_t* unblocked_ready,
-                             uint32_t* unblocked_delayed);
+  void HandleParentCompleted(JobRecord& parent, int64_t now_ms, AckResult& result);
   void HandleParentFailed(uint32_t initial_parent_slot, int64_t now_ms, uint32_t* cascaded_dead,
                           uint32_t* unblocked_ready, uint32_t* unblocked_delayed);
   int64_t ComputeRetryDelayMs(const JobRecord& job) const;

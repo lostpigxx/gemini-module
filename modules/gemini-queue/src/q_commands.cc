@@ -842,6 +842,10 @@ int CmdAck(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   }
 
   ScopedRepArgs rep(ctx);
+  // The key and job ID are borrowed. ACK adds at most five option pairs
+  // (lease, result, both retention settings and the primary's clock).
+  rep.args.reserve(12);
+  rep.owned.reserve(10);
   rep.AddRef(argv[1]);
   rep.AddRef(argv[2]);
   if (check_lease) {
