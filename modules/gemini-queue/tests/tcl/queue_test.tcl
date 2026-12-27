@@ -165,6 +165,64 @@ puts "Server: $bin (port $port)"
 set pid [start_server $bin $mod_path $port $tmpdir [list --GeminiQueue.tick-interval-ms 25]]
 set fd [redis_connect 127.0.0.1 $port]
 
+test_assert "Timer charges an entire DAG cascade and rotates overdue queues across databases" {
+  set key "timer\x00cascade"
+  set old_limit [lindex [redis_command $fd CONFIG GET GeminiQueue.tick-batch-limit] 1]
+  set queues {1 {a c} 0 b}
+  set timer_fd [redis_connect 127.0.0.1 $port]
+  set timer_failed [catch {
+    redis_command $timer_fd CONFIG SET GeminiQueue.tick-batch-limit 2
+    # All leases are overdue when EXEC returns. Each parent and its two children
+    # cost three units, so DB 0 must run between DB 1's two groups.
+    redis_command $timer_fd MULTI
+    foreach {db roots} $queues {
+      redis_command $timer_fd SELECT $db
+      foreach root $roots {
+        redis_command $timer_fd Q.ENQUEUE $key p ID $root MAX_ATTEMPTS 1 NOW 1
+        foreach suffix {1 2} {
+          redis_command $timer_fd Q.ENQUEUE $key c ID $root$suffix DEPENDS_ON 1 $root NOW 1
+        }
+      }
+      redis_command $timer_fd Q.DEQUEUE $key COUNT [llength $roots] LEASE_TTL 100 NOW 1
+    }
+    redis_command $timer_fd EXEC
+
+    # Compare the actual tick timestamps, independent of how many timer periods elapse between polls.
+    set timestamps {}
+    foreach {db roots} $queues {
+      redis_command $timer_fd SELECT $db
+      for {set i 0} {$i < 100} {incr i} {
+        if {[kv_get [redis_command $timer_fd Q.INFO $key] dead] == 3 * [llength $roots]} { break }
+        after 20
+      }
+      foreach root $roots {
+        foreach suffix {{} 1 2} {
+          set id $root$suffix
+          dict set timestamps $id [kv_get [redis_command $timer_fd Q.GET $key $id] completed_at_ms]
+        }
+      }
+    }
+  } err opts]
+  # Closing this connection also discards a partial MULTI or unread EXEC replies.
+  catch {close $timer_fd}
+  redis_command $fd CONFIG SET GeminiQueue.tick-batch-limit $old_limit
+  foreach db {1 0} {
+    redis_command $fd SELECT $db
+    redis_command $fd DEL $key
+  }
+  if {$timer_failed} { return -options $opts $err }
+
+  set previous 0
+  foreach root {a b c} {
+    set timestamp [dict get $timestamps $root]
+    assert_true {$timestamp > $previous} "one cascade per round in order a, b, c ($timestamps)"
+    foreach suffix {1 2} {
+      assert_eq [dict get $timestamps $root$suffix] $timestamp "atomic cascade for $root"
+    }
+    set previous $timestamp
+  }
+}
+
 # 1. Basic Enqueue / Dequeue / Ack / Get / Info
 test_assert "Basic Q.ENQUEUE + Q.DEQUEUE + Q.ACK + Q.GET + Q.INFO" {
   set r [redis_command $fd Q.ENQUEUE q1 "hello world" PRIORITY 5]
