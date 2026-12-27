@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### RateLimit snapshot decoding
+
+- Decode complete GMRL v1 records directly from the input and buffer partial records across AOF chunks.
+  Rule and lease counts share checks that distinguish invalid data from direct import limits.
+
 ### Search suggestion dictionaries (Phase 99)
 
 - Share key lookup and dictionary updates across local, forwarded and replayed suggestion commands.
