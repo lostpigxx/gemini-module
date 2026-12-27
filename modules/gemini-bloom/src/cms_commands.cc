@@ -4,48 +4,16 @@
 #include "cms_sketch.h"
 #include "bloom_filter.h"
 #include "gemini_alloc.h"
+#include "sketch_merge.h"
 
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstring>
 #include <strings.h>
 #include <string_view>
 
-namespace {
-template <typename T, size_t InlineCap = 32>
-class SmallBuf {
-public:
-  SmallBuf() = default;
-  ~SmallBuf() {
-    if (heap_) RMFree(heap_);
-  }
-  SmallBuf(const SmallBuf&) = delete;
-  SmallBuf& operator=(const SmallBuf&) = delete;
-
-  bool Init(size_t n) {
-    size_ = n;
-    if (n <= InlineCap) {
-      ptr_ = stack_;
-      return true;
-    }
-    if (n > SIZE_MAX / sizeof(T)) return false;
-    heap_ = static_cast<T*>(RMAlloc(n * sizeof(T)));
-    if (!heap_) return false;
-    ptr_ = heap_;
-    return true;
-  }
-
-  T* data() { return ptr_; }
-  size_t size() const { return size_; }
-  T& operator[](size_t i) { return ptr_[i]; }
-
-private:
-  T stack_[InlineCap];
-  T* heap_ = nullptr;
-  T* ptr_ = stack_;
-  size_t size_ = 0;
-};
-}  // namespace
+using gemini_bloom::SmallBuf;
 
 // --- Helpers ---
 
@@ -214,101 +182,64 @@ static int CmdQuery(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 }
 
 // --- CMS.MERGE ---
+static bool ParseWeights(ValkeyModuleCtx* ctx, const gemini_bloom::MergeArguments& args, SmallBuf<double>& weights) {
+  if (!weights.Init(args.sources.size())) {
+    ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
+    return false;
+  }
+  const auto options = args.options;
+  if (options.empty()) {
+    std::fill_n(weights.data(), weights.size(), 1.0);
+    return true;
+  }
+  size_t len;
+  const char* name = ValkeyModule_StringPtrLen(options.front(), &len);
+  if (!MatchArg({name, len}, "WEIGHTS")) {
+    ValkeyModule_ReplyWithError(ctx, "ERR unrecognized option");
+    return false;
+  }
+  if (options.size() - 1 != weights.size()) {
+    ValkeyModule_WrongArity(ctx);
+    return false;
+  }
+  for (size_t i = 0; i < weights.size(); ++i) {
+    if (ValkeyModule_StringToDouble(options[1 + i], &weights[i]) != VALKEYMODULE_OK || !std::isfinite(weights[i]) ||
+        weights[i] < 0) {
+      ValkeyModule_ReplyWithError(ctx, "ERR invalid weight");
+      return false;
+    }
+  }
+  return true;
+}
+
 static int CmdMerge(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  // Handle getkeys-api requests first: ctx->client is NULL during key-position
-  // queries (including Valkey 9 command prefetching), so Reply/WrongArity APIs
-  // must never be called before checking IsKeysPositionRequest.
-  if (ValkeyModule_IsKeysPositionRequest(ctx)) {
-    if (argc < 4) return VALKEYMODULE_OK;
-    long long numKeys = 0;
-    if (ValkeyModule_StringToLongLong(argv[2], &numKeys) != VALKEYMODULE_OK ||
-        numKeys <= 0 || numKeys > argc - 3) {
-      return VALKEYMODULE_OK;
-    }
-    ValkeyModule_KeyAtPos(ctx, 1);
-    for (long long i = 0; i < numKeys; i++) {
-      ValkeyModule_KeyAtPos(ctx, 3 + static_cast<int>(i));
-    }
-    return VALKEYMODULE_OK;
-  }
-
-  if (argc < 4) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  long long numKeys;
-  if (ValkeyModule_StringToLongLong(argv[2], &numKeys) != VALKEYMODULE_OK || numKeys <= 0) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR invalid numKeys");
-  }
-
-  int sourcesStart = 3;
-  if (numKeys > argc - sourcesStart) return ValkeyModule_WrongArity(ctx);
-  int weightsStart = sourcesStart + static_cast<int>(numKeys);
-
+  auto args = gemini_bloom::ParseMergeArguments(ctx, argv, argc);
+  if (!args) return VALKEYMODULE_OK;
   SmallBuf<double> weights;
-  if (!weights.Init(static_cast<size_t>(numKeys))) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
-  }
-  for (long long i = 0; i < numKeys; i++) weights[static_cast<size_t>(i)] = 1.0;
+  if (!ParseWeights(ctx, *args, weights)) return VALKEYMODULE_OK;
 
-  if (weightsStart < argc) {
-    size_t len;
-    const char* arg = ValkeyModule_StringPtrLen(argv[weightsStart], &len);
-    if (!MatchArg({arg, len}, "WEIGHTS")) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR unrecognized option");
-    }
-    if (argc - (weightsStart + 1) != numKeys) {
-      return ValkeyModule_WrongArity(ctx);
-    }
-    for (long long i = 0; i < numKeys; i++) {
-      double w;
-      if (ValkeyModule_StringToDouble(argv[weightsStart + 1 + i], &w) != VALKEYMODULE_OK ||
-          !std::isfinite(w) || w < 0.0) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid weight");
-      }
-      weights[static_cast<size_t>(i)] = w;
-    }
-  }
-
-  auto* destKey = static_cast<ValkeyModuleKey*>(
-    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
-  if (ValkeyModule_KeyType(destKey) == VALKEYMODULE_KEYTYPE_EMPTY) {
+  // CMS requires a pre-existing destination and checks it before the sources.
+  auto* key = ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE);
+  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
     return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
   }
-  auto* dest = GetSketch(destKey);
+  auto* dest = GetSketch(key);
   if (!dest) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-
   SmallBuf<const CmsSketch*> sources;
-  if (!sources.Init(static_cast<size_t>(numKeys))) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
-  }
-  for (long long i = 0; i < numKeys; i++) {
-    auto* srcKey = static_cast<ValkeyModuleKey*>(
-      ValkeyModule_OpenKey(ctx, argv[sourcesStart + i], VALKEYMODULE_READ));
-    if (ValkeyModule_KeyType(srcKey) == VALKEYMODULE_KEYTYPE_EMPTY) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
-    }
-    auto* src = GetSketch(srcKey);
-    if (!src) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-    sources[static_cast<size_t>(i)] = src;
-  }
+  if (!gemini_bloom::ReadMergeSources(ctx, *args, GetSketch, sources)) return VALKEYMODULE_OK;
 
-  auto status = dest->MergeWithStatus({sources.data(), static_cast<size_t>(numKeys)},
-                                      {weights.data(), static_cast<size_t>(numKeys)});
-  if (status != CmsSketch::MergeStatus::Ok) {
-    switch (status) {
-      case CmsSketch::MergeStatus::DimensionMismatch:
-        return ValkeyModule_ReplyWithError(ctx, "ERR width/depth mismatch");
-      case CmsSketch::MergeStatus::InvalidWeight:
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid weight");
-      case CmsSketch::MergeStatus::Overflow:
-        return ValkeyModule_ReplyWithError(ctx, "ERR overflow error");
-      case CmsSketch::MergeStatus::AllocFailure:
-        return ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
-      case CmsSketch::MergeStatus::Ok:
-        break;
-    }
+  switch (dest->MergeWithStatus(sources.Values(), weights.Values())) {
+    case CmsSketch::MergeStatus::DimensionMismatch:
+      return ValkeyModule_ReplyWithError(ctx, "ERR width/depth mismatch");
+    case CmsSketch::MergeStatus::InvalidWeight:
+      return ValkeyModule_ReplyWithError(ctx, "ERR invalid weight");
+    case CmsSketch::MergeStatus::Overflow:
+      return ValkeyModule_ReplyWithError(ctx, "ERR overflow error");
+    case CmsSketch::MergeStatus::AllocFailure:
+      return ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
+    case CmsSketch::MergeStatus::Ok:
+      break;
   }
-
   ValkeyModule_ReplicateVerbatim(ctx);
   return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
