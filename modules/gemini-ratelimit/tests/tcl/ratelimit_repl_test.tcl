@@ -102,6 +102,14 @@ if {[catch {
   redis_command $rfd CONFIG SET GeminiRateLimit.max-rules-per-key 2 GeminiRateLimit.max-leases-per-key 1
   redis_command $mfd RL.CREATE rl:quota RULE conc CONCURRENCY LIMIT 10 RULE one GCRA LIMIT 5 PERIOD 1000
   redis_command $mfd RL.RULE.SET rl:quota two GCRA LIMIT 5 PERIOD 1000
+  # RULE.SET must also transmit the resolved primary default, even on a replica with a different TTL.
+  redis_command $mfd RL.RULE.SET rl:quota more CONCURRENCY LIMIT 2 NOW 0
+  # Exercise both rule storage and canonical replication beyond their inline capacity.
+  set rules {}
+  for {set i 1} {$i <= 6} {incr i} {
+    lappend rules RULE b$i TOKEN_BUCKET CAPACITY 100 REFILL $i PERIOD 500 MAX_DEBT $i
+  }
+  redis_command $mfd RL.CREATE rl:many {*}$rules
   foreach id {first second} {
     redis_command $mfd RL.ACQUIRE rl:quota LEASE $id TTL 60000 NOW 1000 COST conc 1
   }
@@ -163,6 +171,8 @@ if {[catch {
   assert_eq [redis_command $rfd DEBUG DIGEST-VALUE rl:quota] [redis_command $mfd DEBUG DIGEST-VALUE rl:quota] \
     "Replica replays RL.RULE.SET and RL.ACQUIRE above local quotas"
 
+  assert_eq [redis_command $rfd DEBUG DIGEST-VALUE rl:many] [redis_command $mfd DEBUG DIGEST-VALUE rl:many] \
+    "Replica received all six token buckets"
   foreach key {rl:rates rl:wall rl:credit} {
     assert_eq [redis_command $rfd DEBUG DIGEST-VALUE $key] [redis_command $mfd DEBUG DIGEST-VALUE $key] \
       "replicated rate change uses primary timestamp for $key"
