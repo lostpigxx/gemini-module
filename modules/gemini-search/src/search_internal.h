@@ -10,11 +10,13 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 // Document attributes stay strings in both protocols. Use a round-trip
@@ -72,6 +74,19 @@ inline void ProjectDistance(std::vector<std::pair<std::string, std::string>>& fi
   fields.insert(fields.begin(), {name, std::move(value)});
 }
 
+struct AggCursorOptions {
+  const std::string& index_name;
+  std::shared_ptr<IndexEntry> owner;
+  size_t count;
+  int64_t max_idle_ms;
+  bool cluster;
+};
+
+int ReplyAggregateCursor(ValkeyModuleCtx* ctx, const AggCursorOptions& opts,
+                         const std::vector<gemini_search::AggRow>& rows, gemini_search::AggListFields lists);
+int ReplyAggregateRows(ValkeyModuleCtx* ctx, const std::vector<gemini_search::AggRow>& rows,
+                       const gemini_search::AggListFields& lists, const std::vector<std::string>& order);
+
 struct AggCursor {
   gemini_search::AggListFields list_fields;
   std::string index_name;
@@ -90,6 +105,17 @@ std::shared_mutex& GetIndicesMutex();
 std::shared_mutex& GetAliasesMutex();
 std::shared_mutex& GetConfigMutex();
 std::shared_mutex& GetTermDictsMutex();
+
+// Caller holds the index read lock. Keep the dictionary snapshot owned by
+// the request and bind its address only during parsing or evaluation.
+inline std::optional<std::unordered_set<std::string>> CopyDictionaryLocked(const IndexEntry& entry) {
+  if (entry.spec.custom_dict.empty()) return std::nullopt;
+  std::shared_lock lock(GetTermDictsMutex());
+  auto it = GetTermDicts().find(entry.spec.custom_dict);
+  if (it == GetTermDicts().end()) return std::nullopt;
+  return it->second.Terms();
+}
+
 std::mutex& GetCursorsMutex();
 
 // Thread-blocked handles require exactly one UnblockClient even after a
@@ -174,6 +200,13 @@ inline bool IsCurrentIndex(const std::string& name, const std::shared_ptr<IndexE
 
 struct ParsedQuery;
 struct QueryOptions;
+namespace gemini_search {
+struct ClusterAggPlanBase;
+}
+void PrepareClusterAggregate(gemini_search::ClusterAggPlanBase& plan, const std::string& name, const std::string& query,
+                             const std::vector<gemini_search::PipelineStage>& stages, const ParsedQuery& parsed,
+                             const std::unordered_map<std::string, std::string>& params, const QueryOptions& opts,
+                             int64_t timeout_ms);
 const char* DecodeKnnQuery(const IndexSpec& spec, const ParsedQuery& parsed,
                            const std::unordered_map<std::string, std::string>& params,
                            std::vector<float>& qvec);
@@ -484,7 +517,6 @@ void EnsureSkipSyncRetryTimerArmed(ValkeyModuleCtx* ctx);
 void PruneExpiredExportSkipSnapshots(int64_t now_ms);
 
 // Aggregation cursor & profile helpers (defined in search_agg_cmds.cc)
-void ReplyCursorBatch(ValkeyModuleCtx* ctx, uint64_t cursor_id, AggCursor& cursor);
 bool ParseAggArgsForProfile(
     ValkeyModuleString** argv, int start_arg, int argc,
     std::vector<gemini_search::PipelineStage>& stages_out,

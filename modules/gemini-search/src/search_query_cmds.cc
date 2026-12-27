@@ -10,7 +10,6 @@
 #include "stemmer.h"
 
 #include <algorithm>
-#include <bitset>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -1141,16 +1140,6 @@ bool CountOnly(const SearchOptions& opts) {
   return opts.has_limit && opts.limit_offset == 0 && opts.limit_count == 0;
 }
 
-// Caller holds the index read lock. Keep the dictionary snapshot owned by
-// the request and bind its address only during parsing or evaluation.
-std::optional<SearchTerms> CopyDictionaryLocked(const IndexEntry& entry) {
-  if (entry.spec.custom_dict.empty()) return std::nullopt;
-  std::shared_lock lock(GetTermDictsMutex());
-  auto it = GetTermDicts().find(entry.spec.custom_dict);
-  if (it == GetTermDicts().end()) return std::nullopt;
-  return it->second.Terms();
-}
-
 void ConfigureQueryLocked(const IndexEntry& entry, const SearchOptions& opts, QueryOptions& qopts,
                           std::optional<SearchTerms>& dictionary) {
   qopts.schema = entry.query_schema;
@@ -1784,28 +1773,6 @@ int FtSearchCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 // ============================================================================
 // Phase 68: Lock-only Shard Search Phase 1 & FetchDocs helpers (zero Redis GIL)
 // ============================================================================
-
-static std::bitset<16384> BuildAssignedSlotMask(
-    const std::vector<std::pair<uint16_t, uint16_t>>& assigned_slots) {
-  std::bitset<16384> mask;
-  for (const auto& [lo, hi] : assigned_slots) {
-    uint16_t end = std::min<uint16_t>(hi, 16383);
-    for (uint16_t s = lo; s <= end; ++s) mask.set(s);
-  }
-  return mask;
-}
-
-template <class T, class DocId>
-static void FilterAssignedSlots(std::vector<T>& rows, const std::vector<std::pair<uint16_t, uint16_t>>& slots,
-                                DocId id) {
-  if (slots.empty() || rows.empty()) return;
-  if (rows.size() <= 256 || slots.size() <= 8) {
-    std::erase_if(rows, [&](const T& r) { return !SlotInRanges(gemini_search::ComputeClusterHashSlot(id(r)), slots); });
-    return;
-  }
-  const auto allowed = BuildAssignedSlotMask(slots);
-  std::erase_if(rows, [&](const T& r) { return !allowed.test(gemini_search::ComputeClusterHashSlot(id(r))); });
-}
 
 static gemini_search::RpcSearchPhase1Response ExecuteParsedSearchPhase1(
     const gemini_search::RpcSearchPhase1Request& req, const IndexEntry& entry, QueryOptions qopts,
@@ -2683,34 +2650,9 @@ int FtProfileCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
 
   // Cluster FT.PROFILE <idx> AGGREGATE path with Coordinator + per-shard breakdown
   if (is_aggregate && gemini_search::ClusterManager::Instance().IsClusterScatterEnabled()) {
-    int64_t cluster_timeout_ms =
-        static_cast<int64_t>(agg_timeout_ms);
-    auto split = gemini_search::SplitAggPipeline(agg_stages, parsed.has_knn);
-
     gemini_search::ClusterProfileAggPlan pplan;
     pplan.parse_time_us = ElapsedUs(t_start, t_parse);
-    pplan.timeout_ms = cluster_timeout_ms;
-    pplan.list_fields = gemini_search::ListOutputFields(agg_stages);
-    pplan.is_knn = parsed.has_knn;
-    pplan.knn_k = parsed.knn_k;
-    pplan.reduce_stages = std::move(split.reduce_stages);
-
-    auto& mreq = pplan.map_req;
-    mreq.index_name = idx_str;
-    mreq.query_str = query_str;
-    mreq.params.reserve(params.size());
-    for (const auto& [k, v] : params) mreq.params.emplace_back(k, v);
-    mreq.dialect = qopts.dialect;
-    mreq.verbatim = qopts.nostopwords;
-    mreq.remaining_timeout_ms = cluster_timeout_ms;
-    mreq.mode = (split.mode == gemini_search::ClusterAggPlanSplit::Mode::kMapReduceGroupby) ? 1 : 0;
-    mreq.map_stages = std::move(split.map_stages);
-    mreq.groupby_stage = std::move(split.groupby_stage);
-    mreq.max_groups = static_cast<uint64_t>(GetClusterAggMaxGroups());
-    mreq.raw_shard_limit = static_cast<uint64_t>(split.raw_shard_limit);
-    mreq.raw_zero_limit = split.raw_zero_limit;
-    mreq.raw_has_sortby = split.raw_has_sortby;
-    mreq.raw_sortby_keys = std::move(split.raw_sortby_keys);
+    PrepareClusterAggregate(pplan, idx_str, query_str, agg_stages, parsed, params, qopts, agg_timeout_ms);
     return gemini_search::ExecuteClusterProfileAggregate(ctx, std::move(pplan));
   }
 

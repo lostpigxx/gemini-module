@@ -8,7 +8,7 @@
 #include "query_parser.h"
 
 #include <algorithm>
-#include <bitset>
+#include <span>
 #include <cmath>
 #include <charconv>
 #include <cstdlib>
@@ -44,346 +44,237 @@ bool ParseAggU64(ValkeyModuleString* arg, uint64_t& out) {
 constexpr const char* kInternalDocIdKey = "\x01__doc_id";
 constexpr const char* kInternalKnnDistKey = "\x01__knn_dist";
 
-// Phase 78: Zero-copy streaming GROUPBY fast path for COUNT/SUM/AVG/MIN/MAX/COUNT_DISTINCT.
-// Avoids N x Document::FieldsCopy() by reading SortableColumn / Document::fields directly.
-bool TryStreamingGroupBy(const IndexEntry& entry,
-                         const std::vector<std::string>& result_ids,
-                         const PipelineStage& gstage,
-                         int64_t deadline_ms,
-                         std::vector<AggRow>& out_rows) {
-  for (const auto& red : gstage.reducers) {
-    if (red.func != ReduceFunc::kCount && red.func != ReduceFunc::kSum &&
-        red.func != ReduceFunc::kAvg && red.func != ReduceFunc::kMin &&
-        red.func != ReduceFunc::kMax && red.func != ReduceFunc::kCountDistinct) {
-      return false;
+bool CanStreamNumeric(ReduceFunc func) {
+  return func == ReduceFunc::kCount || func == ReduceFunc::kSum || func == ReduceFunc::kAvg ||
+         func == ReduceFunc::kMin || func == ReduceFunc::kMax;
+}
+
+// Dictionary buckets need only numeric state. Keep the distinct set out of
+// this hot array even when a query contains many different group keys.
+struct NumericAccumulator {
+  uint64_t count = 0;
+  double sum = 0;
+  double minimum = 0;
+  double maximum = 0;
+
+  void Add(double value) {
+    if (count == 0 || value < minimum) minimum = value;
+    if (count == 0 || value > maximum) maximum = value;
+    ++count;
+    sum += value;
+  }
+
+  void AddColumn(const SortableColumn& column, const std::string& id) {
+    const auto& values = column.NumericMap();
+    if (auto it = values.find(id); it != values.end()) Add(it->second);
+  }
+
+  std::string Result(ReduceFunc func) const {
+    switch (func) {
+      case ReduceFunc::kCount:
+        return std::to_string(count);
+      case ReduceFunc::kSum:
+        return gemini_search::FormatAggDouble(sum);
+      case ReduceFunc::kAvg:
+        return count ? gemini_search::FormatAggDouble(sum / static_cast<double>(count)) : "0";
+      case ReduceFunc::kMin:
+        return gemini_search::FormatAggDouble(minimum);
+      case ReduceFunc::kMax:
+        return gemini_search::FormatAggDouble(maximum);
+      default:
+        return {};
     }
   }
-  const size_t n_gb = gstage.groupby_fields.size();
-  const size_t n_red = gstage.reducers.size();
-  std::vector<const SortableColumn*> gb_sort(n_gb, nullptr);
-  std::vector<bool> gb_is_num(n_gb, false);
-  for (size_t i = 0; i < n_gb; i++) {
-    gb_sort[i] = entry.sort_indices.Get(gstage.groupby_fields[i]);
-    if (const auto* fspec = entry.spec.FindField(gstage.groupby_fields[i])) {
-      gb_is_num[i] = (fspec->type == FieldType::kNumeric);
-    }
+};
+
+// Lazily look up a document only for fields unavailable in sortable columns.
+struct GroupDocument {
+  const IndexEntry& entry;
+  const std::string& id;
+  const Document* doc = nullptr;
+
+  const Document* Get() {
+    if (!doc) doc = entry.doc_store.Get(id);
+    return doc;
   }
-  std::vector<const SortableColumn*> red_sort(n_red, nullptr);
-  for (size_t i = 0; i < n_red; i++) {
-    if (!gstage.reducers[i].field.empty()) {
-      red_sort[i] = entry.sort_indices.Get(gstage.reducers[i].field);
+
+  std::string String(const std::string& field, const SortableColumn* column) {
+    if (column) {
+      const auto& values = column->StringDictMap();
+      if (auto it = values.find(id); it != values.end()) return column->DictValue(it->second);
+    } else if (const auto* d = Get()) {
+      if (auto it = d->fields.find(field); it != d->fields.end()) return gemini_search::ToStdString(it->second);
+    }
+    return {};
+  }
+};
+
+struct GroupAccumulator {
+  NumericAccumulator numeric;
+  std::unordered_set<std::string> distinct;
+
+  void Update(GroupDocument& source, const ReduceOp& red, const SortableColumn* column) {
+    if (red.func == ReduceFunc::kCount) {
+      ++numeric.count;
+    } else if (red.func == ReduceFunc::kCountDistinct) {
+      auto value = source.String(red.field, column && column->HasStrings() ? column : nullptr);
+      if (!value.empty()) distinct.insert(std::move(value));
+    } else if (column && !column->NumericMap().empty()) {
+      numeric.AddColumn(*column, source.id);
+    } else if (const auto* doc = source.Get()) {
+      auto it = doc->fields.find(red.field);
+      if (it == doc->fields.end()) return;
+      char* end = nullptr;
+      const char* begin = it->second.c_str();
+      double value = std::strtod(begin, &end);
+      if (end != begin && *end == '\0' && std::isfinite(value)) numeric.Add(value);
     }
   }
 
-  struct RedAcc {
-    uint64_t count = 0;
-    double sum = 0.0;
-    double min_v = std::numeric_limits<double>::infinity();
-    double max_v = -std::numeric_limits<double>::infinity();
-    bool has_val = false;
-    std::unordered_set<std::string> distinct;
+  std::string Result(ReduceFunc func) const {
+    return func == ReduceFunc::kCountDistinct ? std::to_string(distinct.size()) : numeric.Result(func);
+  }
+};
+
+template <class Accumulator>
+void EmitReducers(AggRow& row, const std::vector<ReduceOp>& reducers, const Accumulator* values) {
+  for (size_t i = 0; i < reducers.size(); ++i) {
+    const auto& red = reducers[i];
+    row[red.alias.empty() ? red.field : red.alias] = values[i].Result(red.func);
+  }
+}
+
+bool TryStreamingGroupBy(const IndexEntry& entry, const std::vector<std::string>& ids, const PipelineStage& stage,
+                         int64_t deadline, std::vector<AggRow>& rows) {
+  std::vector<const SortableColumn*> reducers;
+  reducers.reserve(stage.reducers.size());
+  for (const auto& red : stage.reducers) {
+    if (!CanStreamNumeric(red.func) && red.func != ReduceFunc::kCountDistinct) return false;
+    reducers.push_back(red.field.empty() ? nullptr : entry.sort_indices.Get(red.field));
+  }
+  const auto& fields = stage.groupby_fields;
+  std::vector<const SortableColumn*> columns;
+  columns.reserve(fields.size());
+  for (const auto& field : fields) {
+    const auto* spec = entry.spec.FindField(field);
+    // Numeric keys retain the original document spelling.
+    columns.push_back(spec && spec->type == FieldType::kNumeric ? nullptr : entry.sort_indices.Get(field));
+  }
+
+  struct Group {
+    std::vector<std::string> keys;
+    std::vector<GroupAccumulator> values;
   };
-  struct GroupEntry {
-    std::vector<std::string> key_vals;
-    std::vector<RedAcc> accs;
-  };
-
-  std::unordered_map<std::string, size_t> group_map;
-  std::vector<GroupEntry> groups;
-  std::string key_buf;
-  std::vector<std::string> cur_keys(n_gb);
-
-  auto fmt_double = [](double v) -> std::string {
-    if (std::isnan(v) || std::isinf(v) || v == 0.0) return "0";
-    double ip = 0.0;
-    if (std::modf(v, &ip) == 0.0 && std::fabs(v) < 1e15) {
-      return std::to_string(static_cast<long long>(v));
+  std::unordered_map<std::string, size_t> positions;
+  std::vector<Group> groups;
+  std::string key;
+  std::vector<std::string> keys(fields.size());
+  for (size_t pos = 0; pos < ids.size(); ++pos) {
+    if ((pos & 1023) == 0 && deadline > 0 && NowMs() >= deadline) return false;
+    GroupDocument source{entry, ids[pos]};
+    key.clear();
+    for (size_t i = 0; i < fields.size(); ++i) {
+      keys[i] = source.String(fields[i], columns[i]);
+      gemini_search::AppendGroupKeyPart(key, keys[i]);
     }
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "%.12g", v);
-    return std::string(buf);
-  };
-
-  for (size_t di = 0; di < result_ids.size(); di++) {
-    if ((di & 1023) == 0 && deadline_ms > 0 && NowMs() >= deadline_ms) {
-      return false;
-    }
-    const std::string& doc_id = result_ids[di];
-    const Document* doc = nullptr;
-    auto get_doc = [&]() -> const Document* {
-      if (!doc) doc = entry.doc_store.Get(doc_id);
-      return doc;
-    };
-
-    key_buf.clear();
-    for (size_t i = 0; i < n_gb; i++) {
-      std::string val;
-      if (gb_sort[i] && !gb_is_num[i]) {
-        const auto& smap = gb_sort[i]->StringDictMap();
-        auto it = smap.find(doc_id);
-        if (it != smap.end()) val = gb_sort[i]->DictValue(it->second);
-      } else {
-        if (const Document* d = get_doc()) {
-          auto fit = d->fields.find(gstage.groupby_fields[i]);
-          if (fit != d->fields.end()) val = gemini_search::ToStdString(fit->second);
-        }
-      }
-      cur_keys[i] = val;
-      gemini_search::AppendGroupKeyPart(key_buf, val);
-    }
-
-    auto git = group_map.find(key_buf);
-    size_t gidx = 0;
-    if (git == group_map.end()) {
-      gidx = groups.size();
-      group_map.emplace(key_buf, gidx);
-      GroupEntry ge;
-      ge.key_vals = cur_keys;
-      ge.accs.resize(n_red);
-      groups.push_back(std::move(ge));
-    } else {
-      gidx = git->second;
-    }
-
-    auto& accs = groups[gidx].accs;
-    for (size_t i = 0; i < n_red; i++) {
-      const auto& red = gstage.reducers[i];
-      auto& acc = accs[i];
-      if (red.func == ReduceFunc::kCount) {
-        acc.count++;
-        continue;
-      }
-      if (red.func == ReduceFunc::kCountDistinct) {
-        std::string sv;
-        if (red_sort[i] && red_sort[i]->HasStrings()) {
-          const auto& smap = red_sort[i]->StringDictMap();
-          auto it = smap.find(doc_id);
-          if (it != smap.end()) sv = red_sort[i]->DictValue(it->second);
-        } else if (const Document* d = get_doc()) {
-          auto fit = d->fields.find(red.field);
-          if (fit != d->fields.end()) sv = gemini_search::ToStdString(fit->second);
-        }
-        if (!sv.empty()) acc.distinct.insert(std::move(sv));
-        continue;
-      }
-      double dv = 0.0;
-      bool has_num = false;
-      if (red_sort[i] && !red_sort[i]->NumericMap().empty()) {
-        auto it = red_sort[i]->NumericMap().find(doc_id);
-        if (it != red_sort[i]->NumericMap().end()) {
-          dv = it->second;
-          has_num = true;
-        }
-      } else if (const Document* d = get_doc()) {
-        auto fit = d->fields.find(red.field);
-        if (fit != d->fields.end()) {
-          char* ep = nullptr;
-          dv = std::strtod(fit->second.c_str(), &ep);
-          has_num = (ep != fit->second.c_str() && *ep == '\0' && std::isfinite(dv));
-        }
-      }
-      if (has_num) {
-        acc.count++;
-        acc.sum += dv;
-        if (!acc.has_val || dv < acc.min_v) acc.min_v = dv;
-        if (!acc.has_val || dv > acc.max_v) acc.max_v = dv;
-        acc.has_val = true;
-      }
+    auto [it, inserted] = positions.try_emplace(key, groups.size());
+    if (inserted) groups.push_back({keys, std::vector<GroupAccumulator>(reducers.size())});
+    auto& group = groups[it->second];
+    for (size_t i = 0; i < reducers.size(); ++i) {
+      group.values[i].Update(source, stage.reducers[i], reducers[i]);
     }
   }
 
-  out_rows.clear();
-  out_rows.reserve(groups.size());
-  for (const auto& ge : groups) {
-    AggRow row;
-    row.reserve(n_gb + n_red);
-    for (size_t i = 0; i < n_gb; i++) {
-      row[gstage.groupby_fields[i]] = ge.key_vals[i];
-    }
-    for (size_t i = 0; i < n_red; i++) {
-      const auto& red = gstage.reducers[i];
-      const auto& acc = ge.accs[i];
-      std::string alias = red.alias.empty() ? red.field : red.alias;
-      switch (red.func) {
-        case ReduceFunc::kCount:
-          row[alias] = std::to_string(acc.count);
-          break;
-        case ReduceFunc::kSum:
-          row[alias] = acc.has_val ? fmt_double(acc.sum) : "0";
-          break;
-        case ReduceFunc::kAvg:
-          row[alias] = (acc.count > 0) ? fmt_double(acc.sum / static_cast<double>(acc.count)) : "0";
-          break;
-        case ReduceFunc::kMin:
-          row[alias] = acc.has_val ? fmt_double(acc.min_v) : "0";
-          break;
-        case ReduceFunc::kMax:
-          row[alias] = acc.has_val ? fmt_double(acc.max_v) : "0";
-          break;
-        case ReduceFunc::kCountDistinct:
-          row[alias] = std::to_string(acc.distinct.size());
-          break;
-        default:
-          break;
-      }
-    }
-    out_rows.push_back(std::move(row));
+  rows.clear();
+  rows.reserve(groups.size());
+  for (auto& group : groups) {
+    auto& row = rows.emplace_back();
+    row.reserve(fields.size() + reducers.size());
+    for (size_t i = 0; i < fields.size(); ++i) row[fields[i]] = std::move(group.keys[i]);
+    EmitReducers(row, stage.reducers, group.values.data());
   }
   return true;
 }
 
-// Direct dictionary-ID array GROUPBY for single-field SORTABLE string GROUPBY over a
-// single-valued NUMERIC range filter (skips full EvaluateQuery string materialization/sorting
-// and replaces per-doc group_map string hashing with O(1) array indexing buckets[dict_id]).
-bool TryStreamingNumericRangeDictGroupBy(const IndexEntry& entry,
-                                         const QueryNode& root,
-                                         const PipelineStage& gstage,
-                                         int64_t deadline_ms,
-                                         std::vector<AggRow>& out_rows,
-                                         bool* out_timed_out = nullptr) {
-  if (out_timed_out) *out_timed_out = false;
-  if (root.type != QueryNode::Type::kNumericRange) return false;
-  if (entry.doc_store.HasExpiringDocs()) return false;
-  if (gstage.groupby_fields.size() != 1) return false;
+// Bind only single-valued ranges with a bounded sortable dictionary.
+// A null reducer column means COUNT or a value supplied by the range scan.
+struct RangeGroupPlan {
+  const NumericIndex* range = nullptr;
+  const SortableColumn* keys = nullptr;
+  std::vector<const SortableColumn*> columns;
 
-  const auto* nf = entry.spec.FindField(root.field_name);
-  if (!nf || nf->type != FieldType::kNumeric) return false;
-  const auto* nidx = entry.numeric_indices.Get(root.field_name);
-  if (!nidx || !nidx->HasSingleValuePerDoc()) return false;
-
-  const std::string& gb_field = gstage.groupby_fields[0];
-  const auto* gf = entry.spec.FindField(gb_field);
-  if (gf && gf->type == FieldType::kNumeric) return false;
-  const auto* gb_sort = entry.sort_indices.Get(gb_field);
-  if (!gb_sort || !gb_sort->HasStrings() || gb_sort->DictSize() > 65536) return false;
-
-  const size_t n_red = gstage.reducers.size();
-  std::vector<const SortableColumn*> red_sort(n_red, nullptr);
-  std::vector<bool> red_is_filter_field(n_red, false);
-  for (size_t i = 0; i < n_red; i++) {
-    const auto& red = gstage.reducers[i];
-    if (red.func != ReduceFunc::kCount && red.func != ReduceFunc::kSum &&
-        red.func != ReduceFunc::kAvg && red.func != ReduceFunc::kMin &&
-        red.func != ReduceFunc::kMax) {
+  bool Bind(const IndexEntry& entry, const QueryNode& root, const PipelineStage& stage) {
+    if (root.type != QueryNode::Type::kNumericRange || entry.doc_store.HasExpiringDocs() ||
+        stage.groupby_fields.size() != 1)
       return false;
-    }
-    if (red.func != ReduceFunc::kCount) {
-      if (red.field == root.field_name) {
-        red_is_filter_field[i] = true;
-      } else {
-        red_sort[i] = entry.sort_indices.Get(red.field);
-        if (!red_sort[i] || red_sort[i]->NumericMap().empty()) return false;
-      }
-    }
-  }
+    const auto* field = entry.spec.FindField(root.field_name);
+    if (!field || field->type != FieldType::kNumeric) return false;
+    range = entry.numeric_indices.Get(root.field_name);
+    if (!range || !range->HasSingleValuePerDoc()) return false;
+    const auto& key = stage.groupby_fields.front();
+    const auto* spec = entry.spec.FindField(key);
+    if (spec && spec->type == FieldType::kNumeric) return false;
+    keys = entry.sort_indices.Get(key);
+    if (!keys || !keys->HasStrings() || keys->DictSize() > 65536) return false;
 
-  const size_t dict_sz = gb_sort->DictSize();
-  const uint32_t empty_id = gb_sort->FindDictId("");
-  const size_t missing_slot =
-      (empty_id != SortableColumn::kMissingDictId) ? static_cast<size_t>(empty_id) : dict_sz;
-  struct CompactAcc {
-    uint64_t count = 0;
-    double sum = 0.0;
-    double min_v = std::numeric_limits<double>::infinity();
-    double max_v = -std::numeric_limits<double>::infinity();
-    bool has_val = false;
-  };
-  std::vector<uint8_t> slot_seen(dict_sz + 1, 0);
-  std::vector<CompactAcc> buckets((dict_sz + 1) * std::max<size_t>(n_red, 1));
-  const auto& dict_map = gb_sort->StringDictMap();
+    columns.reserve(stage.reducers.size());
+    for (const auto& red : stage.reducers) {
+      if (!CanStreamNumeric(red.func)) return false;
+      const SortableColumn* column = nullptr;
+      if (red.func != ReduceFunc::kCount && red.field != root.field_name) {
+        column = entry.sort_indices.Get(red.field);
+        if (!column || column->NumericMap().empty()) return false;
+      }
+      columns.push_back(column);
+    }
+    return true;
+  }
+};
+
+bool TryStreamingNumericRangeDictGroupBy(const IndexEntry& entry, const QueryNode& root, const PipelineStage& stage,
+                                         int64_t deadline, std::vector<AggRow>& rows, bool& timed_out) {
+  RangeGroupPlan plan;
+  if (!plan.Bind(entry, root, stage)) return false;
+  const auto& keys = *plan.keys;
+  const size_t size = keys.DictSize();
+  const auto empty = keys.FindDictId("");
+  const size_t missing = empty == SortableColumn::kMissingDictId ? size : static_cast<size_t>(empty);
+  const size_t width = stage.reducers.size();
+  std::vector<uint8_t> seen(size + 1, 0);
+  std::vector<NumericAccumulator> buckets((size + 1) * std::max<size_t>(width, 1));
+  const auto& dictionary = keys.StringDictMap();
 
   size_t visited = 0;
-  bool timed_out = false;
-  nidx->ForEachDocInRange(
-      root.range_min, root.min_exclusive, root.range_max, root.max_exclusive,
-      [&](const std::string& doc_id, double range_val) -> bool {
-        if ((++visited & 1023U) == 0U && deadline_ms > 0 && NowMs() >= deadline_ms) {
+  plan.range->ForEachDocInRange(
+      root.range_min, root.min_exclusive, root.range_max, root.max_exclusive, [&](const std::string& id, double value) {
+        if ((++visited & 1023U) == 0U && deadline > 0 && NowMs() >= deadline) {
           timed_out = true;
           return false;
         }
-        auto it = dict_map.find(doc_id);
-        size_t slot = (it != dict_map.end()) ? static_cast<size_t>(it->second) : missing_slot;
-        slot_seen[slot] = 1;
-        CompactAcc* row_acc = buckets.data() + slot * n_red;
-        for (size_t i = 0; i < n_red; i++) {
-          const auto& red = gstage.reducers[i];
-          auto& acc = row_acc[i];
-          if (red.func == ReduceFunc::kCount) {
-            acc.count++;
-            continue;
-          }
-          double dv = 0.0;
-          bool has_num = false;
-          if (red_is_filter_field[i]) {
-            dv = range_val;
-            has_num = true;
+        const auto it = dictionary.find(id);
+        const size_t slot = it == dictionary.end() ? missing : static_cast<size_t>(it->second);
+        seen[slot] = 1;
+        auto* row = buckets.data() + slot * width;
+        for (size_t i = 0; i < width; ++i) {
+          if (stage.reducers[i].func == ReduceFunc::kCount) {
+            ++row[i].count;
+          } else if (plan.columns[i]) {
+            row[i].AddColumn(*plan.columns[i], id);
           } else {
-            const auto& nmap = red_sort[i]->NumericMap();
-            auto nit = nmap.find(doc_id);
-            if (nit != nmap.end()) {
-              dv = nit->second;
-              has_num = true;
-            }
-          }
-          if (has_num) {
-            acc.count++;
-            acc.sum += dv;
-            if (!acc.has_val || dv < acc.min_v) acc.min_v = dv;
-            if (!acc.has_val || dv > acc.max_v) acc.max_v = dv;
-            acc.has_val = true;
+            row[i].Add(value);
           }
         }
         return true;
       });
+  if (timed_out) return false;
 
-  if (timed_out) {
-    if (out_timed_out) *out_timed_out = true;
-    return false;
-  }
-
-  auto fmt_double = [](double v) -> std::string {
-    if (std::isnan(v) || std::isinf(v) || v == 0.0) return "0";
-    double ip = 0.0;
-    if (std::modf(v, &ip) == 0.0 && std::fabs(v) < 1e15) {
-      return std::to_string(static_cast<long long>(v));
-    }
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "%.12g", v);
-    return std::string(buf);
-  };
-
-  out_rows.clear();
-  for (size_t slot = 0; slot <= dict_sz; slot++) {
-    if (!slot_seen[slot]) continue;
-    AggRow row;
-    row.reserve(1 + n_red);
-    row[gb_field] = (slot < dict_sz) ? gb_sort->DictValue(static_cast<uint32_t>(slot)) : "";
-    const CompactAcc* row_acc = buckets.data() + slot * n_red;
-    for (size_t i = 0; i < n_red; i++) {
-      const auto& red = gstage.reducers[i];
-      const auto& acc = row_acc[i];
-      std::string alias = red.alias.empty() ? red.field : red.alias;
-      switch (red.func) {
-        case ReduceFunc::kCount:
-          row[alias] = std::to_string(acc.count);
-          break;
-        case ReduceFunc::kSum:
-          row[alias] = acc.has_val ? fmt_double(acc.sum) : "0";
-          break;
-        case ReduceFunc::kAvg:
-          row[alias] = (acc.count > 0) ? fmt_double(acc.sum / static_cast<double>(acc.count)) : "0";
-          break;
-        case ReduceFunc::kMin:
-          row[alias] = acc.has_val ? fmt_double(acc.min_v) : "0";
-          break;
-        case ReduceFunc::kMax:
-          row[alias] = acc.has_val ? fmt_double(acc.max_v) : "0";
-          break;
-        default:
-          break;
-      }
-    }
-    out_rows.push_back(std::move(row));
+  rows.clear();
+  for (size_t slot = 0; slot <= size; ++slot) {
+    if (!seen[slot]) continue;
+    auto& row = rows.emplace_back();
+    row.reserve(1 + width);
+    row[stage.groupby_fields.front()] = slot < size ? keys.DictValue(static_cast<uint32_t>(slot)) : "";
+    EmitReducers(row, stage.reducers, buckets.data() + slot * width);
   }
   return true;
 }
@@ -470,40 +361,6 @@ void ReplyAggFieldValue(ValkeyModuleCtx* ctx, std::string_view value, bool is_li
   for (auto elem : elems) ValkeyModule_ReplyWithStringBuffer(ctx, elem.data(), elem.size());
 }
 
-void ReplyCursorBatch(ValkeyModuleCtx* ctx, uint64_t cursor_id,
-                             AggCursor& cursor) {
-  size_t end = std::min(cursor.pos + cursor.batch_size, cursor.rows.size());
-  size_t count = end - cursor.pos;
-
-  // Reply: [[count, row0, ...], cursor_id]
-  ValkeyModule_ReplyWithArray(ctx, 2);
-
-  ValkeyModule_ReplyWithArray(ctx, 1 + static_cast<long>(count));
-  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(count));
-  for (size_t ri = cursor.pos; ri < end; ri++) {
-    auto& row = cursor.rows[ri];
-    std::vector<std::string> keys;
-    keys.reserve(row.size());
-    for (auto& [k, v] : row) keys.push_back(gemini_search::ToStdString(k));
-    std::sort(keys.begin(), keys.end());
-    ValkeyModule_ReplyWithArray(ctx, static_cast<long>(keys.size()) * 2);
-    for (auto& k : keys) {
-      ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-      auto fit = row.find(k);
-      ReplyAggFieldValue(ctx, fit != row.end() ? gemini_search::ToStdString(fit->second) : "",
-                         cursor.list_fields.count(k));
-    }
-  }
-
-  cursor.pos = end;
-  if (cursor.pos >= cursor.rows.size()) {
-    GetCursors().erase(cursor_id);
-    ValkeyModule_ReplyWithLongLong(ctx, 0);
-  } else {
-    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(cursor_id));
-  }
-}
-
 // FT.CURSOR READ <index> <cursor_id> [COUNT <n>]
 // FT.CURSOR DEL <index> <cursor_id>
 int FtCursorCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
@@ -565,180 +422,129 @@ int FtCursorCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
   return ValkeyModule_ReplyWithError(ctx, local_resp.error_msg.c_str());
 }
 
-// =============================================================
-// FT.AGGREGATE pipeline (delegates to cluster_agg_reduce.cc)
-// =============================================================
+namespace {
 
-static bool ExecuteAggPipeline(std::vector<AggRow>& rows,
-                               const std::vector<PipelineStage>& stages,
-                               int64_t deadline_ms, std::string& error_out) {
-  return gemini_search::ExecuteAggPipelineStages(rows, stages, deadline_ms, error_out);
+using AggParams = std::unordered_map<std::string, std::string>;
+
+// Own all data used after dispatch. Only borrow PARAMS and the dictionary
+// during parsing or execution, never across a move to the worker.
+struct AggregateQuery {
+  QueryOptions opts;
+  ParsedQuery parsed;
+  std::optional<std::unordered_set<std::string>> dictionary;
+  std::vector<float> vector;
+
+  void ConfigureLocked(const IndexEntry& entry, int dialect, bool verbatim) {
+    opts.schema = entry.query_schema;
+    opts.language = entry.spec.language;
+    opts.dialect = dialect;
+    opts.nostopwords = verbatim;
+    opts.stem = !verbatim;
+    dictionary = CopyDictionaryLocked(entry);
+  }
+
+  QueryOptions BoundOptions() const {
+    auto bound = opts;
+    bound.custom_dict = dictionary ? &*dictionary : nullptr;
+    return bound;
+  }
+
+  bool Parse(const std::string& query, const AggParams& params, std::string& error) {
+    auto bound = BoundOptions();
+    bound.params = &params;
+    return ParseQuery(query, parsed, error, bound);
+  }
+
+  std::vector<std::string> Match(const IndexEntry& entry, const AggParams& params, std::string& error) const {
+    return EvaluateQuery(parsed.root, entry.spec, entry.doc_store, entry.tag_indices, entry.numeric_indices,
+                         entry.text_indices, entry.geo_indices, error, BoundOptions(), &entry.geoshape_indices, &params,
+                         &entry.vector_indices, &entry.synonyms);
+  }
+
+  std::vector<KnnResult> Nearest(const IndexEntry& entry, const AggParams& params, std::string& error) const {
+    return RunKnnQuery(entry, parsed, BoundOptions(), params, vector, error);
+  }
+};
+
+// Preserve hit order. The score is a computed field, even if the document
+// already contains a value with the same name. Raw RPCs also need tie-break keys.
+void AppendKnnRows(const IndexEntry& entry, const ParsedQuery& parsed, const std::vector<KnnResult>& hits, bool raw_rpc,
+                   std::vector<AggRow>& rows) {
+  const auto field = parsed.knn_score_alias.empty() ? "__vec_score" : parsed.knn_score_alias;
+  rows.reserve(hits.size());
+  for (const auto& hit : hits) {
+    const auto* doc = entry.doc_store.Get(hit.doc_id);
+    if (!doc) continue;
+    auto& row = rows.emplace_back(doc->FieldsCopy());
+    row[field] = std::to_string(hit.score);
+    if (raw_rpc) {
+      row[kInternalKnnDistKey] = std::to_string(static_cast<double>(hit.score));
+      row[kInternalDocIdKey] = hit.doc_id;
+    }
+  }
 }
 
-// Phase 70: Lock-only shard Map execution for distributed FT.AGGREGATE (zero Redis GIL!)
-gemini_search::RpcAggMapResponse ExecuteLocalAggMap(
-    const gemini_search::RpcAggMapRequest& req) {
-  gemini_search::RpcAggMapResponse resp;
-  resp.mode = req.mode;
-
-  const ShardIndexRead read(req, resp);
-  if (!read) return resp;
-  const auto& entry = *read;
-
-  std::unordered_map<std::string, std::string> params;
-  params.reserve(req.params.size());
-  for (const auto& [k, v] : req.params) params[k] = v;
-
-  QueryOptions qopts;
-  qopts.max_knn_k = GetMaxSearchResults();
-  qopts.schema = entry.query_schema;
-  qopts.language = entry.spec.language;
-  qopts.dialect = req.dialect;
-  qopts.nostopwords = req.verbatim;
-  qopts.stem = !req.verbatim;
-  qopts.max_expansions = GetMaxExpansions();
-  qopts.min_stem_len = GetMinStemLen();
-
-  std::unordered_set<std::string> custom_dict_copy;
-  if (!entry.spec.custom_dict.empty()) {
-    std::shared_lock<std::shared_mutex> dlk(GetTermDictsMutex());
-    auto dit = GetTermDicts().find(entry.spec.custom_dict);
-    if (dit != GetTermDicts().end()) {
-      custom_dict_copy = dit->second.Terms();
-      qopts.custom_dict = &custom_dict_copy;
-    }
+std::vector<std::string> GroupProjection(const PipelineStage& group) {
+  std::vector<std::string> fields;
+  std::unordered_set<std::string> seen;
+  auto add = [&](const std::string& field) {
+    if (!field.empty() && seen.insert(field).second) fields.push_back(field);
+  };
+  for (const auto& field : group.groupby_fields) {
+    if (seen.insert(field).second) fields.push_back(field);
   }
-  int64_t deadline_ms = 0;
-  if (req.remaining_timeout_ms > 0) {
-    deadline_ms = SaturatingAddMs(NowMs(), req.remaining_timeout_ms);
-    qopts.deadline_ms = deadline_ms;
+  for (const auto& reducer : group.reducers) {
+    add(reducer.field);
+    add(reducer.first_value_by);
   }
+  return fields;
+}
 
-  qopts.params = &params;
-  ParsedQuery parsed;
-  std::string parse_err;
-  if (!ParseQuery(req.query_str, parsed, parse_err, qopts)) {
-    resp.ok = false;
-    resp.error_msg = std::move(parse_err);
-    return resp;
-  }
-  qopts.params = nullptr;
-
-  std::vector<std::string> result_ids;
-  std::unordered_map<std::string, double> knn_dists;
-  std::string knn_score_field =
-      parsed.knn_score_alias.empty() ? "__vec_score" : parsed.knn_score_alias;
-
-  if (parsed.has_knn) {
-    std::vector<float> qvec;
-    if (const auto* err = DecodeKnnQuery(entry.spec, parsed, params, qvec)) {
-      resp.ok = false;
-      resp.error_msg = err;
-      return resp;
-    }
-    auto hits = RunKnnQuery(entry, parsed, qopts, params, qvec, resp.error_msg);
-    if (!resp.error_msg.empty()) {
-      resp.ok = false;
-      return resp;
-    }
-    result_ids.reserve(hits.size());
-    for (const auto& h : hits) {
-      result_ids.push_back(h.doc_id);
-      knn_dists[h.doc_id] = static_cast<double>(h.score);
-    }
-  } else {
-    std::string eval_err;
-    result_ids = EvaluateQuery(parsed.root, entry.spec, entry.doc_store, entry.tag_indices,
-                               entry.numeric_indices, entry.text_indices, entry.geo_indices,
-                               eval_err, qopts, &entry.geoshape_indices, &params,
-                               &entry.vector_indices, &entry.synonyms);
-    if (!eval_err.empty()) {
-      resp.ok = false;
-      resp.error_msg = std::move(eval_err);
-      return resp;
-    }
-  }
-
-  if (!req.assigned_slots.empty()) {
-    std::bitset<16384> allowed;
-    for (const auto& [lo, hi] : req.assigned_slots) {
-      uint16_t end = std::min<uint16_t>(hi, 16383);
-      for (uint16_t s = lo; s <= end; ++s) allowed.set(s);
-    }
-    result_ids.erase(std::remove_if(result_ids.begin(), result_ids.end(),
-                                    [&](const std::string& id) {
-                                      return !allowed.test(gemini_search::ComputeClusterHashSlot(id));
-                                    }),
-                     result_ids.end());
-  }
-
-  // Phase 78: Project only fields needed by map_stages + groupby_stage when mode == 1
-  // and map_stages is empty, avoiding full Document::FieldsCopy() of large TEXT fields.
-  std::vector<std::string> proj_fields;
-  bool use_projection = (req.mode == 1 && req.map_stages.empty() && !parsed.has_knn);
-  if (use_projection) {
-    std::unordered_set<std::string> seen;
-    for (const auto& gf : req.groupby_stage.groupby_fields) {
-      if (seen.insert(gf).second) proj_fields.push_back(gf);
-    }
-    for (const auto& red : req.groupby_stage.reducers) {
-      if (!red.field.empty() && seen.insert(red.field).second) proj_fields.push_back(red.field);
-      if (!red.first_value_by.empty() && seen.insert(red.first_value_by).second) {
-        proj_fields.push_back(red.first_value_by);
-      }
-    }
-  }
-
-  std::vector<AggRow> rows;
-  rows.reserve(result_ids.size());
-  for (const auto& doc_id : result_ids) {
-    const auto* doc = entry.doc_store.Get(doc_id);
+void AppendDocumentRows(const IndexEntry& entry, const std::vector<std::string>& ids,
+                        const gemini_search::RpcAggMapRequest* map, std::vector<AggRow>& rows) {
+  // An empty projection (COUNT only) is different from copying all fields.
+  std::optional<std::vector<std::string>> projection;
+  if (map && map->mode == 1 && map->map_stages.empty()) projection = GroupProjection(map->groupby_stage);
+  rows.reserve(ids.size());
+  for (const auto& id : ids) {
+    const auto* doc = entry.doc_store.Get(id);
     if (!doc) continue;
-    AggRow r;
-    if (use_projection) {
-      r.reserve(proj_fields.size());
-      for (const auto& pf : proj_fields) {
-        auto fit = doc->fields.find(pf);
-        if (fit != doc->fields.end()) {
-          r.emplace(pf, gemini_search::ToStdString(fit->second));
-        }
+    if (projection) {
+      auto& row = rows.emplace_back();
+      row.reserve(projection->size());
+      for (const auto& field : *projection) {
+        auto it = doc->fields.find(field);
+        if (it != doc->fields.end()) row.emplace(field, gemini_search::ToStdString(it->second));
       }
     } else {
-      r = doc->FieldsCopy();
+      auto& row = rows.emplace_back(doc->FieldsCopy());
+      if (map && map->mode == 0) row[kInternalDocIdKey] = id;
     }
-    if (parsed.has_knn) {
-      auto sit = knn_dists.find(doc_id);
-      if (sit != knn_dists.end()) {
-        r[knn_score_field] = std::to_string(static_cast<float>(sit->second));
-        if (req.mode == 0) r[kInternalKnnDistKey] = std::to_string(sit->second);
-      }
+  }
+}
+
+bool CollectShardRows(const IndexEntry& entry, const gemini_search::RpcAggMapRequest& req, AggregateQuery& query,
+                      const AggParams& params, std::vector<AggRow>& rows, std::string& error) {
+  if (query.parsed.has_knn) {
+    if (const auto* e = DecodeKnnQuery(entry.spec, query.parsed, params, query.vector)) {
+      error = e;
+      return false;
     }
-    if (req.mode == 0) r[kInternalDocIdKey] = doc_id;
-    rows.push_back(std::move(r));
+    auto hits = query.Nearest(entry, params, error);
+    if (!error.empty()) return false;
+    FilterAssignedSlots(hits, req.assigned_slots, [](const KnnResult& hit) -> std::string_view { return hit.doc_id; });
+    AppendKnnRows(entry, query.parsed, hits, req.mode == 0, rows);
+  } else {
+    auto ids = query.Match(entry, params, error);
+    if (!error.empty()) return false;
+    FilterAssignedSlots(ids, req.assigned_slots, [](const std::string& id) -> std::string_view { return id; });
+    AppendDocumentRows(entry, ids, &req, rows);
   }
+  return true;
+}
 
-  std::string pipe_err;
-  if (!req.map_stages.empty() &&
-      !gemini_search::ExecuteAggPipelineStages(rows, req.map_stages, deadline_ms, pipe_err)) {
-    resp.ok = false;
-    resp.error_msg = std::move(pipe_err);
-    return resp;
-  }
-
-  if (req.mode == 1) {
-    // Two-phase Map-Reduce: partial GROUPBY reduction on shard with max_groups quota
-    size_t max_g = static_cast<size_t>(req.max_groups);
-    if (!gemini_search::BuildPartialGroups(rows, req.groupby_stage.groupby_fields,
-                                           req.groupby_stage.reducers, max_g, resp.partial_groups,
-                                           pipe_err)) {
-      resp.ok = false;
-      resp.error_msg = std::move(pipe_err);
-      return resp;
-    }
-    resp.ok = true;
-    return resp;
-  }
-
+void EncodeRawAggregateRows(const gemini_search::RpcAggMapRequest& req, std::vector<AggRow>& rows,
+                            gemini_search::RpcAggMapResponse& resp) {
   // Raw rows mode: optional pushed-down local SORTBY & top-K truncation (or explicit LIMIT ... 0)
   if (req.raw_zero_limit) {
     rows.clear();
@@ -770,7 +576,44 @@ gemini_search::RpcAggMapResponse ExecuteLocalAggMap(
     for (auto& [k, v] : r) out_r.fields.emplace_back(k, std::move(v));
     resp.raw_rows.push_back(std::move(out_r));
   }
-  resp.ok = true;
+}
+
+}  // namespace
+
+// ShardIndexRead pins the index and holds its read lock until the response
+// owns all fields. A failed or moved shard must never report successful rows.
+gemini_search::RpcAggMapResponse ExecuteLocalAggMap(const gemini_search::RpcAggMapRequest& req) {
+  gemini_search::RpcAggMapResponse resp;
+  resp.mode = req.mode;
+  const ShardIndexRead read(req, resp);
+  if (!read) return resp;
+  const auto& entry = *read;
+
+  AggParams params;
+  params.reserve(req.params.size());
+  for (const auto& [k, v] : req.params) params[k] = v;
+
+  AggregateQuery query;
+  query.opts.max_knn_k = GetMaxSearchResults();
+  query.ConfigureLocked(entry, req.dialect, req.verbatim);
+  query.opts.max_expansions = GetMaxExpansions();
+  query.opts.min_stem_len = GetMinStemLen();
+  if (req.remaining_timeout_ms > 0) query.opts.deadline_ms = SaturatingAddMs(NowMs(), req.remaining_timeout_ms);
+  if (!query.Parse(req.query_str, params, resp.error_msg)) return resp;
+
+  std::vector<AggRow> rows;
+  if (!CollectShardRows(entry, req, query, params, rows, resp.error_msg)) return resp;
+  if (!gemini_search::ExecuteAggPipelineStages(rows, req.map_stages, query.opts.deadline_ms, resp.error_msg)) {
+    return resp;
+  }
+  if (req.mode == 1) {
+    resp.ok =
+        gemini_search::BuildPartialGroups(rows, req.groupby_stage.groupby_fields, req.groupby_stage.reducers,
+                                          static_cast<size_t>(req.max_groups), resp.partial_groups, resp.error_msg);
+  } else {
+    EncodeRawAggregateRows(req, rows, resp);
+    resp.ok = true;
+  }
   return resp;
 }
 
@@ -1026,6 +869,11 @@ static std::vector<std::string> OrderAggRowKeys(
     const AggRow& row, const std::vector<std::string>& preferred_order) {
   std::vector<std::string> keys;
   keys.reserve(row.size());
+  if (preferred_order.empty()) {
+    for (const auto& [key, value] : row) keys.push_back(key);
+    std::sort(keys.begin(), keys.end());
+    return keys;
+  }
   std::unordered_set<std::string> emitted;
   for (const auto& k : preferred_order) {
     if (row.find(k) != row.end() && emitted.insert(k).second) {
@@ -1040,6 +888,73 @@ static std::vector<std::string> OrderAggRowKeys(
   std::sort(rest.begin(), rest.end());
   keys.insert(keys.end(), rest.begin(), rest.end());
   return keys;
+}
+
+struct AggregateRequest {
+  ParsedAggOptions options;
+  AggregateQuery query;
+};
+
+bool PrepareAggregate(IndexEntry& entry, ValkeyModuleString** argv, int argc, const std::string& text,
+                      AggregateRequest& request, std::string& error) {
+  auto& options = request.options;
+  options.dialect = GetDefaultDialect();
+  if (!ParseAggPipelineAndOptions(argv, 3, argc, options, error)) return false;
+  auto& query = request.query;
+  query.opts.max_knn_k = GetMaxSearchResults();
+  {
+    std::shared_lock lock(entry.Mutex());
+    query.ConfigureLocked(entry, options.dialect, options.verbatim);
+  }
+  if (options.timeout_ms > 0) query.opts.deadline_ms = SaturatingAddMs(NowMs(), options.timeout_ms);
+  entry.RecordQueryUse(options.dialect);
+  if (!query.Parse(text, options.params, error)) return false;
+  if (query.parsed.has_knn) {
+    std::shared_lock lock(entry.Mutex());
+    if (const auto* e = DecodeKnnQuery(entry.spec, query.parsed, options.params, query.vector)) {
+      error = e;
+      return false;
+    }
+  }
+  return true;
+}
+
+// The caller owns the index read guard (or runs on the main thread).
+// A streamed GROUPBY consumes only stage zero. On error discard all rows.
+std::string EvaluateAggregate(const IndexEntry& entry, const AggregateRequest& request, std::vector<AggRow>& rows) {
+  auto& query = request.query;
+  const auto& params = request.options.params;
+  const auto deadline = query.opts.deadline_ms;
+  std::span<const PipelineStage> stages(request.options.stages);
+  std::string error;
+  if (query.parsed.has_knn) {
+    auto hits = query.Nearest(entry, params, error);
+    if (!error.empty()) return error;
+    AppendKnnRows(entry, query.parsed, hits, false, rows);
+  } else {
+    const bool group = !stages.empty() && stages.front().type == PipelineStageType::kGroupby;
+    bool timed_out = false;
+    bool streamed = group && TryStreamingNumericRangeDictGroupBy(entry, query.parsed.root, stages.front(), deadline,
+                                                                 rows, timed_out);
+    if (timed_out) return "ERR query timeout";
+    if (!streamed) {
+      auto ids = query.Match(entry, params, error);
+      if (!error.empty()) return error;
+      streamed = group && TryStreamingGroupBy(entry, ids, stages.front(), deadline, rows);
+      if (!streamed) AppendDocumentRows(entry, ids, nullptr, rows);
+    }
+    if (streamed) stages = stages.subspan(1);
+  }
+  if (!gemini_search::ExecuteAggPipelineStages(rows, stages, deadline, error)) return error;
+  if (deadline > 0 && NowMs() >= deadline) return "ERR query timeout";
+  return {};
+}
+
+bool ShouldOffloadAggregate(const IndexEntry& entry, const ParsedAggOptions& options) {
+  const size_t threshold = GetAsyncMinDocs();
+  if (options.with_cursor || threshold == 0) return false;
+  std::shared_lock lock(entry.Mutex());
+  return entry.doc_store.Size() >= threshold;
 }
 
 struct AsyncAggContext {
@@ -1058,67 +973,156 @@ void AsyncAggDisconnectCb(ValkeyModuleCtx* /*ctx*/, ValkeyModuleBlockedClient* b
   g_active_async_aggs.OnDisconnect(bc);
 }
 
-int AsyncAggReplyCb(ValkeyModuleCtx* c, ValkeyModuleString** /*av*/, int /*ac*/) {
-  auto* holder = static_cast<std::shared_ptr<AsyncAggContext>*>(
-      ValkeyModule_GetBlockedClientPrivateData(c));
-  if (!holder || !(*holder)) return ValkeyModule_ReplyWithError(c, "ERR async aggregate internal error");
-  auto& r = **holder;
-  std::lock_guard<std::mutex> lk(r.mu);
-  if (!r.error.empty()) {
-    if (r.error == "ERR query timeout" && IsOnTimeoutReturn()) {
-      ValkeyModule_ReplyWithArray(c, 1);
-      ValkeyModule_ReplyWithLongLong(c, 0);
-      return VALKEYMODULE_OK;
+int AsyncAggReplyCb(ValkeyModuleCtx* ctx, ValkeyModuleString**, int) {
+  auto* holder = static_cast<std::shared_ptr<AsyncAggContext>*>(ValkeyModule_GetBlockedClientPrivateData(ctx));
+  if (!holder || !*holder) return ValkeyModule_ReplyWithError(ctx, "ERR async aggregate internal error");
+  auto& result = **holder;
+  std::lock_guard lock(result.mu);
+  if (!result.error.empty()) return ReplyQueryError(ctx, result.error.c_str());
+  return ReplyAggregateRows(ctx, result.rows, result.list_fields, result.preferred_order);
+}
+
+int AsyncAggTimeoutCb(ValkeyModuleCtx* ctx, ValkeyModuleString**, int) {
+  return ReplyQueryError(ctx, "ERR query timeout");
+}
+
+void AsyncAggFreeCb(ValkeyModuleCtx*, void* priv) {
+  delete static_cast<std::shared_ptr<AsyncAggContext>*>(priv);
+}
+
+int SubmitAggregate(ValkeyModuleCtx* ctx, const std::string& name, const std::shared_ptr<IndexEntry>& entry,
+                    AggregateRequest&& request, gemini_search::AggListFields lists) {
+  auto result = std::make_shared<AsyncAggContext>();
+  result->list_fields = std::move(lists);
+  result->preferred_order = BuildAggFieldOrder(request.options.stages);
+  // The worker owns the deadline. Only the registry winner can unblock.
+  auto* bc = ValkeyModule_BlockClient(ctx, AsyncAggReplyCb, AsyncAggTimeoutCb, AsyncAggFreeCb, 0);
+  if (!bc) return ValkeyModule_ReplyWithError(ctx, "ERR failed to block client for async aggregate");
+  result->bc = bc;
+  g_active_async_aggs.Register(bc, result);
+  ValkeyModule_SetDisconnectCallback(bc, AsyncAggDisconnectCb);
+  GetSearchExecutor().Submit([result, bc, name, entry, request = std::move(request)]() mutable {
+    {
+      std::lock_guard lock(result->mu);
+      if (result->cancelled) return;
     }
-    return ValkeyModule_ReplyWithError(c, r.error.c_str());
+    if (!IsCurrentIndex(name, entry)) {
+      result->error = "ERR index changed during query";
+    } else {
+      std::shared_lock lock(entry->Mutex());
+      result->error = EvaluateAggregate(*entry, request, result->rows);
+    }
+    {
+      std::lock_guard lock(result->mu);
+      if (result->cancelled) return;
+      const auto deadline = request.query.opts.deadline_ms;
+      if (result->error.empty() && deadline > 0 && NowMs() >= deadline) result->error = "ERR query timeout";
+      result->bc = nullptr;
+    }
+    g_active_async_aggs.Unblock(result, bc);
+  });
+  return VALKEYMODULE_OK;
+}
+
+// Ordinary rows use pipeline order (or lexical order at the coordinator).
+// Cursor batches already own sorted key/value pairs. Both share the envelope.
+template <class Rows, class Fields>
+int ReplyAggregatePage(ValkeyModuleCtx* ctx, const Rows& rows, const gemini_search::AggListFields& lists,
+                       Fields fields) {
+  const bool resp3 = IsResp3Client(ctx);
+  const auto count = static_cast<long>(rows.size());
+  if (resp3) {
+    ValkeyModule_ReplyWithMap(ctx, 3);
+    ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
+    ValkeyModule_ReplyWithLongLong(ctx, count);
+    ValkeyModule_ReplyWithSimpleString(ctx, "results");
+    ValkeyModule_ReplyWithArray(ctx, count);
+  } else {
+    ValkeyModule_ReplyWithArray(ctx, 1 + count);
+    ValkeyModule_ReplyWithLongLong(ctx, count);
   }
-  if (IsResp3Client(c)) {
-    ValkeyModule_ReplyWithMap(c, 3);
-    ValkeyModule_ReplyWithSimpleString(c, "total_results");
-    ValkeyModule_ReplyWithLongLong(c, static_cast<long long>(r.rows.size()));
-    ValkeyModule_ReplyWithSimpleString(c, "results");
-    ValkeyModule_ReplyWithArray(c, static_cast<long>(r.rows.size()));
-    for (const auto& row : r.rows) {
-      auto keys = OrderAggRowKeys(row, r.preferred_order);
-      ValkeyModule_ReplyWithMap(c, 1);
-      ValkeyModule_ReplyWithSimpleString(c, "extra_attributes");
-      ValkeyModule_ReplyWithMap(c, static_cast<long>(keys.size()));
-      for (const auto& k : keys) {
-        ValkeyModule_ReplyWithStringBuffer(c, k.data(), k.size());
-        ReplyAggFieldValue(c, row.at(k), r.list_fields.count(k));
-      }
+  for (const auto& row : rows) {
+    if (resp3) {
+      ValkeyModule_ReplyWithMap(ctx, 1);
+      ValkeyModule_ReplyWithSimpleString(ctx, "extra_attributes");
+      ValkeyModule_ReplyWithMap(ctx, static_cast<long>(row.size()));
+    } else {
+      ValkeyModule_ReplyWithArray(ctx, static_cast<long>(row.size()) * 2);
     }
-    ValkeyModule_ReplyWithSimpleString(c, "warning");
-    ValkeyModule_ReplyWithArray(c, 0);
-    return VALKEYMODULE_OK;
+    fields(row, [&](const std::string& key, const std::string& value) {
+      ValkeyModule_ReplyWithStringBuffer(ctx, key.data(), key.size());
+      ReplyAggFieldValue(ctx, value, lists.contains(key));
+    });
   }
-  ValkeyModule_ReplyWithArray(c, 1 + static_cast<long>(r.rows.size()));
-  ValkeyModule_ReplyWithLongLong(c, static_cast<long long>(r.rows.size()));
-  for (const auto& row : r.rows) {
-    auto keys = OrderAggRowKeys(row, r.preferred_order);
-    ValkeyModule_ReplyWithArray(c, static_cast<long>(keys.size()) * 2);
-    for (const auto& k : keys) {
-      ValkeyModule_ReplyWithStringBuffer(c, k.data(), k.size());
-      ReplyAggFieldValue(c, row.at(k), r.list_fields.count(k));
-    }
+  if (resp3) {
+    ValkeyModule_ReplyWithSimpleString(ctx, "warning");
+    ValkeyModule_ReplyWithArray(ctx, 0);
   }
   return VALKEYMODULE_OK;
 }
 
-int AsyncAggTimeoutCb(ValkeyModuleCtx* c, ValkeyModuleString** /*av*/, int /*ac*/) {
-  if (IsOnTimeoutReturn()) {
-    ValkeyModule_ReplyWithArray(c, 1);
-    ValkeyModule_ReplyWithLongLong(c, 0);
-    return VALKEYMODULE_OK;
+// Recheck ownership after scatter and hold the table lock until insertion.
+// Do not take the cursor lock across the subsequent first-page read.
+const char* RegisterAggregateCursor(const AggCursorOptions& opts, const std::vector<AggRow>& rows,
+                                    gemini_search::AggListFields lists, uint64_t& id) {
+  const int64_t now = NowMs();
+  std::shared_lock table_lock(GetIndicesMutex());
+  auto owner = GetIndices().find(opts.index_name);
+  if (owner == GetIndices().end() || owner->second != opts.owner) return "ERR index changed during aggregation";
+  std::lock_guard cursor_lock(GetCursorsMutex());
+  PurgeExpiredCursorsLocked(now);
+  size_t count = 0;
+  for (const auto& [key, cursor] : GetCursors()) {
+    if (cursor.index_name == opts.index_name) ++count;
   }
-  return ValkeyModule_ReplyWithError(c, "ERR query timeout");
-}
-
-void AsyncAggFreeCb(ValkeyModuleCtx* /*c*/, void* priv) {
-  delete static_cast<std::shared_ptr<AsyncAggContext>*>(priv);
+  if (count >= kMaxCursorsPerIndex) return "ERR too many active cursors";
+  id = NextCursorId();
+  if (opts.cluster) id = gemini_search::MakeClusterCursorId(gemini_search::ClusterManager::Instance().MyNodeId(), id);
+  AggCursor cursor;
+  cursor.index_name = opts.index_name;
+  cursor.list_fields = std::move(lists);
+  cursor.batch_size = opts.count;
+  cursor.last_access_ms = now;
+  cursor.max_idle_ms = opts.max_idle_ms;
+  cursor.rows.reserve(rows.size());
+  for (const auto& row : rows) {
+    auto& stored = cursor.rows.emplace_back();
+    stored.reserve(row.size());
+    for (const auto& [key, value] : row) {
+      stored.emplace(gemini_search::ToRmString(key), gemini_search::ToRmString(value));
+    }
+  }
+  GetCursors()[id] = std::move(cursor);
+  return nullptr;
 }
 
 }  // namespace
+
+int ReplyAggregateRows(ValkeyModuleCtx* ctx, const std::vector<AggRow>& rows, const gemini_search::AggListFields& lists,
+                       const std::vector<std::string>& order) {
+  return ReplyAggregatePage(ctx, rows, lists, [&](const auto& row, auto emit) {
+    for (const auto& key : OrderAggRowKeys(row, order)) emit(key, row.at(key));
+  });
+}
+
+int ReplyAggregateCursor(ValkeyModuleCtx* ctx, const AggCursorOptions& opts, const std::vector<AggRow>& rows,
+                         gemini_search::AggListFields lists) {
+  if (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_OOM) {
+    return ValkeyModule_ReplyWithError(ctx, "OOM command not allowed when used memory > 'maxmemory'.");
+  }
+  gemini_search::RpcCursorRequest read;
+  read.op = gemini_search::kRpcCursorOpRead;
+  read.index_name = opts.index_name;
+  if (const auto* error = RegisterAggregateCursor(opts, rows, std::move(lists), read.cursor_id)) {
+    return ValkeyModule_ReplyWithError(ctx, error);
+  }
+  auto page = ExecuteLocalCursorOp(read);
+  ValkeyModule_ReplyWithArray(ctx, 2);
+  ReplyAggregatePage(ctx, page.rows, page.list_fields, [](const auto& row, auto emit) {
+    for (const auto& [key, value] : row) emit(key, value);
+  });
+  return ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(page.next_cursor_id));
+}
 
 bool ParseAggArgsForProfile(
     ValkeyModuleString** argv, int start_arg, int argc,
@@ -1138,407 +1142,70 @@ bool ParseAggArgsForProfile(
   return true;
 }
 
-int FtAggregateCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
-                              int argc) {
+void PrepareClusterAggregate(gemini_search::ClusterAggPlanBase& plan, const std::string& name, const std::string& query,
+                             const std::vector<PipelineStage>& stages, const ParsedQuery& parsed,
+                             const AggParams& params, const QueryOptions& opts, int64_t timeout_ms) {
+  auto split = gemini_search::SplitAggPipeline(stages, parsed.has_knn);
+  plan.list_fields = gemini_search::ListOutputFields(stages);
+  plan.is_knn = parsed.has_knn;
+  plan.knn_k = parsed.knn_k;
+  plan.timeout_ms = timeout_ms;
+  plan.reduce_stages = std::move(split.reduce_stages);
+  auto& map = plan.map_req;
+  map.index_name = name;
+  map.query_str = query;
+  map.params.reserve(params.size());
+  for (const auto& [k, v] : params) map.params.emplace_back(k, v);
+  map.dialect = opts.dialect;
+  map.verbatim = opts.nostopwords;
+  map.remaining_timeout_ms = timeout_ms;
+  map.mode = (split.mode == gemini_search::ClusterAggPlanSplit::Mode::kMapReduceGroupby) ? 1 : 0;
+  map.map_stages = std::move(split.map_stages);
+  map.groupby_stage = std::move(split.groupby_stage);
+  map.max_groups = static_cast<uint64_t>(GetClusterAggMaxGroups());
+  map.raw_shard_limit = static_cast<uint64_t>(split.raw_shard_limit);
+  map.raw_zero_limit = split.raw_zero_limit;
+  map.raw_has_sortby = split.raw_has_sortby;
+  map.raw_sortby_keys = std::move(split.raw_sortby_keys);
+}
+
+int FtAggregateCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc < 3) return ValkeyModule_WrongArity(ctx);
   ValkeyModule_AutoMemory(ctx);
+  const auto name = ResolveAlias(std::string(ArgView(argv[1])));
+  auto entry = GetIndexEntryShared(name);
+  if (!entry) return ValkeyModule_ReplyWithError(ctx, "ERR index not found");
+  TouchIndex(*entry);
 
-  std::string idx_str = ResolveAlias(std::string(ArgView(argv[1])));
-  auto entry_ptr = GetIndexEntryShared(idx_str);
-  if (!entry_ptr) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR index not found");
+  AggregateRequest request;
+  std::string error;
+  const std::string text{ArgView(argv[2])};
+  if (!PrepareAggregate(*entry, argv, argc, text, request, error)) {
+    return ValkeyModule_ReplyWithError(ctx, error.c_str());
   }
-  auto& entry = *entry_ptr;
-  TouchIndex(entry);
-
-  // Parse ALL options and pipeline stages in one structured pass (never misparses values as keywords)
-  ParsedAggOptions parsed_opts;
-  parsed_opts.dialect = GetDefaultDialect();
-  std::string opt_err;
-  if (!ParseAggPipelineAndOptions(argv, 3, argc, parsed_opts, opt_err)) {
-    return ValkeyModule_ReplyWithError(ctx, opt_err.c_str());
-  }
-
-  QueryOptions qopts;
-  qopts.max_knn_k = GetMaxSearchResults();
-  std::unordered_set<std::string> custom_dict_copy;
-  {
-    std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
-    qopts.schema = entry.query_schema;
-    qopts.language = entry.spec.language;
-    qopts.dialect = parsed_opts.dialect;
-    qopts.nostopwords = parsed_opts.verbatim;
-    qopts.stem = !parsed_opts.verbatim;
-    if (!entry.spec.custom_dict.empty()) {
-      std::shared_lock<std::shared_mutex> dlk(GetTermDictsMutex());
-      auto dit = GetTermDicts().find(entry.spec.custom_dict);
-      if (dit != GetTermDicts().end()) {
-        custom_dict_copy = dit->second.Terms();
-        qopts.custom_dict = &custom_dict_copy;
-      }
-    }
-  }
-  long long timeout_ms = parsed_opts.timeout_ms;
-  if (timeout_ms > 0) {
-    qopts.deadline_ms = SaturatingAddMs(NowMs(), static_cast<int64_t>(timeout_ms));
-  }
-  entry.RecordQueryUse(qopts.dialect);
-  auto& params = parsed_opts.params;
-  auto& stages = parsed_opts.stages;
-  auto list_fields = gemini_search::ListOutputFields(stages);
-  bool with_cursor = parsed_opts.with_cursor;
-  size_t cursor_count = parsed_opts.cursor_count;
-  int64_t cursor_max_idle_ms = parsed_opts.cursor_max_idle_ms;
-
-  qopts.params = &params;
-  ParsedQuery parsed;
-  std::string parse_error;
-  if (!ParseQuery(std::string(ArgView(argv[2])), parsed, parse_error, qopts)) {
-    return ValkeyModule_ReplyWithError(ctx, parse_error.c_str());
-  }
-  qopts.params = nullptr;
-
-  std::vector<float> qvec;
-  std::string knn_score_field = parsed.knn_score_alias.empty()
-                                    ? "__vec_score"
-                                    : parsed.knn_score_alias;
-  if (parsed.has_knn) {
-    std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
-    if (const auto* err = DecodeKnnQuery(entry.spec, parsed, params, qvec)) {
-      return ValkeyModule_ReplyWithError(ctx, err);
-    }
-  }
-
-  // Phase 70: Cluster Two-Phase Map-Reduce FT.AGGREGATE & Coordinator-hosted cursors
+  const auto& options = request.options;
   if (gemini_search::ClusterManager::Instance().IsClusterScatterEnabled()) {
-    int64_t cluster_timeout_ms =
-        static_cast<int64_t>(timeout_ms);
-
-    auto split = gemini_search::SplitAggPipeline(stages, parsed.has_knn);
-
-    gemini_search::ClusterAggPlan aplan;
-    aplan.list_fields = std::move(list_fields);
-    aplan.is_knn = parsed.has_knn;
-    aplan.knn_k = parsed.knn_k;
-    aplan.with_cursor = with_cursor;
-    aplan.cursor_owner = entry_ptr;
-    aplan.cursor_count = cursor_count;
-    aplan.cursor_max_idle_ms = cursor_max_idle_ms;
-    aplan.timeout_ms = cluster_timeout_ms;
-    aplan.reduce_stages = std::move(split.reduce_stages);
-
-    auto& mreq = aplan.map_req;
-    mreq.index_name = idx_str;
-    mreq.query_str = std::string(ArgView(argv[2]));
-    mreq.params.reserve(params.size());
-    for (const auto& [k, v] : params) mreq.params.emplace_back(k, v);
-    mreq.dialect = qopts.dialect;
-    mreq.verbatim = qopts.nostopwords;
-    mreq.remaining_timeout_ms = cluster_timeout_ms;
-    mreq.mode = (split.mode == gemini_search::ClusterAggPlanSplit::Mode::kMapReduceGroupby) ? 1 : 0;
-    mreq.map_stages = std::move(split.map_stages);
-    mreq.groupby_stage = std::move(split.groupby_stage);
-    mreq.max_groups = static_cast<uint64_t>(GetClusterAggMaxGroups());
-    mreq.raw_shard_limit = static_cast<uint64_t>(split.raw_shard_limit);
-    mreq.raw_zero_limit = split.raw_zero_limit;
-    mreq.raw_has_sortby = split.raw_has_sortby;
-    mreq.raw_sortby_keys = std::move(split.raw_sortby_keys);
-
-    return gemini_search::ExecuteClusterAggregate(ctx, std::move(aplan));
+    gemini_search::ClusterAggPlan plan;
+    PrepareClusterAggregate(plan, name, text, options.stages, request.query.parsed, options.params, request.query.opts,
+                            options.timeout_ms);
+    plan.with_cursor = options.with_cursor;
+    plan.cursor_owner = entry;
+    plan.cursor_count = options.cursor_count;
+    plan.cursor_max_idle_ms = options.cursor_max_idle_ms;
+    return gemini_search::ExecuteClusterAggregate(ctx, std::move(plan));
   }
 
-  // Phase 53: Non-blocking async offload for non-cursor FT.AGGREGATE (race-free BlockedClientRegistry)
-  size_t async_min = GetAsyncMinDocs();
-  size_t doc_count = 0;
-  {
-    std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
-    doc_count = entry.doc_store.Size();
-  }
-  if (!with_cursor && async_min > 0 && doc_count >= async_min) {
-    auto actx = std::make_shared<AsyncAggContext>();
-    actx->list_fields = std::move(list_fields);
-    actx->preferred_order = BuildAggFieldOrder(stages);
-    // Pass timeout=0 because worker enforces qopts.deadline_ms and unblocks via BlockedClientRegistry
-    ValkeyModuleBlockedClient* bc =
-        ValkeyModule_BlockClient(ctx, AsyncAggReplyCb, AsyncAggTimeoutCb, AsyncAggFreeCb, 0);
-    if (!bc) return ValkeyModule_ReplyWithError(ctx, "ERR failed to block client for async aggregate");
-    actx->bc = bc;
-    g_active_async_aggs.Register(bc, actx);
-    ValkeyModule_SetDisconnectCallback(bc, AsyncAggDisconnectCb);
-
-    GetSearchExecutor().Submit(
-        [actx, idx_str, entry_ptr, parsed = std::move(parsed), qvec = std::move(qvec),
-         knn_score_field = std::move(knn_score_field),
-         stages = std::move(stages), params = std::move(params),
-         qopts = std::move(qopts), custom_dict_copy = std::move(custom_dict_copy)]() mutable {
-          if (!custom_dict_copy.empty()) qopts.custom_dict = &custom_dict_copy;
-          std::string err;
-          std::vector<AggRow> out_rows;
-          {
-            if (!IsCurrentIndex(idx_str, entry_ptr)) {
-              err = "ERR index changed during query";
-            } else {
-              const auto& e = *entry_ptr;
-              std::shared_lock<std::shared_mutex> idx_lk(e.Mutex());
-              std::vector<std::string> result_ids;
-              std::unordered_map<std::string, std::string> knn_scores;
-              if (parsed.has_knn) {
-                auto hits = RunKnnQuery(e, parsed, qopts, params, qvec, err);
-                result_ids.reserve(hits.size());
-                for (const auto& h : hits) {
-                  result_ids.push_back(h.doc_id);
-                  knn_scores[h.doc_id] = std::to_string(h.score);
-                }
-              } else {
-                bool stream_timed_out = false;
-                if (!stages.empty() && stages[0].type == PipelineStageType::kGroupby &&
-                    TryStreamingNumericRangeDictGroupBy(e, parsed.root, stages[0],
-                                                        qopts.deadline_ms, out_rows,
-                                                        &stream_timed_out)) {
-                  if (stages.size() > 1) {
-                    std::vector<PipelineStage> rem(stages.begin() + 1, stages.end());
-                    ExecuteAggPipeline(out_rows, rem, qopts.deadline_ms, err);
-                  }
-                  goto async_agg_done;
-                }
-                if (stream_timed_out) {
-                  err = "ERR query timeout";
-                  goto async_agg_done;
-                }
-                std::string eval_error;
-                result_ids = EvaluateQuery(
-                    parsed.root, e.spec, e.doc_store, e.tag_indices,
-                    e.numeric_indices, e.text_indices, e.geo_indices, eval_error,
-                    qopts, &e.geoshape_indices, &params, &e.vector_indices,
-                    &e.synonyms);
-                if (!eval_error.empty()) err = eval_error;
-              }
-              if (err.empty()) {
-                size_t stage_start = 0;
-                if (!parsed.has_knn && !stages.empty() &&
-                    stages[0].type == PipelineStageType::kGroupby &&
-                    TryStreamingGroupBy(e, result_ids, stages[0], qopts.deadline_ms, out_rows)) {
-                  stage_start = 1;
-                } else {
-                  out_rows.reserve(result_ids.size());
-                  for (const auto& doc_id : result_ids) {
-                    const auto* doc = e.doc_store.Get(doc_id);
-                    if (!doc) continue;
-                    AggRow r = doc->FieldsCopy();
-                    if (parsed.has_knn) {
-                      auto sit = knn_scores.find(doc_id);
-                      if (sit != knn_scores.end()) r[knn_score_field] = sit->second;
-                    }
-                    out_rows.push_back(std::move(r));
-                  }
-                }
-                if (stage_start < stages.size()) {
-                  std::vector<PipelineStage> rem(stages.begin() + static_cast<ptrdiff_t>(stage_start),
-                                                 stages.end());
-                  ExecuteAggPipeline(out_rows, rem, qopts.deadline_ms, err);
-                }
-              }
-              async_agg_done:;
-            }
-          }
-          ValkeyModuleBlockedClient* to_unblock = nullptr;
-          {
-            std::lock_guard<std::mutex> lk(actx->mu);
-            if (!actx->cancelled) {
-              if (err.empty() && qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
-                err = "ERR query timeout";
-              }
-              actx->error = std::move(err);
-              actx->rows = std::move(out_rows);
-              to_unblock = actx->bc;
-              actx->bc = nullptr;
-            }
-          }
-          g_active_async_aggs.Unblock(actx, to_unblock);
-        });
-    return VALKEYMODULE_OK;
+  auto lists = gemini_search::ListOutputFields(options.stages);
+  if (ShouldOffloadAggregate(*entry, options)) {
+    return SubmitAggregate(ctx, name, entry, std::move(request), std::move(lists));
   }
 
-  // Synchronous query evaluation
   std::vector<AggRow> rows;
-  size_t stage_start = 0;
-  bool did_direct_streaming = false;
-  bool stream_timed_out = false;
-  if (!parsed.has_knn && !stages.empty() && stages[0].type == PipelineStageType::kGroupby &&
-      TryStreamingNumericRangeDictGroupBy(entry, parsed.root, stages[0], qopts.deadline_ms,
-                                          rows, &stream_timed_out)) {
-    stage_start = 1;
-    did_direct_streaming = true;
+  error = EvaluateAggregate(*entry, request, rows);
+  if (!error.empty()) return ReplyQueryError(ctx, error.c_str());
+  if (options.with_cursor) {
+    AggCursorOptions cursor{name, entry, options.cursor_count, options.cursor_max_idle_ms, false};
+    return ReplyAggregateCursor(ctx, cursor, rows, std::move(lists));
   }
-  if (stream_timed_out) {
-    return ReplyQueryError(ctx, "ERR query timeout");
-  }
-
-  if (!did_direct_streaming) {
-    std::vector<std::string> result_ids;
-    std::unordered_map<std::string, std::string> knn_scores;
-    if (parsed.has_knn) {
-      std::string err;
-      auto hits = RunKnnQuery(entry, parsed, qopts, params, qvec, err);
-      if (!err.empty()) return ReplyQueryError(ctx, err.c_str());
-      result_ids.reserve(hits.size());
-      for (const auto& h : hits) {
-        result_ids.push_back(h.doc_id);
-        knn_scores[h.doc_id] = std::to_string(h.score);
-      }
-    } else {
-      std::string eval_error;
-      result_ids = EvaluateQuery(parsed.root, entry.spec, entry.doc_store,
-                                 entry.tag_indices, entry.numeric_indices,
-                                 entry.text_indices, entry.geo_indices, eval_error,
-                                 qopts, &entry.geoshape_indices, &params,
-                                 &entry.vector_indices, &entry.synonyms);
-      if (!eval_error.empty()) {
-        return ReplyQueryError(ctx, eval_error.c_str());
-      }
-    }
-
-    if (!parsed.has_knn && !stages.empty() && stages[0].type == PipelineStageType::kGroupby &&
-        TryStreamingGroupBy(entry, result_ids, stages[0], qopts.deadline_ms, rows)) {
-      stage_start = 1;
-    } else {
-      rows.reserve(result_ids.size());
-      for (auto& doc_id : result_ids) {
-        const auto* doc = entry.doc_store.Get(doc_id);
-        if (!doc) continue;
-        AggRow r = doc->FieldsCopy();
-        if (parsed.has_knn) {
-          auto sit = knn_scores.find(doc_id);
-          if (sit != knn_scores.end()) r[knn_score_field] = sit->second;
-        }
-        rows.push_back(std::move(r));
-      }
-    }
-  }
-
-  // Execute remaining pipeline stages
-  std::string pipe_err;
-  std::vector<PipelineStage> rem_stages(stages.begin() + static_cast<ptrdiff_t>(stage_start),
-                                        stages.end());
-  if (!rem_stages.empty() &&
-      !ExecuteAggPipeline(rows, rem_stages, qopts.deadline_ms, pipe_err)) {
-    return ReplyQueryError(ctx, pipe_err.c_str());
-  }
-
-  if (qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
-    return ReplyQueryError(ctx, "ERR query timeout");
-  }
-
-  // Reply
-  if (with_cursor) {
-    if (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_OOM) {
-      return ValkeyModule_ReplyWithError(
-          ctx, "OOM command not allowed when used memory > 'maxmemory'.");
-    }
-    int64_t now_ms = NowMs();
-    uint64_t cid = 0;
-    {
-      std::shared_lock<std::shared_mutex> table_lk(GetIndicesMutex());
-      auto owner = GetIndices().find(idx_str);
-      if (owner == GetIndices().end() || owner->second != entry_ptr) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR index changed during aggregation");
-      }
-      std::lock_guard<std::mutex> clk(GetCursorsMutex());
-      PurgeExpiredCursorsLocked(now_ms);
-      size_t idx_cursors = 0;
-      for (const auto& [id, c] : GetCursors()) {
-        if (c.index_name == idx_str) idx_cursors++;
-      }
-      if (idx_cursors >= kMaxCursorsPerIndex) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR too many active cursors");
-      }
-      cid = NextCursorId();
-      AggCursor cursor;
-      cursor.index_name = idx_str;
-      cursor.list_fields = std::move(list_fields);
-      cursor.rows.reserve(rows.size());
-      for (const auto& r : rows) {
-        gemini_search::RmStringMap<gemini_search::RmString> rm_row;
-        rm_row.reserve(r.size());
-        for (const auto& [rk, rv] : r) {
-          rm_row.emplace(gemini_search::ToRmString(rk), gemini_search::ToRmString(rv));
-        }
-        cursor.rows.push_back(std::move(rm_row));
-      }
-      cursor.pos = 0;
-      cursor.batch_size = cursor_count;
-      cursor.last_access_ms = now_ms;
-      cursor.max_idle_ms = cursor_max_idle_ms;
-      GetCursors()[cid] = std::move(cursor);
-    }
-    gemini_search::RpcCursorRequest rreq;
-    rreq.op = gemini_search::kRpcCursorOpRead;
-    rreq.index_name = idx_str;
-    rreq.cursor_id = cid;
-    auto bresp = ExecuteLocalCursorOp(rreq);
-    ValkeyModule_ReplyWithArray(ctx, 2);
-    if (IsResp3Client(ctx)) {
-      ValkeyModule_ReplyWithMap(ctx, 3);
-      ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
-      ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(bresp.rows.size()));
-      ValkeyModule_ReplyWithSimpleString(ctx, "results");
-      ValkeyModule_ReplyWithArray(ctx, static_cast<long>(bresp.rows.size()));
-      for (const auto& row : bresp.rows) {
-        ValkeyModule_ReplyWithMap(ctx, 1);
-        ValkeyModule_ReplyWithSimpleString(ctx, "extra_attributes");
-        ValkeyModule_ReplyWithMap(ctx, static_cast<long>(row.size()));
-        for (const auto& [k, v] : row) {
-          ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-          ReplyAggFieldValue(ctx, v, bresp.list_fields.count(k));
-        }
-      }
-      ValkeyModule_ReplyWithSimpleString(ctx, "warning");
-      ValkeyModule_ReplyWithArray(ctx, 0);
-    } else {
-      ValkeyModule_ReplyWithArray(ctx, 1 + static_cast<long>(bresp.rows.size()));
-      ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(bresp.rows.size()));
-      for (const auto& row : bresp.rows) {
-        ValkeyModule_ReplyWithArray(ctx, static_cast<long>(row.size()) * 2);
-        for (const auto& [k, v] : row) {
-          ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-          ReplyAggFieldValue(ctx, v, bresp.list_fields.count(k));
-        }
-      }
-    }
-    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(bresp.next_cursor_id));
-  } else {
-    auto preferred_order = BuildAggFieldOrder(stages);
-    if (IsResp3Client(ctx)) {
-      ValkeyModule_ReplyWithMap(ctx, 3);
-      ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
-      ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(rows.size()));
-      ValkeyModule_ReplyWithSimpleString(ctx, "results");
-      ValkeyModule_ReplyWithArray(ctx, static_cast<long>(rows.size()));
-      for (auto& row : rows) {
-        auto keys = OrderAggRowKeys(row, preferred_order);
-        ValkeyModule_ReplyWithMap(ctx, 1);
-        ValkeyModule_ReplyWithSimpleString(ctx, "extra_attributes");
-        ValkeyModule_ReplyWithMap(ctx, static_cast<long>(keys.size()));
-        for (auto& k : keys) {
-          ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-          ReplyAggFieldValue(ctx, row.at(k), list_fields.count(k));
-        }
-      }
-      ValkeyModule_ReplyWithSimpleString(ctx, "warning");
-      ValkeyModule_ReplyWithArray(ctx, 0);
-    } else {
-      ValkeyModule_ReplyWithArray(ctx, 1 + static_cast<long>(rows.size()));
-      ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(rows.size()));
-      for (auto& row : rows) {
-        auto keys = OrderAggRowKeys(row, preferred_order);
-        ValkeyModule_ReplyWithArray(ctx, static_cast<long>(keys.size()) * 2);
-        for (auto& k : keys) {
-          ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-          ReplyAggFieldValue(ctx, row.at(k), list_fields.count(k));
-        }
-      }
-    }
-  }
-
-  return VALKEYMODULE_OK;
+  return ReplyAggregateRows(ctx, rows, lists, BuildAggFieldOrder(options.stages));
 }

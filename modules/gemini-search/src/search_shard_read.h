@@ -3,9 +3,31 @@
 #include "cluster_topology.h"
 #include "search_internal.h"
 
+#include <bitset>
 #include <memory>
 #include <shared_mutex>
 #include <utility>
+
+inline std::bitset<16384> BuildAssignedSlotMask(const std::vector<std::pair<uint16_t, uint16_t>>& assigned_slots) {
+  std::bitset<16384> mask;
+  for (const auto& [lo, hi] : assigned_slots) {
+    uint16_t end = std::min<uint16_t>(hi, 16383);
+    for (uint16_t s = lo; s <= end; ++s) mask.set(s);
+  }
+  return mask;
+}
+
+template <class T, class DocId>
+inline void FilterAssignedSlots(std::vector<T>& rows, const std::vector<std::pair<uint16_t, uint16_t>>& slots,
+                                DocId id) {
+  if (slots.empty() || rows.empty()) return;
+  if (rows.size() <= 256 || slots.size() <= 8) {
+    std::erase_if(rows, [&](const T& r) { return !SlotInRanges(gemini_search::ComputeClusterHashSlot(id(r)), slots); });
+    return;
+  }
+  const auto allowed = BuildAssignedSlotMask(slots);
+  std::erase_if(rows, [&](const T& r) { return !allowed.test(gemini_search::ComputeClusterHashSlot(id(r))); });
+}
 
 // Pin the index and hold its read lock through local query execution. On failure
 // the caller returns the supplied RPC response, including any command-specific fields.

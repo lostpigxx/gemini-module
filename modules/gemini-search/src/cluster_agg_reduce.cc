@@ -396,8 +396,8 @@ void ApplyAggGroupby(std::vector<AggRow>& rows, const std::vector<std::string>& 
   rows = std::move(out);
 }
 
-bool ExecuteAggPipelineStages(std::vector<AggRow>& rows, const std::vector<PipelineStage>& stages,
-                              int64_t deadline_ms, std::string& error_out) {
+bool ExecuteAggPipelineStages(std::vector<AggRow>& rows, std::span<const PipelineStage> stages, int64_t deadline_ms,
+                              std::string& error_out) {
   for (const auto& stage : stages) {
     if (deadline_ms > 0 && AggMonotonicMs() > deadline_ms) {
       error_out = "ERR query timeout";
@@ -915,7 +915,7 @@ void MergeReducerState(PartialReducerState& dst, const PartialReducerState& src,
   }
 }
 
-static std::string FormatAggDouble(double v) {
+std::string FormatAggDouble(double v) {
   if (std::isnan(v) || std::isinf(v) || v == 0.0) return "0";
   double intpart = 0.0;
   if (std::modf(v, &intpart) == 0.0 && std::fabs(v) < 1e15) {

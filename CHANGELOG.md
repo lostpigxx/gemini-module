@@ -6,6 +6,12 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Aggregate execution (Phase 97)
+
+- Share FT.AGGREGATE query execution across synchronous and worker paths, including streamed GROUPBY, KNN score
+  projection and remaining pipeline stages. Reuse shard slot filtering and coordinate the same plan for FT.PROFILE.
+- Share cursor registration and RESP2/RESP3 replies while retaining coordinator IDs and protocol-specific field order.
+
 ### Aggregate command options (Phase 96)
 
 - Parse each group with its consecutive reducers. Bound REDUCE and SORTBY arguments by their declared counts and share option validation across FT.AGGREGATE, FT.PROFILE and search commands.

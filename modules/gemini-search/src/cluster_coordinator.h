@@ -127,31 +127,28 @@ struct ClusterProfileSearchPlan {
 
 int ExecuteClusterProfileSearch(ValkeyModuleCtx* ctx, ClusterProfileSearchPlan plan);
 
-// Cluster FT.PROFILE <idx> AGGREGATE ... with Coordinator + per-shard timing breakdown
-struct ClusterProfileAggPlan {
+struct ClusterAggPlanBase {
   RpcAggMapRequest map_req;
   AggListFields list_fields;
   std::vector<PipelineStage> reduce_stages;
   bool is_knn = false;
   size_t knn_k = 0;
-  double parse_time_us = 0.0;
   int64_t timeout_ms = 5000;
+};
+
+// Cluster FT.PROFILE <idx> AGGREGATE adds coordinator and per-shard timing.
+struct ClusterProfileAggPlan : ClusterAggPlanBase {
+  double parse_time_us = 0.0;
 };
 
 int ExecuteClusterProfileAggregate(ValkeyModuleCtx* ctx, ClusterProfileAggPlan plan);
 
 // Phase 70: Distributed FT.AGGREGATE Map-Reduce + Coordinator-hosted cursors
-struct ClusterAggPlan {
+struct ClusterAggPlan : ClusterAggPlanBase {
   std::weak_ptr<IndexEntry> cursor_owner;
-  RpcAggMapRequest map_req;
-  AggListFields list_fields;
-  std::vector<PipelineStage> reduce_stages;
-  bool is_knn = false;
-  size_t knn_k = 0;
   bool with_cursor = false;
   size_t cursor_count = 1000;
   int64_t cursor_max_idle_ms = 300000;
-  int64_t timeout_ms = 5000;
 };
 
 int ExecuteClusterAggregate(ValkeyModuleCtx* ctx, ClusterAggPlan plan);
