@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Cluster FT.SEARCH replies (Phase 98)
+
+- Share row encoding across standalone and clustered searches. RESP2 and RESP3 retain their score,
+  sort key and payload formats, including missing payloads and KNN distance projections.
+
 ### RateLimit rule writes
 
 - Share key lookup, allocation and cleanup between RL.RULE.SET and RL.THROTTLE. Install a new limiter
