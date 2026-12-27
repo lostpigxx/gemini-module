@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### CRDT writer retention
+
+- Share the writer references used by generation folding, table compaction and GMCD v2 encoding.
+  Scan live entries directly and keep reset writers and both sides of tombstones until they are no longer needed.
+
 ### Cluster FT.SEARCH replies (Phase 98)
 
 - Share row encoding across standalone and clustered searches. RESP2 and RESP3 retain their score,
