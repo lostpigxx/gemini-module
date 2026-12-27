@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### JSON container comparisons
+
+- Share exact numeric comparisons across JSON.ARRINDEX and JSONPath filters. Preserve compact array storage,
+  evaluation limits and object equality regardless of key order. JSON.MERGE retains its stricter comparison.
+
 ### CRDT counter decoding
 
 - Share GMCD v2 counter validation between standalone counters and map fields. Keep signed 128-bit limits,

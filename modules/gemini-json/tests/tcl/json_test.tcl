@@ -368,6 +368,36 @@ test "JSON.ARRINDEX not found" {
   r JSON.ARRINDEX arrdoc .arr 99
 } {-1}
 
+test_assert "ARRINDEX and JSONPath filters agree on nested numeric and object equality" {
+  foreach {left right equal} {
+    {[]} {[]} 1
+    {[1,0]} {[1.0,-0.0]} 1
+    {[1.0,2.0]} {[1,2.0]} 1
+    {[1,9007199254740993]} {[1.0,9007199254740992.0]} 0
+    {[9223372036854775808]} {[9223372036854775808.0]} 1
+    {[9223372036854775809]} {[9223372036854775808.0]} 0
+    {[18446744073709551615]} {[18446744073709551616.0]} 0
+    {[-1]} {[18446744073709551615]} 0
+    {[2,true]} {[2,1]} 0
+    {{"k":[1,null],"v":"s"}} {{"v":"s","k":[1.0,null]}} 1
+    {{"k":[1,null]}} {{"k":[null,1]}} 0
+  } {
+    set index [expr {$equal ? 0 : -1}]
+    set ids [expr {$equal ? {[1]} : {[]}}]
+    foreach {a b} [list $left $right $right $left] {
+      r JSON.SET deep_cmp $ [format {{"items":[%s],"rows":[{"id":1,"a":%s,"b":%s}]}} $a $a $b]
+      set before [r JSON.DEBUG MEMORY deep_cmp]
+      if {[r JSON.ARRINDEX deep_cmp .items $b] != $index ||
+          [r JSON.ARRINDEX deep_cmp {$.items} $b] ne [list $index] ||
+          [r JSON.GET deep_cmp {$.rows[?(@.a == @.b)].id}] ne $ids} {
+        error "Comparison mismatch for $a vs $b (expected equal=$equal)"
+      }
+      if {[r JSON.DEBUG MEMORY deep_cmp] != $before} { error "Comparison boxed $a or $b" }
+    }
+  }
+  r DEL deep_cmp
+}
+
 test "JSON.ARRINDEX with start" {
   r JSON.ARRINDEX arrdoc .arr 1 1
 } {-1}
