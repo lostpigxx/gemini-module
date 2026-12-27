@@ -285,6 +285,67 @@ test "TS.RANGE / TS.REVRANGE with Filters and Aggregations" {
   }
 }
 
+test "Range options share filters, inclusive bounds and bucket timestamps in both directions" {
+  redis_command $fd TS.CREATE opts:one LABELS scope opts region west COUNT literal GROUPBY key
+  # The timestamp filter excludes 15 and the value filter excludes 25.
+  redis_command $fd TS.MADD opts:one 10 1 opts:one 15 2 opts:one 20 2 opts:one 25 8 opts:one 30 3 opts:one 40 4
+  foreach {single multi expected} {
+    TS.RANGE    TS.MRANGE    {{15 1} {25 2}}
+    TS.REVRANGE TS.MREVRANGE {{35 3} {25 2}}
+  } {
+    set options {FILTER_BY_TS 30 10 25 FILTER_BY_TS 20 FILTER_BY_VALUE 1 3 COUNT 2
+                 ALIGN start AGGREGATION sum 10 BUCKETTIMESTAMP mid EMPTY}
+    assert_eq [redis_command $fd $single opts:one 10 30 {*}$options] $expected $single
+    set rows [redis_command $fd $multi 10 30 SELECTED_LABELS region {*}$options FILTER scope=opts]
+    assert_eq $rows [list [list opts:one {{region west}} $expected]] $multi
+    set grouped [redis_command $fd $multi 10 30 {*}$options FILTER scope=opts GROUPBY region REDUCE max]
+    assert_eq $grouped [list [list region=west {} $expected]] "$multi GROUPBY"
+    assert_eq [redis_command $fd $single opts:one - + COUNT 0] {}
+    assert_eq [redis_command $fd $multi - + COUNT 0 FILTER scope=opts] {{opts:one {} {}}}
+  }
+
+  # MGET only reserves its own keywords. Range options can be literal label names here.
+  set rows [redis_command $fd TS.MGET SELECTED_LABELS COUNT GROUPBY LATEST FILTER scope=opts]
+  assert_eq $rows {{opts:one {{COUNT literal} {GROUPBY key}} {40 4}}}
+
+  # Both bucket ends map to INT64_MAX. COUNT applies after reducing the shared timestamp.
+  redis_command $fd TS.MADD opts:one 9223372036854775797 5 opts:one 9223372036854775807 7
+  foreach cmd {TS.MRANGE TS.MREVRANGE} {
+    set rows [redis_command $fd $cmd 9223372036854775797 + COUNT 1 ALIGN start AGGREGATION sum 10 \
+                BUCKETTIMESTAMP + FILTER scope=opts GROUPBY region REDUCE sum]
+    assert_eq $rows {{region=west {} {{9223372036854775807 12}}}} "$cmd clamped buckets"
+  }
+  redis_command $fd DEL opts:one
+}
+
+test "Range option errors keep argument and validation precedence" {
+  foreach query {{TS.RANGE absent 0 10} {TS.REVRANGE absent 0 10} {TS.MRANGE 0 10} {TS.MREVRANGE 0 10}} {
+    foreach {options message} {
+      {FILTER_BY_TS 0 FILTER_BY_TS} {missing FILTER_BY_TS arguments}
+      {FILTER_BY_VALUE x 2}         {invalid FILTER_BY_VALUE arguments}
+      {ALIGN start COUNT -1}       {invalid COUNT value}
+      {ALIGN end AGGREGATION x 0}  {unknown aggregation type}
+      {AGGREGATION sum 0}          {invalid bucket duration}
+      {AGGREGATION sum 2 COUNT 1 EMPTY} {syntax error}
+      {AGGREGATION sum 2 BUCKETTIMESTAMP bad} {invalid BUCKETTIMESTAMP value}
+      {LATEST ALIGN 0}             {ALIGN cannot be specified without AGGREGATION}
+    } {
+      assert_err [list redis_command $fd {*}$query {*}$options] $message
+    }
+  }
+  foreach query {{TS.MGET} {TS.MRANGE - +} {TS.MREVRANGE - +}} {
+    assert_err [list redis_command $fd {*}$query WITHLABELS SELECTED_LABELS] "mutually exclusive"
+    assert_err [list redis_command $fd {*}$query SELECTED_LABELS region WITHLABELS] "mutually exclusive"
+    assert_err [list redis_command $fd {*}$query SELECTED_LABELS region SELECTED_LABELS FILTER x=y] "missing SELECTED_LABELS"
+    assert_err [list redis_command $fd {*}$query FILTER x!=y] "please provide at least one matcher"
+  }
+  foreach cmd {TS.MRANGE TS.MREVRANGE} {
+    assert_err [list redis_command $fd $cmd - + ALIGN start AGGREGATION sum 1] "finite matching range bound"
+    assert_err [list redis_command $fd $cmd - + FILTER GROUPBY region REDUCE twa] "invalid REDUCE aggregation type"
+    assert_err [list redis_command $fd $cmd - + FILTER x=y GROUPBY region] "invalid GROUPBY REDUCE syntax"
+  }
+}
+
 test "EMPTY carries last, interpolates TWA and honours COUNT in either direction" {
   foreach key {gap:a gap:b} {
     redis_command $fd TS.CREATE $key LABELS gap yes
