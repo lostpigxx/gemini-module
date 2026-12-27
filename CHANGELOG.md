@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Search suggestion dictionaries (Phase 99)
+
+- Share key lookup and dictionary updates across local, forwarded and replayed suggestion commands.
+  Updates preserve the key expiry and deleting the last suggestion removes the key.
+
 ### Queue tick scheduling
 
 - Share live deadline checks between Q.TICK and the wake-up index. Preserve cleanup rotation, equal-deadline
