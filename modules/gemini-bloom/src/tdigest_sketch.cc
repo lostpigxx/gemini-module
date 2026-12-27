@@ -6,6 +6,7 @@
 #include <cstring>
 #include <limits>
 #include <numbers>
+#include <span>
 
 namespace {
 constexpr double kNan = std::numeric_limits<double>::quiet_NaN();
@@ -314,39 +315,29 @@ size_t TdigestSketch::FoldCentroids(Centroid* out, size_t outCount, size_t limit
   return outCount;
 }
 
-bool TdigestSketch::RebuildFromSorted(Centroid* points, size_t count, double totalWeight) {
-  if (count == 0) {
-    numCentroids_ = 0;
-    mergedWeight_ = 0.0;
-    return true;
-  }
-  if (!std::isfinite(totalWeight) || totalWeight <= 0.0) return false;
-  const double minInput = points[0].mean;
-  const double maxInput = points[count - 1].mean;
-  if (!std::isfinite(minInput) || !std::isfinite(maxInput)) return false;
-
-  // Consume the caller's scratch array in sweep order. Output never overtakes input.
-  auto* out = points;
-
-  bool reverseSweep = (numCompressions_ & 1ULL) != 0;
+// Consume a non-empty, sorted scratch array in place. Output never overtakes
+// unread points. Both directions return an ascending view into that array.
+static std::span<TdigestSketch::Centroid> SweepCentroids(std::span<TdigestSketch::Centroid> points, double totalWeight,
+                                                         double delta, bool reverseSweep) {
+  const size_t count = points.size();
+  auto sweepIndex = [&](size_t step) { return reverseSweep ? count - 1 - step : step; };
   size_t outCount = 0;
   auto emit = [&](double mean, double weight) {
-    out[reverseSweep ? count - 1 - outCount : outCount] = {mean, weight};
+    points[sweepIndex(outCount)] = {mean, weight};
     ++outCount;
   };
-  double delta = compression_ * 2.0;
+  auto limitAt = [&](double q) { return InvScaleK1(ScaleK1(q, delta) + 1.0, delta) * totalWeight; };
   double cumWeight = 0.0;
-  double qLimit = InvScaleK1(ScaleK1(0.0, delta) + 1.0, delta);
-  double weightLimit = qLimit * totalWeight;
+  double weightLimit = limitAt(0.0);
 
-  size_t firstIdx = reverseSweep ? (count - 1) : 0;
-  size_t lastIdx = reverseSweep ? 0 : (count - 1);
+  const size_t firstIdx = sweepIndex(0);
+  const size_t lastIdx = sweepIndex(count - 1);
   double curMean = points[firstIdx].mean;
   double curWeight = points[firstIdx].weight;
 
   for (size_t step = 1; step < count; step++) {
-    size_t idx = reverseSweep ? (count - 1 - step) : step;
-    const Centroid& pt = points[idx];
+    const size_t idx = sweepIndex(step);
+    const auto& pt = points[idx];
     // Preserve extreme min/max endpoints as singletons (per Dunning-Ertl) so
     // heavy-tailed outliers do not contaminate neighboring tail centroids.
     bool preserveEndpoint =
@@ -367,21 +358,34 @@ bool TdigestSketch::RebuildFromSorted(Centroid* points, size_t count, double tot
     } else {
       emit(curMean, curWeight);
       cumWeight += curWeight;
-      double q = cumWeight / totalWeight;
-      qLimit = InvScaleK1(ScaleK1(q, delta) + 1.0, delta);
-      weightLimit = qLimit * totalWeight;
+      weightLimit = limitAt(cumWeight / totalWeight);
       curMean = pt.mean;
       curWeight = pt.weight;
     }
   }
   emit(curMean, curWeight);
 
-  if (reverseSweep) out += count - outCount;
+  return reverseSweep ? points.last(outCount) : points.first(outCount);
+}
+
+bool TdigestSketch::RebuildFromSorted(Centroid* points, size_t count, double totalWeight) {
+  if (count == 0) {
+    numCentroids_ = 0;
+    mergedWeight_ = 0.0;
+    return true;
+  }
+  if (!std::isfinite(totalWeight) || totalWeight <= 0.0) return false;
+  const double minInput = points[0].mean;
+  const double maxInput = points[count - 1].mean;
+  if (!std::isfinite(minInput) || !std::isfinite(maxInput)) return false;
+
+  const bool reverseSweep = (numCompressions_ & 1ULL) != 0;
+  auto out = SweepCentroids({points, count}, totalWeight, compression_ * 2.0, reverseSweep);
 
   // At extreme compression the scale sweep can exceed the persisted
   // centroid limit. Combine adjacent interior pairs in place, keeping
   // both endpoints and all weight, with room for subsequent batches.
-  outCount = FoldCentroids(out, outCount, kTdigestMaxCentroids);
+  const size_t outCount = FoldCentroids(out.data(), out.size(), kTdigestMaxCentroids);
   for (size_t i = 0; i < outCount; i++) {
     if (!std::isfinite(out[i].mean) || !std::isfinite(out[i].weight) || out[i].weight <= 0.0 ||
         out[i].mean < minInput || out[i].mean > maxInput) {
@@ -394,7 +398,7 @@ bool TdigestSketch::RebuildFromSorted(Centroid* points, size_t count, double tot
   if (!EnsureCentroidCapacity(static_cast<uint32_t>(outCount))) {
     return false;
   }
-  std::memcpy(centroids_, out, outCount * sizeof(Centroid));
+  std::memcpy(centroids_, out.data(), outCount * sizeof(Centroid));
   numCentroids_ = static_cast<uint32_t>(outCount);
   mergedWeight_ = totalWeight;
   RebuildPrefixWeights();
