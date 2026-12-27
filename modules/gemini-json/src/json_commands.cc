@@ -889,10 +889,10 @@ static void AddArrayValues(JsonValue* array, std::vector<OwnedJsonValue>& values
                            std::optional<int64_t> insert_at) {
   uint32_t pos = insert_at ? static_cast<uint32_t>(RelativeArrayIndex(*insert_at, array->ArrayLen())) : 0;
   for (auto& value : values) {
-    OwnedJsonValue child(legacy ? value.release() : value->Clone(), JsonValue::Destroy);
+    auto* child = legacy ? value.release() : value->Clone();
     if (!child) break;
-    const bool added = insert_at ? array->ArrayInsert(pos++, child.get()) : array->ArrayAppend(child.get());
-    if (added) child.release();
+    const bool added = insert_at ? array->ArrayInsert(pos++, child) : array->ArrayAppend(child);
+    if (!added) JsonValue::Destroy(child);
   }
 }
 
