@@ -1,11 +1,17 @@
 #include "rl_commands.h"
 #include "module_key_spec.h"
 
+#include <algorithm>
+#include <array>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <new>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "gemini_alloc.h"
@@ -74,168 +80,146 @@ void ReplyKVBool(ValkeyModuleCtx* ctx, const char* k, bool v) {
   ValkeyModule_ReplyWithBool(ctx, v ? 1 : 0);
 }
 
-// Parse a rule definition starting at argv[pos]:
-// <name> <type> <params...>
-// Advances *pos past the consumed tokens.
-bool ParseRuleSpec(ValkeyModuleString** argv, int argc, int* pos, int64_t default_lease_ttl, RuleConfig* out,
-                   std::string* err_msg) {
-  if (*pos + 2 > argc) {
-    *err_msg = "ERR incomplete RULE specification";
-    return false;
-  }
-  RuleConfig cfg;
-  cfg.name = std::string(ArgView(argv[(*pos)++]));
-  std::string_view type_sv = ArgView(argv[(*pos)++]);
+// Option order is also the canonical replication order. The engine owns all
+// value bounds. An explicit zero is different from an omitted option.
+enum class RuleDefault { kRequired, kLimit, kLeaseTtl, kZero };
 
-  if (EqIgnoreCase(type_sv, "GCRA")) {
-    cfg.type = RuleType::kGcra;
-    bool has_limit = false, has_period = false, has_burst = false;
-    while (*pos < argc) {
-      std::string_view kw = ArgView(argv[*pos]);
-      if (EqIgnoreCase(kw, "RULE")) break;
-      if (EqIgnoreCase(kw, "LIMIT")) {
-        if (*pos + 1 >= argc || !ParseI64(argv[*pos + 1], &cfg.limit)) {
-          *err_msg = "ERR invalid GCRA LIMIT";
-          return false;
-        }
-        has_limit = true;
-        *pos += 2;
-      } else if (EqIgnoreCase(kw, "PERIOD")) {
-        if (*pos + 1 >= argc || !ParseI64(argv[*pos + 1], &cfg.period_ms)) {
-          *err_msg = "ERR invalid GCRA PERIOD";
-          return false;
-        }
-        has_period = true;
-        *pos += 2;
-      } else if (EqIgnoreCase(kw, "BURST")) {
-        if (*pos + 1 >= argc || !ParseI64(argv[*pos + 1], &cfg.burst)) {
-          *err_msg = "ERR invalid GCRA BURST";
-          return false;
-        }
-        has_burst = true;
-        *pos += 2;
-      } else {
-        *err_msg = "ERR unknown GCRA option";
-        return false;
-      }
-    }
-    if (!has_limit || !has_period) {
-      *err_msg = "ERR GCRA requires LIMIT and PERIOD";
+struct RuleOption {
+  std::string_view keyword;
+  int64_t RuleConfig::*field;
+  RuleDefault fallback = RuleDefault::kRequired;
+};
+
+constexpr RuleOption kGcraOptions[] = {
+    {"LIMIT", &RuleConfig::limit},
+    {"PERIOD", &RuleConfig::period_ms},
+    {"BURST", &RuleConfig::burst, RuleDefault::kLimit},
+};
+constexpr RuleOption kBucketOptions[] = {
+    {"CAPACITY", &RuleConfig::limit},
+    {"REFILL", &RuleConfig::refill_rate},
+    {"PERIOD", &RuleConfig::period_ms},
+    {"MAX_DEBT", &RuleConfig::max_debt, RuleDefault::kZero},
+};
+constexpr RuleOption kWindowOptions[] = {
+    {"LIMIT", &RuleConfig::limit},
+    {"PERIOD", &RuleConfig::period_ms},
+};
+constexpr RuleOption kConcurrencyOptions[] = {
+    {"LIMIT", &RuleConfig::limit},
+    {"DEFAULT_TTL", &RuleConfig::default_ttl_ms, RuleDefault::kLeaseTtl},
+};
+
+struct RuleSyntax {
+  RuleType type;
+  std::span<const RuleOption> options;
+  const char* missing_error;
+  bool (*parse_options)(ValkeyModuleString**, int, int&, const RuleSyntax&, int64_t, RuleConfig&, std::string&);
+  std::string_view name = RuleTypeToString(type);
+};
+
+// Resolve the small, fixed set of keywords at compile time so EqIgnoreCase
+// sees each canonical spelling and length as constants.
+template <const auto& Options, size_t I = 0>
+size_t FindRuleOption(std::string_view keyword) {
+  if (EqIgnoreCase(keyword, Options[I].keyword)) return I;
+  if constexpr (I + 1 < std::size(Options)) return FindRuleOption<Options, I + 1>(keyword);
+  return std::size(Options);
+}
+
+// Consume option/value pairs up to the next RULE. A RULE in the value slot is
+// an invalid integer, not a separator. Repetitions overwrite earlier values.
+template <const auto& Options>
+bool ParseRuleOptions(ValkeyModuleString** argv, int argc, int& pos, const RuleSyntax& syntax, int64_t default_ttl,
+                      RuleConfig& cfg, std::string& error) {
+  constexpr auto options = std::span{Options};
+  std::array<bool, options.size()> seen{};
+  while (pos < argc) {
+    const auto keyword = ArgView(argv[pos]);
+    const auto index = FindRuleOption<Options>(keyword);
+    if (index == options.size()) {
+      if (EqIgnoreCase(keyword, "RULE")) break;
+      error = std::string("ERR unknown ") + RuleTypeToString(syntax.type) + " option";
       return false;
     }
-    if (!has_burst) cfg.burst = cfg.limit;
-  } else if (EqIgnoreCase(type_sv, "TOKEN_BUCKET")) {
-    cfg.type = RuleType::kTokenBucket;
-    bool has_cap = false, has_refill = false, has_period = false;
-    while (*pos < argc) {
-      std::string_view kw = ArgView(argv[*pos]);
-      if (EqIgnoreCase(kw, "RULE")) break;
-      if (EqIgnoreCase(kw, "CAPACITY")) {
-        if (*pos + 1 >= argc || !ParseI64(argv[*pos + 1], &cfg.limit)) {
-          *err_msg = "ERR invalid TOKEN_BUCKET CAPACITY";
-          return false;
-        }
-        has_cap = true;
-        *pos += 2;
-      } else if (EqIgnoreCase(kw, "REFILL")) {
-        if (*pos + 1 >= argc || !ParseI64(argv[*pos + 1], &cfg.refill_rate)) {
-          *err_msg = "ERR invalid TOKEN_BUCKET REFILL";
-          return false;
-        }
-        has_refill = true;
-        *pos += 2;
-      } else if (EqIgnoreCase(kw, "PERIOD")) {
-        if (*pos + 1 >= argc || !ParseI64(argv[*pos + 1], &cfg.period_ms)) {
-          *err_msg = "ERR invalid TOKEN_BUCKET PERIOD";
-          return false;
-        }
-        has_period = true;
-        *pos += 2;
-      } else if (EqIgnoreCase(kw, "MAX_DEBT")) {
-        if (*pos + 1 >= argc || !ParseI64(argv[*pos + 1], &cfg.max_debt)) {
-          *err_msg = "ERR invalid TOKEN_BUCKET MAX_DEBT";
-          return false;
-        }
-        *pos += 2;
-      } else {
-        *err_msg = "ERR unknown TOKEN_BUCKET option";
-        return false;
-      }
-    }
-    if (!has_cap || !has_refill || !has_period) {
-      *err_msg = "ERR TOKEN_BUCKET requires CAPACITY, REFILL, and PERIOD";
+    const auto& option = options[index];
+    if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &(cfg.*option.field))) {
+      error = std::string("ERR invalid ") + RuleTypeToString(syntax.type) + " " + std::string(option.keyword);
       return false;
     }
-  } else if (EqIgnoreCase(type_sv, "SLIDING_WINDOW")) {
-    cfg.type = RuleType::kSlidingWindow;
-    bool has_limit = false, has_period = false;
-    while (*pos < argc) {
-      std::string_view kw = ArgView(argv[*pos]);
-      if (EqIgnoreCase(kw, "RULE")) break;
-      if (EqIgnoreCase(kw, "LIMIT")) {
-        if (*pos + 1 >= argc || !ParseI64(argv[*pos + 1], &cfg.limit)) {
-          *err_msg = "ERR invalid SLIDING_WINDOW LIMIT";
-          return false;
-        }
-        has_limit = true;
-        *pos += 2;
-      } else if (EqIgnoreCase(kw, "PERIOD")) {
-        if (*pos + 1 >= argc || !ParseI64(argv[*pos + 1], &cfg.period_ms)) {
-          *err_msg = "ERR invalid SLIDING_WINDOW PERIOD";
-          return false;
-        }
-        has_period = true;
-        *pos += 2;
-      } else {
-        *err_msg = "ERR unknown SLIDING_WINDOW option";
-        return false;
-      }
-    }
-    if (!has_limit || !has_period) {
-      *err_msg = "ERR SLIDING_WINDOW requires LIMIT and PERIOD";
-      return false;
-    }
-  } else if (EqIgnoreCase(type_sv, "CONCURRENCY")) {
-    cfg.type = RuleType::kConcurrency;
-    cfg.default_ttl_ms = default_lease_ttl;
-    bool has_limit = false;
-    while (*pos < argc) {
-      std::string_view kw = ArgView(argv[*pos]);
-      if (EqIgnoreCase(kw, "RULE")) break;
-      if (EqIgnoreCase(kw, "LIMIT")) {
-        if (*pos + 1 >= argc || !ParseI64(argv[*pos + 1], &cfg.limit)) {
-          *err_msg = "ERR invalid CONCURRENCY LIMIT";
-          return false;
-        }
-        has_limit = true;
-        *pos += 2;
-      } else if (EqIgnoreCase(kw, "DEFAULT_TTL")) {
-        if (*pos + 1 >= argc || !ParseI64(argv[*pos + 1], &cfg.default_ttl_ms)) {
-          *err_msg = "ERR invalid CONCURRENCY DEFAULT_TTL";
-          return false;
-        }
-        *pos += 2;
-      } else {
-        *err_msg = "ERR unknown CONCURRENCY option";
-        return false;
-      }
-    }
-    if (!has_limit) {
-      *err_msg = "ERR CONCURRENCY requires LIMIT";
-      return false;
-    }
-  } else {
-    *err_msg = "ERR unknown rule type (expected GCRA, TOKEN_BUCKET, SLIDING_WINDOW, or CONCURRENCY)";
-    return false;
+    seen[index] = true;
+    pos += 2;
   }
 
-  RlErr verr = QuotaLimiter::ValidateRuleConfig(cfg);
-  if (verr != RlErr::kOk) {
-    *err_msg = RlErrToMessage(verr);
-    return false;
+  // Apply defaults after parsing so BURST uses the final LIMIT.
+  for (size_t i = 0; i < options.size(); ++i) {
+    if (seen[i]) continue;
+    auto& value = cfg.*options[i].field;
+    switch (options[i].fallback) {
+      case RuleDefault::kRequired:
+        error = syntax.missing_error;
+        return false;
+      case RuleDefault::kLimit:
+        value = cfg.limit;
+        break;
+      case RuleDefault::kLeaseTtl:
+        value = default_ttl;
+        break;
+      case RuleDefault::kZero:
+        value = 0;
+        break;
+    }
   }
-  *out = std::move(cfg);
   return true;
+}
+
+// Bind the parser to the same fixed option list used for replication.
+template <const auto& Options>
+constexpr RuleSyntax DefineRule(RuleType type, const char* missing_error) {
+  return {type, Options, missing_error, ParseRuleOptions<Options>};
+}
+
+constexpr RuleSyntax kRuleSyntax[] = {
+    DefineRule<kGcraOptions>(RuleType::kGcra, "ERR GCRA requires LIMIT and PERIOD"),
+    DefineRule<kBucketOptions>(RuleType::kTokenBucket, "ERR TOKEN_BUCKET requires CAPACITY, REFILL, and PERIOD"),
+    DefineRule<kWindowOptions>(RuleType::kSlidingWindow, "ERR SLIDING_WINDOW requires LIMIT and PERIOD"),
+    DefineRule<kConcurrencyOptions>(RuleType::kConcurrency, "ERR CONCURRENCY requires LIMIT"),
+};
+
+// Replication indexes this table by the already validated RuleType.
+constexpr bool RuleSyntaxIsIndexed() {
+  for (size_t i = 0; i < std::size(kRuleSyntax); ++i) {
+    if (static_cast<size_t>(kRuleSyntax[i].type) != i) return false;
+  }
+  return true;
+}
+static_assert(RuleSyntaxIsIndexed());
+
+// Parse one <name> <type> <options...> spec into a fresh local config.
+// The caller discards it on failure. Only advance pos after validation.
+bool ParseRuleSpec(ValkeyModuleString** argv, int argc, int& pos, int64_t default_lease_ttl, RuleConfig& cfg,
+                   std::string& error) {
+  int cursor = pos;
+  if (argc - cursor < 2) {
+    error = "ERR incomplete RULE specification";
+    return false;
+  }
+  cfg.name = ArgView(argv[cursor++]);
+  const auto type = ArgView(argv[cursor++]);
+  for (const auto& syntax : kRuleSyntax) {
+    if (!EqIgnoreCase(type, syntax.name)) continue;
+    cfg.type = syntax.type;
+    if (!syntax.parse_options(argv, argc, cursor, syntax, default_lease_ttl, cfg, error)) return false;
+    const auto err = QuotaLimiter::ValidateRuleConfig(cfg);
+    if (err != RlErr::kOk) {
+      error = RlErrToMessage(err);
+      return false;
+    }
+    pos = cursor;
+    return true;
+  }
+  error = "ERR unknown rule type (expected GCRA, TOKEN_BUCKET, SLIDING_WINDOW, or CONCURRENCY)";
+  return false;
 }
 
 QuotaLimiter* OpenExistingLimiter(ValkeyModuleCtx* ctx, ValkeyModuleString* key_str, int mode, ValkeyModuleKey** key_out,
@@ -288,53 +272,64 @@ void ReplySettleResult(ValkeyModuleCtx* ctx, const SettleResult& res) {
   }
 }
 
-void AppendCanonicalRuleArgs(ValkeyModuleCtx* ctx, const RuleConfig& cfg, std::vector<ValkeyModuleString*>* args,
-                             std::vector<ValkeyModuleString*>* owned) {
-  auto add_str = [&](std::string_view sv) {
-    ValkeyModuleString* s = ValkeyModule_CreateString(ctx, sv.data(), sv.size());
-    args->push_back(s);
-    owned->push_back(s);
-  };
-  auto add_i64 = [&](int64_t v) {
-    ValkeyModuleString* s = ValkeyModule_CreateStringFromLongLong(ctx, static_cast<long long>(v));
-    args->push_back(s);
-    owned->push_back(s);
-  };
-
-  add_str(cfg.name);
-  add_str(RuleTypeToString(cfg.type));
-  switch (cfg.type) {
-    case RuleType::kGcra:
-      add_str("LIMIT");
-      add_i64(cfg.limit);
-      add_str("PERIOD");
-      add_i64(cfg.period_ms);
-      add_str("BURST");
-      add_i64(cfg.burst);
-      break;
-    case RuleType::kTokenBucket:
-      add_str("CAPACITY");
-      add_i64(cfg.limit);
-      add_str("REFILL");
-      add_i64(cfg.refill_rate);
-      add_str("PERIOD");
-      add_i64(cfg.period_ms);
-      add_str("MAX_DEBT");
-      add_i64(cfg.max_debt);
-      break;
-    case RuleType::kSlidingWindow:
-      add_str("LIMIT");
-      add_i64(cfg.limit);
-      add_str("PERIOD");
-      add_i64(cfg.period_ms);
-      break;
-    case RuleType::kConcurrency:
-      add_str("LIMIT");
-      add_i64(cfg.limit);
-      add_str("DEFAULT_TTL");
-      add_i64(cfg.default_ttl_ms);
-      break;
+// Borrow original arguments from argv and own only the normalized values
+// synthesized for deterministic replication.
+class ReplicationArgs {
+ public:
+  explicit ReplicationArgs(ValkeyModuleCtx* ctx) : ctx_(ctx) {}
+  ~ReplicationArgs() {
+    for (auto* value : owned_) ValkeyModule_FreeString(ctx_, value);
   }
+  ReplicationArgs(const ReplicationArgs&) = delete;
+  ReplicationArgs& operator=(const ReplicationArgs&) = delete;
+
+  void Reserve(size_t count) {
+    args_.reserve(count);
+    owned_.reserve(count);
+  }
+  void Borrow(ValkeyModuleString* arg) { args_.push_back(arg); }
+  void Add(std::string_view text) { Own(ValkeyModule_CreateString(ctx_, text.data(), text.size())); }
+  void Add(int64_t n) { Own(ValkeyModule_CreateStringFromLongLong(ctx_, static_cast<long long>(n))); }
+  void Send(const char* command) { ValkeyModule_Replicate(ctx_, command, "v", args_.data(), args_.size()); }
+
+ private:
+  void Own(ValkeyModuleString* arg) {
+    owned_.push_back(arg);
+    args_.push_back(arg);
+  }
+  ValkeyModuleCtx* ctx_;
+  InlineVec<ValkeyModuleString*, 32> args_;
+  InlineVec<ValkeyModuleString*, 24> owned_;
+};
+
+// CREATE emits a RULE prefix for each entry. RULE.SET always includes NOW,
+// even for timestamp zero. Only the key is borrowed from the caller.
+void ReplicateRules(ValkeyModuleCtx* ctx, ValkeyModuleString* key, std::span<const RuleConfig> rules,
+                    std::optional<int64_t> now_ms) {
+  size_t count = now_ms ? 3 : 1;  // key and optional NOW <ms>
+  for (const auto& cfg : rules) {
+    const auto& syntax = kRuleSyntax[static_cast<size_t>(cfg.type)];
+    count += (now_ms ? 2 : 3) + 2 * syntax.options.size();
+  }
+
+  ReplicationArgs args(ctx);
+  args.Reserve(count);
+  args.Borrow(key);
+  for (const auto& cfg : rules) {
+    const auto& syntax = kRuleSyntax[static_cast<size_t>(cfg.type)];
+    if (!now_ms) args.Add("RULE");
+    args.Add(cfg.name);
+    args.Add(syntax.name);
+    for (const auto& option : syntax.options) {
+      args.Add(option.keyword);
+      args.Add(cfg.*option.field);
+    }
+  }
+  if (now_ms) {
+    args.Add("NOW");
+    args.Add(*now_ms);
+  }
+  args.Send(now_ms ? "RL.RULE.SET" : "RL.CREATE");
 }
 
 // RL.CREATE key [TTL <ms>] RULE <name> <type> ... [RULE ...]
@@ -355,7 +350,7 @@ int CmdCreate(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   }
 
   LimiterLimits limits = SnapshotLimiterLimits(ctx);
-  std::vector<RuleConfig> parsed_rules;
+  InlineVec<RuleConfig, 4> parsed_rules;
   while (pos < argc) {
     if (!EqIgnoreCase(ArgView(argv[pos]), "RULE")) {
       return ValkeyModule_ReplyWithError(ctx, "ERR expected RULE keyword");
@@ -363,7 +358,7 @@ int CmdCreate(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     ++pos;
     RuleConfig cfg;
     std::string err_msg;
-    if (!ParseRuleSpec(argv, argc, &pos, limits.default_lease_ttl_ms, &cfg, &err_msg)) {
+    if (!ParseRuleSpec(argv, argc, pos, limits.default_lease_ttl_ms, cfg, err_msg)) {
       return ValkeyModule_ReplyWithError(ctx, err_msg.c_str());
     }
     for (const auto& prev : parsed_rules) {
@@ -416,17 +411,7 @@ int CmdCreate(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 
   ValkeyModule_SignalModifiedKey(ctx, argv[1]);
   // Replicate canonical explicit rule specs (incl. resolved DEFAULT_TTL) so replicas never drift on config.
-  std::vector<ValkeyModuleString*> rep_args;
-  std::vector<ValkeyModuleString*> owned;
-  rep_args.push_back(argv[1]);
-  for (const auto& cfg : parsed_rules) {
-    ValkeyModuleString* kw = ValkeyModule_CreateString(ctx, "RULE", 4);
-    rep_args.push_back(kw);
-    owned.push_back(kw);
-    AppendCanonicalRuleArgs(ctx, cfg, &rep_args, &owned);
-  }
-  ValkeyModule_Replicate(ctx, "RL.CREATE", "v", rep_args.data(), rep_args.size());
-  for (auto* s : owned) ValkeyModule_FreeString(ctx, s);
+  ReplicateRules(ctx, argv[1], parsed_rules, std::nullopt);
   if (expire_at_ms > 0) {
     ValkeyModule_Replicate(ctx, "PEXPIREAT", "sl", argv[1], static_cast<long long>(expire_at_ms));
   }
@@ -449,7 +434,7 @@ int CmdRuleSet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   int pos = 2;
   RuleConfig cfg;
   std::string err_msg;
-  if (!ParseRuleSpec(argv, argc, &pos, limits.default_lease_ttl_ms, &cfg, &err_msg) || pos != argc) {
+  if (!ParseRuleSpec(argv, argc, pos, limits.default_lease_ttl_ms, cfg, err_msg) || pos != argc) {
     return ValkeyModule_ReplyWithError(ctx, err_msg.empty() ? "ERR trailing arguments" : err_msg.c_str());
   }
 
@@ -492,16 +477,7 @@ int CmdRuleSet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   ValkeyModule_SignalModifiedKey(ctx, argv[1]);
   GetRateLimitMetrics().expired_leases.fetch_add(evicted, std::memory_order_relaxed);
 
-  std::vector<ValkeyModuleString*> rep_args;
-  std::vector<ValkeyModuleString*> owned;
-  rep_args.push_back(argv[1]);
-  AppendCanonicalRuleArgs(ctx, cfg, &rep_args, &owned);
-  owned.push_back(ValkeyModule_CreateString(ctx, "NOW", 3));
-  rep_args.push_back(owned.back());
-  owned.push_back(ValkeyModule_CreateStringFromLongLong(ctx, now_ms));
-  rep_args.push_back(owned.back());
-  ValkeyModule_Replicate(ctx, "RL.RULE.SET", "v", rep_args.data(), rep_args.size());
-  for (auto* s : owned) ValkeyModule_FreeString(ctx, s);
+  ReplicateRules(ctx, argv[1], {&cfg, 1}, now_ms);
   return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
 
@@ -588,32 +564,6 @@ int CmdReset(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   }
   return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
-
-// Borrow rule names and the key from argv. Own only the normalized
-// arguments synthesized for deterministic replay of larger requests.
-class ReplicationArgs {
- public:
-  explicit ReplicationArgs(ValkeyModuleCtx* ctx) : ctx_(ctx) {}
-  ~ReplicationArgs() {
-    for (auto* value : owned_) ValkeyModule_FreeString(ctx_, value);
-  }
-  ReplicationArgs(const ReplicationArgs&) = delete;
-  ReplicationArgs& operator=(const ReplicationArgs&) = delete;
-
-  void Borrow(ValkeyModuleString* arg) { args_.push_back(arg); }
-  void Add(std::string_view text) { Own(ValkeyModule_CreateString(ctx_, text.data(), text.size())); }
-  void Add(int64_t n) { Own(ValkeyModule_CreateStringFromLongLong(ctx_, static_cast<long long>(n))); }
-  void Send(const char* command) { ValkeyModule_Replicate(ctx_, command, "v", args_.data(), args_.size()); }
-
- private:
-  void Own(ValkeyModuleString* arg) {
-    owned_.push_back(arg);
-    args_.push_back(arg);
-  }
-  ValkeyModuleCtx* ctx_;
-  InlineVec<ValkeyModuleString*, 32> args_;
-  InlineVec<ValkeyModuleString*, 24> owned_;
-};
 
 void ReplicateAcquire(ValkeyModuleCtx* ctx, ValkeyModuleString* key, ValkeyModuleString* lease_id_arg,
                       int64_t effective_ttl_ms, int64_t now_ms, const InlineVec<RuleCostView, 8>& costs,

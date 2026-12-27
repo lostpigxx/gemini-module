@@ -191,6 +191,63 @@ if {[catch {
   assert_eq [expr {$ttl > 0 && $ttl <= 60000}] 1 "valid TTL installed"
   redis_command $fd DEL rl:long
 
+  # Both commands accept repeated options. Resolve defaults only after the last value.
+  set ttl_config GeminiRateLimit.default-lease-ttl-ms
+  set original_ttl [lindex [redis_command $fd CONFIG GET $ttl_config] 1]
+  redis_command $fd CONFIG SET $ttl_config 4321
+  set specs {
+    {g gcra limit 1 period 50 LIMIT 7}
+    {b TOKEN_BUCKET max_debt 3 CAPACITY 9 REFILL 2 PERIOD 80 MAX_DEBT 5}
+    {s SLIDING_WINDOW period 60 limit 8}
+    {c concurrency LIMIT 2}
+    {e CONCURRENCY DEFAULT_TTL 500 LIMIT 1 default_ttl 987}
+  }
+  set create_args {}
+  foreach spec $specs {
+    lappend create_args RULE {*}$spec
+    redis_command $fd RL.RULE.SET rl:spec_set {*}$spec NOW 100
+  }
+  redis_command $fd RL.CREATE rl:spec_create TTL 60000 {*}$create_args
+  redis_command $fd CONFIG SET $ttl_config $original_ttl
+  foreach key {rl:spec_create rl:spec_set} {
+    set rules [dict get [redis_command $fd RL.INFO $key NOW 100] rules]
+    foreach {name field expected} {
+      g limit 7 g burst 7 g period_ms 50 b limit 9 b refill_rate 2 b period_ms 80 b max_debt 5
+      s limit 8 s period_ms 60 c default_ttl_ms 4321 e default_ttl_ms 987
+    } {
+      assert_eq [dict get $rules $name $field] $expected "$key $name $field"
+    }
+  }
+
+  # A malformed later spec cannot install earlier rules or modify an existing limiter.
+  set before [redis_command $fd DEBUG DIGEST-VALUE rl:spec_set]
+  foreach {spec error} {
+    {g GCRA LIMIT 1}                       {ERR GCRA requires LIMIT and PERIOD}
+    {g GCRA PERIOD 3 LIMIT}                {ERR invalid GCRA LIMIT}
+    {g GCRA PERIOD 3 LIMIT RULE}           {ERR invalid GCRA LIMIT}
+    {g GCRA LIMIT 0 PERIOD 1}              {ERR invalid ratelimit argument}
+    {g GCRA LIMIT 1 PERIOD 1 BURST 0}      {ERR invalid ratelimit argument}
+    {b TOKEN_BUCKET CAPACITY 3 PERIOD 2}   {ERR TOKEN_BUCKET requires CAPACITY, REFILL, and PERIOD}
+    {b TOKEN_BUCKET CAPACITY 0 MAX_DEBT}   {ERR invalid TOKEN_BUCKET MAX_DEBT}
+    {b TOKEN_BUCKET LIMIT 3}               {ERR unknown TOKEN_BUCKET option}
+    {s SLIDING_WINDOW LIMIT 3 PERIOD}      {ERR invalid SLIDING_WINDOW PERIOD}
+    {s SLIDING_WINDOW LIMIT 3 BURST 1}     {ERR unknown SLIDING_WINDOW option}
+    {c CONCURRENCY DEFAULT_TTL 1}          {ERR CONCURRENCY requires LIMIT}
+    {c CONCURRENCY LIMIT 1 DEFAULT_TTL}    {ERR invalid CONCURRENCY DEFAULT_TTL}
+    {c CONCURRENCY LIMIT 1 PERIOD 1}       {ERR unknown CONCURRENCY option}
+  } {
+    assert_err [list redis_command $fd RL.CREATE rl:spec_bad RULE ok CONCURRENCY LIMIT 1 RULE {*}$spec] \
+      $error "CREATE rejects $spec"
+    assert_err [list redis_command $fd RL.RULE.SET rl:spec_set {*}$spec] $error "RULE.SET rejects $spec"
+  }
+  assert_err {redis_command $fd RL.CREATE rl:spec_bad RULE good CONCURRENCY LIMIT 1 RULE} \
+    "ERR incomplete RULE specification" "CREATE requires another full rule"
+  assert_err {redis_command $fd RL.RULE.SET rl:spec_set g GCRA LIMIT 1 PERIOD 2 RULE} \
+    "ERR trailing arguments" "RULE.SET accepts a single rule"
+  assert_eq [redis_command $fd EXISTS rl:spec_bad] 0 "failed CREATE leaves no partial limiter"
+  assert_eq [redis_command $fd DEBUG DIGEST-VALUE rl:spec_set] $before "failed RULE.SET preserves state"
+  redis_command $fd DEL rl:spec_create rl:spec_set
+
   # Issue #105. Validate metadata and queue-time arity checks for all commands.
   foreach {name arity} {
     CREATE -7 RULE.SET -6 RULE.DEL 3 RESET -2 ACQUIRE -5 SETTLE -3

@@ -231,7 +231,7 @@ enum class RuleType : uint8_t {
   kConcurrency = 3,
 };
 
-inline const char* RuleTypeToString(RuleType t) {
+inline constexpr const char* RuleTypeToString(RuleType t) {
   switch (t) {
     case RuleType::kGcra:
       return "GCRA";
