@@ -162,6 +162,20 @@ test_assert "Deterministic PSYNC across ENQUEUE/DEQUEUE/ACK/NACK/RENEW/DAG/DLQ" 
   assert_digest_match $mfd $rfd rq "core commands PSYNC"
 }
 
+test_assert "ENQUEUE resolves repeated options and preserves counted dependencies during PSYNC" {
+  # The replica has a different lease default and admits only two jobs per key locally.
+  foreach parent {NOW ID} {
+    redis_command $mfd Q.ENQUEUE opts_q p ID $parent NOW 0
+  }
+  redis_command $mfd Q.ENQUEUE opts_q "child\x00payload" DEPENDS_ON 1 NOW DEPENDS_ON 2 ID NOW \
+    ON_DEP_FAIL IGNORE DELAY 17 PRIORITY -11 BACKOFF FIXED 3 MAX 40 BACKOFF EXP 5 MAX_ATTEMPTS 4 \
+    DEDUP_TTL 30000 DEDUP_KEY "dedup\x00key" KEEP_COMPLETED 0 LEASE_TTL 0 NOW 4000000000000
+  assert_digest_match $mfd $rfd opts_q "generated ID and non-default enqueue settings"
+  redis_command $mfd Q.CANCEL opts_q NOW NOW 4000000000001
+  redis_command $mfd Q.CANCEL opts_q ID NOW 4000000000002
+  assert_digest_match $mfd $rfd opts_q "IGNORE and delayed child"
+}
+
 test_assert "DLQ FIFO order preserved across RDB/PSYNC for COUNT replay and purge" {
   # Dead-letter z_job BEFORE a_job (reverse lexicographical order)
   redis_command $mfd Q.ENQUEUE dlq_ord "z" ID z_job MAX_ATTEMPTS 1
