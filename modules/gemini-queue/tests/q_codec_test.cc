@@ -5,6 +5,8 @@
 #include <cstring>
 #include <string>
 
+#include "gemini_binary.h"
+
 namespace gemini_queue {
 namespace {
 
@@ -142,6 +144,73 @@ TEST(QueueCodecTest, RejectsCorruptAndUnsupportedStreams) {
   // Trailing garbage
   std::string extra = good + "Z";
   EXPECT_EQ(DecodeQueue(extra, &q), QErr::kCorruptStream);
+}
+
+// Build the fixed GMQU v2 prefix independently of EncodeQueue so swapping
+// fields in both directions cannot hide a change to persisted bytes.
+std::string QueueHeader(uint8_t phase, uint32_t jobs, uint32_t dedups) {
+  std::string bytes("GMQU");
+  gemini::BinWriter w(&bytes);
+  w.WriteU8(2);
+  w.WriteU8(1);  // paused
+  w.WriteU8(phase);
+  for (uint64_t i = 1; i <= 5; ++i) w.WriteU64(i);
+  for (uint64_t i = 1; i <= 12; ++i) w.WriteU64(i == 2 ? 0 : i);  // dedup hits are local
+  w.WriteU32(jobs);
+  w.WriteU32(dedups);
+  return bytes;
+}
+
+TEST(QueueCodecTest, RejectsIncompleteHeaderAndImpossibleCountsBeforeReset) {
+  QueueEngine dst;
+  EnqueueOpts job;
+  job.job_id = "before";
+  ASSERT_EQ(dst.Enqueue(job, 1, TestLimits()).err, QErr::kOk);
+  auto reject = [&](std::string_view input) {
+    EXPECT_EQ(DecodeQueue(input, &dst), QErr::kCorruptStream);
+    EXPECT_EQ(dst.TotalJobs(), 1u);
+    EXPECT_FALSE(dst.IsPaused());
+  };
+  const std::string empty = QueueHeader(2, 0, 0);
+  for (size_t len = 0; len < empty.size(); ++len) reject(std::string_view(empty).substr(0, len));
+  reject(QueueHeader(3, 0, 0));
+  reject(QueueHeader(0, UINT32_MAX, 0));
+  reject(QueueHeader(0, 0, UINT32_MAX));
+  // A job needs at least 165 bytes and a dedup entry 25. Each would fit separately.
+  reject(QueueHeader(0, 1, 1) + std::string(189, '\0'));
+  ASSERT_EQ(DecodeQueue(empty, &dst), QErr::kOk);
+  EXPECT_EQ(dst.TotalJobs(), 0u);
+  EXPECT_TRUE(dst.IsPaused());
+  EXPECT_EQ(dst.TickRrPhase(), 2u);
+  std::string encoded;
+  EncodeQueue(dst, &encoded);
+  EXPECT_EQ(encoded, empty);
+}
+
+TEST(QueueCodecTest, ChecksPersistedDedupRecordWithoutLiveJob) {
+  auto record = [](std::string_view key, int64_t expiry, uint8_t state, std::string_view id) {
+    auto bytes = QueueHeader(1, 0, 1);
+    gemini::BinWriter w(&bytes);
+    w.WriteBytes(key);
+    w.WriteI64(expiry);
+    w.WriteU64(42);
+    w.WriteU8(state);
+    w.WriteBytes(id);
+    return bytes;
+  };
+  constexpr uint8_t cancelled = static_cast<uint8_t>(JobState::kCancelled);
+  const std::string good = record("key", 5000, cancelled, "gone");
+  QueueEngine dst;
+  ASSERT_EQ(DecodeQueue(good, &dst), QErr::kOk);
+  std::string encoded;
+  EncodeQueue(dst, &encoded);
+  EXPECT_EQ(encoded, good);
+  for (const auto& bad : {record("", 5000, cancelled, "gone"), record("key", -1, cancelled, "gone"),
+                          record("key", 5000, cancelled + 1, "gone"), record("key", 5000, cancelled, ""),
+                          good.substr(0, good.size() - 1), good + "x"}) {
+    QueueEngine invalid;
+    EXPECT_EQ(DecodeQueue(bad, &invalid), QErr::kCorruptStream);
+  }
 }
 
 TEST(QueueCodecTest, SplitIntoChunks) {
