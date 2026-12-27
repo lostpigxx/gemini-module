@@ -417,6 +417,29 @@ def check_aggregate_options(client, admin, protocol, asynchronous):
     assert client.execute_command("FT.CURSOR", "READ", "idx", cursor) == [[1, [b"title", b"one"]], 0]
 
 
+def check_aggregate_execution(client, admin, protocol, vector, asynchronous):
+    aggregate = CheckedReplies(client, admin, protocol, asynchronous, "FT.AGGREGATE")
+    # Streaming consumes the first GROUPBY exactly once on both input paths.
+    group = ("GROUPBY", 1, "@note", "REDUCE", "SUM", 1, "@rank", "AS", "total")
+    tail = ("APPLY", "@total+1", "AS", "next", "FILTER", "@next>3", "LIMIT", 0, 1)
+    for query in ("*", "@rank:[1 2]"):
+        aggregate.expect((query, *group, *tail), [1, [b"note", b"shared", b"total", b"3", b"next", b"4"]],
+                         [{b"extra_attributes": {b"note": b"shared", b"total": b"3", b"next": b"4"}}])
+        aggregate.expect_error((query, *group, "FILTER", "@"), "expr: empty field name", dispatched=True)
+        stats = ("REDUCE", "MIN", 1, "@rank", "AS", "lo", "REDUCE", "MAX", 1, "@rank", "AS", "hi",
+                 "REDUCE", "AVG", 1, "@rank", "AS", "mean", "REDUCE", "COUNT", 0, "AS", "n")
+        row = [b"note", b"shared", b"total", b"3", b"lo", b"1", b"hi", b"2", b"mean", b"1.5", b"n", b"2"]
+        aggregate.expect((query, *group, *stats), [1, row], [{b"extra_attributes": dict(zip(row[::2], row[1::2]))}])
+    aggregate.expect(("@rank:[(1 2]", *group, *tail), [0], [])
+
+    # A computed KNN distance replaces a stored field of the same name.
+    for alias, field in (("", "__vec_score"), (" AS rank", "rank")):
+        args = (f"(*)=>[KNN 2 @v $q{alias}]", "PARAMS", 2, "q", vector,
+                "GROUPBY", 0, "REDUCE", "TOLIST", 1, f"@{field}", "AS", "scores")
+        scores = [b"0.000000", b"1.000000"]
+        aggregate.expect(args, [1, [b"scores", scores]], [{b"extra_attributes": {b"scores": scores}}])
+
+
 def test_search_replies(search_so: str, workdir: str) -> None:
     port = find_free_port()
     proc = start_redis(port, search_so, os.path.join(workdir, "replies"), ["--save", ""])
@@ -424,7 +447,8 @@ def test_search_replies(search_so: str, workdir: str) -> None:
         with node_client(host="127.0.0.1", port=port, decode_responses=True, socket_timeout=5) as admin:
             vector = struct.pack("<2f", 0, 0)
             payload = b"x\x00\xff"
-            admin.execute_command("FT.CREATE", "idx", "SCHEMA", "title", "TEXT", "note", "TEXT", "rank", "NUMERIC", "SORTABLE",
+            admin.execute_command("FT.CREATE", "idx", "SCHEMA", "title", "TEXT", "note", "TEXT", "SORTABLE",
+                                  "rank", "NUMERIC", "SORTABLE",
                                   "v", "VECTOR", "FLAT", "DIM", 2, "DISTANCE_METRIC", "L2")
             admin.execute_command("FT.ADD", "idx", "d1", "PAYLOAD", payload, "FIELDS",
                                   "title", "one", "note", "shared", "rank", 1, "v", vector)
@@ -440,6 +464,7 @@ def test_search_replies(search_so: str, workdir: str) -> None:
                             check_search_replies(client, admin, protocol, vector, payload, asynchronous)
                             check_hybrid_replies(client, admin, protocol, vector, payload, asynchronous)
                             check_aggregate_options(client, admin, protocol, asynchronous)
+                            check_aggregate_execution(client, admin, protocol, vector, asynchronous)
             finally:
                 admin.execute_command("FT.CONFIG", "SET", "ASYNC_MIN_DOCS", saved)
         print("  PASS: sync and async FT.SEARCH, KNN, FT.HYBRID and FT.AGGREGATE replies (RESP2 and RESP3)")

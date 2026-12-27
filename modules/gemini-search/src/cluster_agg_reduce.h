@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -67,6 +68,7 @@ struct PipelineStage {
   long long limit_count = 0;
 };
 
+std::string FormatAggDouble(double value);
 using AggListFields = std::unordered_set<std::string>;
 AggListFields ListOutputFields(const std::vector<PipelineStage>& stages);
 bool DecodeAggList(std::string_view data, std::vector<std::string_view>& out);
@@ -175,8 +177,8 @@ inline void AppendGroupKeyPart(std::string& key, std::string_view value) {
 
 void ApplyAggGroupby(std::vector<AggRow>& rows, const std::vector<std::string>& gb_fields,
                      const std::vector<ReduceOp>& reducers);
-bool ExecuteAggPipelineStages(std::vector<AggRow>& rows, const std::vector<PipelineStage>& stages,
-                              int64_t deadline_ms, std::string& error_out);
+bool ExecuteAggPipelineStages(std::vector<AggRow>& rows, std::span<const PipelineStage> stages, int64_t deadline_ms,
+                              std::string& error_out);
 
 // ClusterAggPlanner: splits an FT.AGGREGATE pipeline into Map (shard) and Reduce (Coordinator)
 ClusterAggPlanSplit SplitAggPipeline(const std::vector<PipelineStage>& stages, bool has_knn);

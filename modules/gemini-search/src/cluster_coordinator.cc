@@ -2456,124 +2456,14 @@ int ClusterAggReplyCallback(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/,
     return ValkeyModule_ReplyWithError(ctx, actx.error_msg.c_str());
   }
 
-  if (actx.plan.with_cursor) {
-    if (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_OOM) {
-      return ValkeyModule_ReplyWithError(
-          ctx, "OOM command not allowed when used memory > 'maxmemory'.");
-    }
-    int64_t now_ms = NowMs();
-    uint64_t cid = 0;
-    {
-      // A DROP followed by CREATE may have completed while shards were running.
-      std::shared_lock<std::shared_mutex> table_lk(GetIndicesMutex());
-      auto owner = GetIndices().find(actx.plan.map_req.index_name);
-      if (owner == GetIndices().end() || owner->second != actx.plan.cursor_owner.lock()) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR index changed during aggregation");
-      }
-      std::lock_guard<std::mutex> clk(GetCursorsMutex());
-      PurgeExpiredCursorsLocked(now_ms);
-      size_t idx_cursors = 0;
-      for (const auto& [id, c] : GetCursors()) {
-        if (c.index_name == actx.plan.map_req.index_name) idx_cursors++;
-      }
-      if (idx_cursors >= kMaxCursorsPerIndex) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR too many active cursors");
-      }
-      cid = MakeClusterCursorId(ClusterManager::Instance().MyNodeId(), NextCursorId());
-      AggCursor cursor;
-      cursor.index_name = actx.plan.map_req.index_name;
-      cursor.list_fields = actx.plan.list_fields;
-      cursor.rows.reserve(actx.final_rows.size());
-      for (const auto& r : actx.final_rows) {
-        gemini_search::RmStringMap<gemini_search::RmString> rm_row;
-        rm_row.reserve(r.size());
-        for (const auto& [rk, rv] : r) {
-          rm_row.emplace(gemini_search::ToRmString(rk), gemini_search::ToRmString(rv));
-        }
-        cursor.rows.push_back(std::move(rm_row));
-      }
-      cursor.pos = 0;
-      cursor.batch_size = actx.plan.cursor_count;
-      cursor.last_access_ms = now_ms;
-      cursor.max_idle_ms = actx.plan.cursor_max_idle_ms;
-      GetCursors()[cid] = std::move(cursor);
-    }
-
-    RpcCursorRequest rreq;
-    rreq.op = kRpcCursorOpRead;
-    rreq.index_name = actx.plan.map_req.index_name;
-    rreq.cursor_id = cid;
-    auto bresp = ExecuteLocalCursorOp(rreq);
-    ValkeyModule_ReplyWithArray(ctx, 2);
-    if (IsResp3Client(ctx)) {
-      ValkeyModule_ReplyWithMap(ctx, 3);
-      ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
-      ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(bresp.rows.size()));
-      ValkeyModule_ReplyWithSimpleString(ctx, "results");
-      ValkeyModule_ReplyWithArray(ctx, static_cast<long>(bresp.rows.size()));
-      for (const auto& row : bresp.rows) {
-        ValkeyModule_ReplyWithMap(ctx, 1);
-        ValkeyModule_ReplyWithSimpleString(ctx, "extra_attributes");
-        ValkeyModule_ReplyWithMap(ctx, static_cast<long>(row.size()));
-        for (const auto& [k, v] : row) {
-          ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-          ReplyAggFieldValue(ctx, v, bresp.list_fields.count(k));
-        }
-      }
-      ValkeyModule_ReplyWithSimpleString(ctx, "warning");
-      ValkeyModule_ReplyWithArray(ctx, 0);
-    } else {
-      ValkeyModule_ReplyWithArray(ctx, 1 + static_cast<long>(bresp.rows.size()));
-      ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(bresp.rows.size()));
-      for (const auto& row : bresp.rows) {
-        ValkeyModule_ReplyWithArray(ctx, static_cast<long>(row.size()) * 2);
-        for (const auto& [k, v] : row) {
-          ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-          ReplyAggFieldValue(ctx, v, bresp.list_fields.count(k));
-        }
-      }
-    }
-    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(bresp.next_cursor_id));
-    return VALKEYMODULE_OK;
+  auto& plan = actx.plan;
+  if (plan.with_cursor) {
+    AggCursorOptions opts{plan.map_req.index_name, plan.cursor_owner.lock(), plan.cursor_count, plan.cursor_max_idle_ms,
+                          true};
+    return ReplyAggregateCursor(ctx, opts, actx.final_rows, std::move(plan.list_fields));
   }
-
-  if (IsResp3Client(ctx)) {
-    ValkeyModule_ReplyWithMap(ctx, 3);
-    ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
-    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(actx.final_rows.size()));
-    ValkeyModule_ReplyWithSimpleString(ctx, "results");
-    ValkeyModule_ReplyWithArray(ctx, static_cast<long>(actx.final_rows.size()));
-    for (const auto& row : actx.final_rows) {
-      std::vector<std::string> keys;
-      keys.reserve(row.size());
-      for (const auto& [k, v] : row) keys.push_back(k);
-      std::sort(keys.begin(), keys.end());
-      ValkeyModule_ReplyWithMap(ctx, 1);
-      ValkeyModule_ReplyWithSimpleString(ctx, "extra_attributes");
-      ValkeyModule_ReplyWithMap(ctx, static_cast<long>(keys.size()));
-      for (const auto& k : keys) {
-        ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-        ReplyAggFieldValue(ctx, row.at(k), actx.plan.list_fields.count(k));
-      }
-    }
-    ValkeyModule_ReplyWithSimpleString(ctx, "warning");
-    ValkeyModule_ReplyWithArray(ctx, 0);
-    return VALKEYMODULE_OK;
-  }
-  ValkeyModule_ReplyWithArray(ctx, 1 + static_cast<long>(actx.final_rows.size()));
-  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(actx.final_rows.size()));
-  for (const auto& row : actx.final_rows) {
-    std::vector<std::string> keys;
-    keys.reserve(row.size());
-    for (const auto& [k, v] : row) keys.push_back(k);
-    std::sort(keys.begin(), keys.end());
-    ValkeyModule_ReplyWithArray(ctx, static_cast<long>(keys.size()) * 2);
-    for (const auto& k : keys) {
-      ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-      ReplyAggFieldValue(ctx, row.at(k), actx.plan.list_fields.count(k));
-    }
-  }
-  return VALKEYMODULE_OK;
+  // Coordinators return fields in lexical order, independent of the local pipeline.
+  return ReplyAggregateRows(ctx, actx.final_rows, plan.list_fields, {});
 }
 
 struct ClusterCursorContext {
