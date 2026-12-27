@@ -1877,15 +1877,15 @@ test_assert "Issue #102 Decision 1: Reads preserve duplicate matches, writes mut
 
   r JSON.SET d1_pop $ {[[1,2]]}
   r JSON.ARRPOP d1_pop {$[0,0]}
-  if {[r JSON.GET d1_pop] ne {[[1]]}} { error "ARRPOP $[0,0] popped more than once: [r JSON.GET d1_pop]" }
+  if {[r JSON.GET d1_pop] ne {[[1]]}} { error "ARRPOP duplicate target popped more than once: [r JSON.GET d1_pop]" }
 
   r JSON.SET d1_trim $ {[[1,2,3,4]]}
   r JSON.ARRTRIM d1_trim {$[0,0]} 1 2
-  if {[r JSON.GET d1_trim] ne {[[2,3]]}} { error "ARRTRIM $[0,0] trimmed more than once: [r JSON.GET d1_trim]" }
+  if {[r JSON.GET d1_trim] ne {[[2,3]]}} { error "ARRTRIM duplicate target trimmed more than once: [r JSON.GET d1_trim]" }
 
   r JSON.SET d1_ins $ {[[1,2]]}
   r JSON.ARRINSERT d1_ins {$[0,0]} 0 9
-  if {[r JSON.GET d1_ins] ne {[[9,1,2]]}} { error "ARRINSERT $[0,0] inserted more than once: [r JSON.GET d1_ins]" }
+  if {[r JSON.GET d1_ins] ne {[[9,1,2]]}} { error "ARRINSERT duplicate target inserted more than once: [r JSON.GET d1_ins]" }
 
   r DEL d1_num d1_two d1_str d1_bool d1_pop d1_trim d1_ins
 }
@@ -2335,6 +2335,84 @@ test_assert "JSON.MERGE checks depth only for surviving object patch targets" {
   }
   if {[r JSON.GET prune] ne $doc} { error "Depth rejection changed the document" }
   r DEL prune
+}
+
+test_assert "Array commands preserve duplicate replies, non-array slots and empty matches" {
+  set doc {[[1,2],7,[],[3]]}
+  set path {$[3,0,1,2,0]}
+  foreach {command args expected after} {
+    JSON.ARRAPPEND {8 9}   {3 4 (nil) 2 4}         {[[1,2,8,9],7,[8,9],[3,8,9]]}
+    JSON.ARRINSERT {0 8 9} {3 4 (nil) 2 4}         {[[8,9,1,2],7,[8,9],[8,9,3]]}
+    JSON.ARRINDEX  {2 0 0} {-1 1 (nil) -1 1}       {[[1,2],7,[],[3]]}
+    JSON.ARRPOP    {-1}    {3 2 (nil) (nil) 2}     {[[1],7,[],[]]}
+    JSON.ARRTRIM   {1 -1}  {0 1 (nil) 0 1}         {[[2],7,[],[]]}
+  } {
+    r JSON.SET arr_targets $ $doc
+    set reply [r $command arr_targets $path {*}$args]
+    set got [r JSON.GET arr_targets]
+    if {$reply ne $expected || $got ne $after} { error "$command returned $reply with document $got" }
+    if {[r $command arr_targets {$.missing} {*}$args] ne {} || [r JSON.GET arr_targets] ne $after} {
+      error "$command changed the document or returned a result for an unmatched path"
+    }
+  }
+  r DEL arr_targets
+}
+
+test_assert "Recursive array writes run deepest first and reply in path order" {
+  foreach {command args expected after} {
+    JSON.ARRAPPEND {9}   {3 4 (nil) (nil) (nil) (nil)} {[[[1,2,3,9],4,9]]}
+    JSON.ARRINSERT {0 9} {3 4 (nil) (nil) (nil) (nil)} {[[9,[9,1,2,3],4]]}
+    JSON.ARRPOP    {0}   {{[2,3]} 1 (nil) (nil) (nil) (nil)} {[[4]]}
+    JSON.ARRTRIM   {1 2} {1 2 (nil) (nil) (nil) (nil)} {[[4]]}
+  } {
+    r JSON.SET arr_nested $ {[[[1,2,3],4]]}
+    set reply [r $command arr_nested {$..*} {*}$args]
+    set got [r JSON.GET arr_nested]
+    if {$reply ne $expected || $got ne $after} { error "$command returned $reply with document $got" }
+  }
+  r DEL arr_nested
+}
+
+test_assert "Array growth validates all values and all targets before writing" {
+  set doc {{"a":[],"nested":{"a":[1]}}}
+  set large "[string repeat {[} 126]0[string repeat {]} 126]"
+  foreach {command prefix} {JSON.ARRAPPEND {} JSON.ARRINSERT 0} {
+    r JSON.SET arr_depth_check $ $doc
+    foreach {value pattern} [list $large "ERR *depth*" invalid "ERR *"] {
+      if {![catch {r $command arr_depth_check {$..a} {*}$prefix 7 $value} err] || ![string match $pattern $err]} {
+        error "$command expected $pattern, got $err"
+      }
+      if {[r JSON.GET arr_depth_check] ne $doc} { error "$command partially updated a target" }
+    }
+    if {[r $command arr_depth_check .a {*}$prefix $large] != 1 ||
+        [r JSON.DEBUG DEPTH arr_depth_check .] != 128} {
+      error "$command rejected a legal legacy write at depth 128"
+    }
+  }
+  r DEL arr_depth_check
+}
+
+test_assert "ARRINDEX compares floating needles exactly on compact and mixed integer arrays" {
+  set numbers {-9223372036854775808,0,1,9007199254740993,9223372036854775807}
+  r JSON.SET arr_exact $ [format {{"ints":[%s],"mixed":[%s,null]}} $numbers $numbers]
+  set before [r JSON.DEBUG MEMORY arr_exact]
+  foreach {needle expected} {
+    -9223372036854775808.0 0
+    -0.0 1
+    1.0 2
+    1.5 -1
+    9007199254740992.0 -1
+    9223372036854775808.0 -1
+    9223372036854775808 -1
+  } {
+    set legacy [r JSON.ARRINDEX arr_exact .ints $needle]
+    set both [r JSON.ARRINDEX arr_exact {$.*} $needle]
+    if {$legacy != $expected || $both ne [list $expected $expected]} {
+      error "Unexpected ARRINDEX results for $needle: legacy=$legacy both=$both"
+    }
+  }
+  if {[r JSON.DEBUG MEMORY arr_exact] != $before} { error "ARRINDEX changed compact storage" }
+  r DEL arr_exact
 }
 
 # Cleanup & Summary
