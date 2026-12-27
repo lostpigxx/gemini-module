@@ -4,7 +4,9 @@
 #include "stemmer.h"
 
 #include <algorithm>
+#include <span>
 #include <string>
+#include <string_view>
 
 static bool IsVowel(char c) {
   return c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u';
@@ -13,11 +15,6 @@ static bool IsVowel(char c) {
 static bool IsVowelY(const std::string& w, size_t i) {
   if (w[i] == 'y') return i > 0 && !IsVowel(w[i - 1]);
   return IsVowel(w[i]);
-}
-
-static bool EndsWith(const std::string& w, const std::string& suffix) {
-  if (suffix.size() > w.size()) return false;
-  return w.compare(w.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
 static bool EndsWithDouble(const std::string& w) {
@@ -55,246 +52,193 @@ static bool IsShortWord(const std::string& w, size_t r1) {
   return IsShortSyllable(w, w.size() - 2);
 }
 
-static bool ReplaceSuffix(std::string& w, const std::string& from,
-                          const std::string& to, size_t r) {
-  if (!EndsWith(w, from)) return false;
-  if (w.size() - from.size() >= r) {
-    w.resize(w.size() - from.size());
-    w += to;
+static constexpr std::string_view kExceptions[][2] = {
+    {"skis", "ski"},     {"skies", "sky"}, {"dying", "die"},   {"lying", "lie"}, {"tying", "tie"},    {"idly", "idl"},
+    {"gently", "gentl"}, {"ugly", "ugli"}, {"early", "earli"}, {"only", "onli"}, {"singly", "singl"},
+};
+
+static constexpr std::string_view kExceptions2[] = {
+    "inning", "outing", "canning", "herring", "earring", "proceed", "exceed", "succeed",
+};
+
+static constexpr std::string_view kInvariant[] = {
+    "sky", "news", "howe", "atlas", "cosmos", "bias", "andes",
+};
+
+namespace {
+
+struct EnglishRegions {
+  size_t r1;
+  size_t r2;
+};
+
+EnglishRegions FindEnglishRegions(const std::string& w) {
+  size_t r1 = FindR(w, 0);
+  // Both boundaries are fixed before any suffix removal. The prefix adjustment
+  // applies only to R1, so it must not change where the R2 scan starts.
+  const size_t r2 = FindR(w, r1);
+  if (w.starts_with("gener") || w.starts_with("arsen")) {
+    r1 = std::max<size_t>(r1, 5);
+  } else if (w.starts_with("commun")) {
+    r1 = std::max<size_t>(r1, 6);
   }
+  return {r1, r2};
+}
+
+struct SuffixRule {
+  std::string_view suffix;
+  std::string_view replacement = "";
+};
+
+// The first match wins. The returned rule belongs to a static table, never to
+// the word, which the caller may then resize.
+const SuffixRule* MatchSuffix(std::string_view text, std::span<const SuffixRule> rules) {
+  if (text.empty()) return nullptr;
+  for (const auto& rule : rules) {
+    if (text.back() == rule.suffix.back() && text.ends_with(rule.suffix)) return &rule;
+  }
+  return nullptr;
+}
+
+void ReplaceSuffix(std::string& w, const SuffixRule& rule) {
+  w.replace(w.size() - rule.suffix.size(), rule.suffix.size(), rule.replacement);
+}
+
+// Steps 1b and 2 choose a suffix in the whole word first. A match outside R1
+// prevents fallback to a shorter suffix even though the word stays unchanged.
+bool ApplyFirstMatchInR1(std::string& w, size_t r1, std::span<const SuffixRule> rules) {
+  const auto* rule = MatchSuffix(w, rules);
+  if (!rule) return false;
+  if (w.size() - rule->suffix.size() >= r1) ReplaceSuffix(w, *rule);
   return true;
 }
 
-static const char* kExceptions[][2] = {
-    {"skis", "ski"},       {"skies", "sky"},     {"dying", "die"},
-    {"lying", "lie"},      {"tying", "tie"},      {"idly", "idl"},
-    {"gently", "gentl"},   {"ugly", "ugli"},      {"early", "earli"},
-    {"only", "onli"},      {"singly", "singl"},
-};
+// Step 0 and step 1a: remove a possessive before processing plurals.
+void StripPossessiveAndPlural(std::string& w) {
+  if (w.ends_with("'s'")) {
+    w.resize(w.size() - 3);
+  } else if (w.ends_with("'s")) {
+    w.resize(w.size() - 2);
+  } else if (w.ends_with('\'')) {
+    w.pop_back();
+  }
 
-static const char* kExceptions2[] = {
-    "inning", "outing", "canning", "herring", "earring",
-    "proceed", "exceed", "succeed",
-};
+  if (w.ends_with("sses")) {
+    w.resize(w.size() - 2);
+  } else if (w.ends_with("ied") || w.ends_with("ies")) {
+    w.resize(w.size() - (w.size() > 4 ? 2 : 1));
+  } else if (w.size() > 2 && w.back() == 's' && !w.ends_with("us") && !w.ends_with("ss") &&
+             ContainsVowel(w, 0, w.size() - 2)) {
+    w.pop_back();
+  }
+}
 
-static const char* kInvariant[] = {
-    "sky",    "news",   "howe",   "atlas",  "cosmos", "bias",
-    "andes",
-};
+// Step 1b: only a vowel-bearing stem stripped of ed/ing (with optional ly)
+// receives the extra short-word or doubled-consonant adjustment.
+void StripVerbEnding(std::string& w, size_t r1) {
+  static constexpr SuffixRule kEed[] = {{"eedly", "ee"}, {"eed", "ee"}};
+  if (ApplyFirstMatchInR1(w, r1, kEed)) return;
+
+  static constexpr SuffixRule kEndings[] = {{"ingly"}, {"edly"}, {"ing"}, {"ed"}};
+  const auto* rule = MatchSuffix(w, kEndings);
+  if (!rule) return;
+  const size_t base = w.size() - rule->suffix.size();
+  if (!ContainsVowel(w, 0, base)) return;
+  w.resize(base);
+  if (w.ends_with("at") || w.ends_with("bl") || w.ends_with("iz")) {
+    w += 'e';
+  } else if (EndsWithDouble(w)) {
+    w.pop_back();
+  } else if (IsShortWord(w, r1)) {
+    w += 'e';
+  }
+}
+
+// Step 2 preserves the existing index's suffix choices: ogi has no extra
+// preceding-letter test, and fulli falls through to the restricted li rule.
+void RewriteDerivationalSuffix(std::string& w, size_t r1) {
+  static constexpr SuffixRule kRules[] = {
+      {"ational", "ate"}, {"tional", "tion"}, {"enci", "ence"},   {"anci", "ance"}, {"izer", "ize"},
+      {"ogi", "og"},      {"bli", "ble"},     {"alli", "al"},     {"entli", "ent"}, {"eli", "e"},
+      {"ousli", "ous"},   {"ization", "ize"}, {"ation", "ate"},   {"ator", "ate"},  {"alism", "al"},
+      {"iveness", "ive"}, {"fulness", "ful"}, {"ousness", "ous"}, {"aliti", "al"},  {"iviti", "ive"},
+      {"biliti", "ble"},
+  };
+  if (ApplyFirstMatchInR1(w, r1, kRules)) return;
+  constexpr std::string_view kValidLiEndings = "cdeghkmnrt";
+  if (w.size() >= 3 && w.ends_with("li") && w.size() - 2 >= r1 &&
+      kValidLiEndings.find(w[w.size() - 3]) != std::string_view::npos) {
+    w.resize(w.size() - 2);
+  }
+}
+
+// Steps 3 and 4 search within the region, so a shorter overlapping suffix
+// can still match when a longer one falls outside it (e.g. ement, ment, ent).
+void StripRegionalSuffixes(std::string& w, EnglishRegions regions) {
+  static constexpr SuffixRule kStep3[] = {
+      {"ational", "ate"}, {"tional", "tion"}, {"alize", "al"}, {"icate", "ic"},
+      {"iciti", "ic"},    {"ical", "ic"},     {"ful"},         {"ness"},
+  };
+  if (w.size() > regions.r1) {
+    if (const auto* rule = MatchSuffix(std::string_view(w).substr(regions.r1), kStep3)) {
+      ReplaceSuffix(w, *rule);
+    } else if (w.ends_with("ative") && w.size() - 5 >= regions.r2) {
+      w.resize(w.size() - 5);
+    }
+  }
+
+  static constexpr SuffixRule kStep4[] = {
+      {"al"},   {"ance"}, {"ence"}, {"er"},  {"ic"},  {"able"}, {"ible"}, {"ant"}, {"ement"},
+      {"ment"}, {"ent"},  {"ism"},  {"ate"}, {"iti"}, {"ous"},  {"ive"},  {"ize"},
+  };
+  if (w.size() <= regions.r2) return;
+  const auto tail = std::string_view(w).substr(regions.r2);
+  if (const auto* rule = MatchSuffix(tail, kStep4)) {
+    ReplaceSuffix(w, *rule);
+  } else if (tail.ends_with("ion") && w.size() >= 4) {
+    const char prev = w[w.size() - 4];
+    if (prev == 's' || prev == 't') w.resize(w.size() - 3);
+  }
+}
+
+// Step 5: only e is eligible. The index's double-consonant set excludes l.
+void StripFinalE(std::string& w, EnglishRegions regions) {
+  if (!w.ends_with('e')) return;
+  const size_t start = w.size() - 1;
+  if (start >= regions.r2 || (start >= regions.r1 && !IsShortSyllable(w, w.size() - 3))) w.pop_back();
+}
+
+}  // namespace
 
 std::string StemEnglish(const std::string& word) {
   if (word.size() <= 2) return word;
+  for (const auto& [from, to] : kExceptions) {
+    if (word == from) return std::string(to);
+  }
+  for (const auto& invariant : kInvariant) {
+    if (word == invariant) return word;
+  }
 
   std::string w = word;
-
-  for (auto& [from, to] : kExceptions) {
-    if (w == from) return to;
-  }
-  for (auto& inv : kInvariant) {
-    if (w == inv) return w;
+  if (w.front() == '\'') w.erase(0, 1);
+  for (size_t i = 0; i < w.size(); ++i) {
+    if (w[i] == 'y' && (i == 0 || IsVowel(w[i - 1]))) w[i] = 'Y';
   }
 
-  // Normalize initial apostrophes
-  if (w[0] == '\'') w = w.substr(1);
-  if (w.empty()) return word;
-
-  // Set initial Y after vowel to uppercase Y
-  if (w[0] == 'y') w[0] = 'Y';
-  for (size_t i = 1; i < w.size(); i++) {
-    if (w[i] == 'y' && IsVowel(w[i - 1])) w[i] = 'Y';
+  const auto regions = FindEnglishRegions(w);
+  StripPossessiveAndPlural(w);
+  if (w.empty()) return w;
+  for (const auto& exception : kExceptions2) {
+    if (w == exception) return w;
   }
 
-  size_t r1 = FindR(w, 0);
-  size_t r2 = FindR(w, r1);
-
-  // Adjust R1 for special prefixes
-  if (w.compare(0, 5, "gener") == 0 || w.compare(0, 5, "arsen") == 0) {
-    if (r1 < 5) r1 = 5;
-  } else if (w.compare(0, 6, "commun") == 0) {
-    if (r1 < 6) r1 = 6;
-  }
-
-  // Step 0
-  if (EndsWith(w, "'s'")) {
-    w.resize(w.size() - 3);
-  } else if (EndsWith(w, "'s")) {
-    w.resize(w.size() - 2);
-  } else if (w.back() == '\'') {
-    w.pop_back();
-  }
-
-  // Step 1a
-  if (EndsWith(w, "sses")) {
-    w.resize(w.size() - 2);
-  } else if (EndsWith(w, "ied") || EndsWith(w, "ies")) {
-    w.resize(w.size() - (w.size() > 4 ? 2 : 1));
-  } else if (EndsWith(w, "us") || EndsWith(w, "ss")) {
-    // do nothing
-  } else if (w.back() == 's' && w.size() > 2) {
-    bool has_vowel = false;
-    for (size_t i = 0; i + 2 < w.size(); i++) {
-      if (IsVowelY(w, i)) { has_vowel = true; break; }
-    }
-    if (has_vowel) w.pop_back();
-  }
-
-  // Post step-1a exceptions
-  for (auto& exc : kExceptions2) {
-    if (w == exc) return w;
-  }
-
-  // Step 1b
-  bool step1b_extra = false;
-  if (EndsWith(w, "eedly")) {
-    if (w.size() - 5 >= r1) {
-      w.resize(w.size() - 3);
-    }
-  } else if (EndsWith(w, "eed")) {
-    if (w.size() - 3 >= r1) {
-      w.resize(w.size() - 1);
-    }
-  } else {
-    bool found = false;
-    std::string base;
-    if (EndsWith(w, "ingly")) {
-      base = w.substr(0, w.size() - 5);
-      found = true;
-    } else if (EndsWith(w, "edly")) {
-      base = w.substr(0, w.size() - 4);
-      found = true;
-    } else if (EndsWith(w, "ing")) {
-      base = w.substr(0, w.size() - 3);
-      found = true;
-    } else if (EndsWith(w, "ed")) {
-      base = w.substr(0, w.size() - 2);
-      found = true;
-    }
-    if (found && ContainsVowel(base, 0, base.size())) {
-      w = base;
-      step1b_extra = true;
-    }
-  }
-
-  if (step1b_extra) {
-    if (EndsWith(w, "at") || EndsWith(w, "bl") || EndsWith(w, "iz")) {
-      w += 'e';
-    } else if (EndsWithDouble(w)) {
-      w.pop_back();
-    } else if (IsShortWord(w, r1)) {
-      w += 'e';
-    }
-  }
-
+  StripVerbEnding(w, regions.r1);
   // Step 1c
-  if (w.size() > 2 && (w.back() == 'y' || w.back() == 'Y') &&
-      !IsVowel(w[w.size() - 2])) {
-    w.back() = 'i';
-  }
-
-  // Step 2
-  if (w.size() >= 2) {
-    switch (w[w.size() - 2]) {
-      case 'a':
-        ReplaceSuffix(w, "ational", "ate", r1) || ReplaceSuffix(w, "tional", "tion", r1);
-        break;
-      case 'c':
-        ReplaceSuffix(w, "enci", "ence", r1) || ReplaceSuffix(w, "anci", "ance", r1);
-        break;
-      case 'e':
-        ReplaceSuffix(w, "izer", "ize", r1);
-        break;
-      case 'g':
-        ReplaceSuffix(w, "ogi", "og", r1) &&
-            (w.size() >= 2 && w[w.size() - 2] == 'l'); // only if preceded by l
-        if (EndsWith(w, "ogi") && w.size() >= 4 && w[w.size() - 4] == 'l') {
-          // already handled or not applicable
-        }
-        break;
-      case 'l':
-        if (!(ReplaceSuffix(w, "bli", "ble", r1) || ReplaceSuffix(w, "alli", "al", r1) ||
-              ReplaceSuffix(w, "entli", "ent", r1) || ReplaceSuffix(w, "eli", "e", r1) ||
-              ReplaceSuffix(w, "ousli", "ous", r1))) {
-          if (EndsWith(w, "li") && w.size() >= 3 && w.size() - 2 >= r1) {
-            char prev = w[w.size() - 3];
-            if (prev == 'c' || prev == 'd' || prev == 'e' || prev == 'g' ||
-                prev == 'h' || prev == 'k' || prev == 'm' || prev == 'n' ||
-                prev == 'r' || prev == 't') {
-              w.resize(w.size() - 2);
-            }
-          }
-        }
-        break;
-      case 'o':
-        ReplaceSuffix(w, "ization", "ize", r1) || ReplaceSuffix(w, "ation", "ate", r1) ||
-            ReplaceSuffix(w, "ator", "ate", r1);
-        break;
-      case 's':
-        ReplaceSuffix(w, "alism", "al", r1) || ReplaceSuffix(w, "iveness", "ive", r1) ||
-            ReplaceSuffix(w, "fulness", "ful", r1) || ReplaceSuffix(w, "ousness", "ous", r1);
-        break;
-      case 't':
-        ReplaceSuffix(w, "aliti", "al", r1) || ReplaceSuffix(w, "iviti", "ive", r1) ||
-            ReplaceSuffix(w, "biliti", "ble", r1);
-        break;
-      case 'u':
-        ReplaceSuffix(w, "fulli", "ful", r1);
-        break;
-    }
-  }
-
-  // Step 3
-  if (EndsWith(w, "ational") && w.size() - 7 >= r1) {
-    w.resize(w.size() - 7);
-    w += "ate";
-  } else if (ReplaceSuffix(w, "tional", "tion", r1)) {
-  } else if (ReplaceSuffix(w, "alize", "al", r1)) {
-  } else if (ReplaceSuffix(w, "icate", "ic", r1) ||
-             ReplaceSuffix(w, "iciti", "ic", r1)) {
-  } else if (EndsWith(w, "ical") && w.size() - 4 >= r1) {
-    w.resize(w.size() - 2);
-  } else if (EndsWith(w, "ful") && w.size() - 3 >= r1) {
-    w.resize(w.size() - 3);
-  } else if (EndsWith(w, "ness") && w.size() - 4 >= r1) {
-    w.resize(w.size() - 4);
-  } else if (EndsWith(w, "ative") && w.size() - 5 >= r2) {
-    w.resize(w.size() - 5);
-  }
-
-  // Step 4
-  if (w.size() >= 2) {
-    auto Try4 = [&](const std::string& suf) -> bool {
-      if (!EndsWith(w, suf)) return false;
-      if (w.size() - suf.size() >= r2) {
-        w.resize(w.size() - suf.size());
-        return true;
-      }
-      return false;
-    };
-    Try4("al") || Try4("ance") || Try4("ence") || Try4("er") || Try4("ic") ||
-        Try4("able") || Try4("ible") || Try4("ant") || Try4("ement") ||
-        Try4("ment") || Try4("ent") || Try4("ism") || Try4("ate") ||
-        Try4("iti") || Try4("ous") || Try4("ive") || Try4("ize") ||
-        (EndsWith(w, "ion") && w.size() - 3 >= r2 && w.size() >= 4 &&
-         (w[w.size() - 4] == 's' || w[w.size() - 4] == 't') &&
-         (w.resize(w.size() - 3), true));
-  }
-
-  // Step 5
-  if (w.back() == 'e') {
-    if (w.size() - 1 >= r2) {
-      w.pop_back();
-    } else if (w.size() - 1 >= r1 && !IsShortSyllable(w, w.size() - 3)) {
-      w.pop_back();
-    }
-  } else if (w.back() == 'l' && EndsWithDouble(w) && w.size() - 1 >= r2) {
-    w.pop_back();
-  }
-
-  // Restore Y → y
-  for (auto& c : w) {
-    if (c == 'Y') c = 'y';
-  }
-
+  if (w.size() > 2 && (w.back() == 'y' || w.back() == 'Y') && !IsVowel(w[w.size() - 2])) w.back() = 'i';
+  RewriteDerivationalSuffix(w, regions.r1);
+  StripRegionalSuffixes(w, regions);
+  StripFinalE(w, regions);
+  std::replace(w.begin(), w.end(), 'Y', 'y');
   return w;
 }
 

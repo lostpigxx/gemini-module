@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include "stemmer.h"
 #include "text_index.h"
 
 #include <algorithm>
@@ -489,6 +490,47 @@ TEST(TextIndexPhase75Test, HighCardinalityTermIdSlotReuse) {
   EXPECT_EQ(idx.NumTerms(), 0u);
   EXPECT_EQ(idx.StemMapSize(), 0u);
   EXPECT_EQ(idx.PhoneticMapSize(), 0u);
+}
+
+TEST(EnglishStemmerTest, PossessivesCanConsumeTheWholeWord) {
+  EXPECT_EQ(StemEnglish("''s"), "");
+  EXPECT_EQ(StemEnglish("''s'"), "");
+  EXPECT_EQ(StemEnglish("'s'"), "s");
+  EXPECT_EQ(StemEnglish("'a"), "'a");
+}
+
+TEST(EnglishStemmerTest, ExceptionsAndInflectionOrder) {
+  constexpr const char* cases[][2] = {
+      {"skies", "sky"},      {"'skies", "ski"},       {"dying", "die"},     {"'dying", "dy"},    {"news", "news"},
+      {"innings", "inning"}, {"proceeds", "proceed"}, {"gently", "gentl"},  {"ties", "tie"},     {"cries", "cri"},
+      {"gas", "gas"},        {"cats", "cat"},         {"agreedly", "agre"}, {"feed", "feed"},    {"bled", "bled"},
+      {"hopping", "hop"},    {"hoping", "hope"},      {"flying", "fli"},    {"playing", "play"}, {"yelling", "yell"},
+  };
+  for (const auto& [word, stem] : cases) EXPECT_EQ(StemEnglish(word), stem) << word;
+}
+
+TEST(EnglishStemmerTest, RegionBoundariesAndSuffixPrecedence) {
+  constexpr const char* cases[][2] = {
+      // The special R1 prefixes do not change the original R2.
+      {"generous", "gener"},
+      {"arsenal", "arsen"},
+      {"communism", "commun"},
+      // Step 2 accepts a suffix before testing R1. Step 4 finds the first suffix inside R2.
+      {"mentli", "mentli"},
+      {"quickly", "quick"},
+      {"fully", "fulli"},
+      {"abement", "abem"},
+      {"relational", "relat"},
+      {"triplicate", "triplic"},
+      {"abacative", "abac"},
+      {"analogi", "analog"},
+      {"demagogi", "demagog"},
+      {"abaction", "abact"},
+      {"abacxion", "abacxion"},
+      {"controll", "controll"},
+      {"agile", "agil"},
+  };
+  for (const auto& [word, stem] : cases) EXPECT_EQ(StemWord(word, "English"), stem) << word;
 }
 
 TEST(TextIndexLeakTest, RemoveCleansStemAndPhoneticMaps) {
