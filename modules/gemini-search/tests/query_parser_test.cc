@@ -362,8 +362,8 @@ class QueryEvalTest : public ::testing::Test {
     EXPECT_EQ(Eval(query, options, expected_error), expected);
   }
 
-  void AddTextFields() {
-    AddField("title", FieldType::kText);
+  void AddTextFields(double title_weight = 1.0) {
+    AddField("title", FieldType::kText).weight = title_weight;
     AddField("body", FieldType::kText);
     auto& title = text_indices.GetOrCreate("title");
     title.Add("d3", "blue red");
@@ -372,6 +372,161 @@ class QueryEvalTest : public ::testing::Test {
     text_indices.GetOrCreate("body").Add("d1", "blue");
   }
 };
+
+class ScoredQueryTest : public QueryEvalTest {
+ protected:
+  void SetUp() override {
+    QueryEvalTest::SetUp();
+    AddTextFields(3.0);
+    text_indices.GetOrCreate("body").Add("d2", "blue red red");
+  }
+
+  std::vector<ScoredResult> Scores(const std::string& query, const QueryOptions& options = {},
+                                   const std::string& expected_error = "") {
+    SCOPED_TRACE(query);
+    ParsedQuery parsed;
+    std::string error;
+    if (!ParseQuery(query, parsed, error, options)) {
+      ADD_FAILURE() << error;
+      return {};
+    }
+    auto hits =
+        EvaluateQueryScored(parsed.root, spec, doc_store, tag_indices, numeric_indices, text_indices, geo_indices,
+                            error, options, nullptr, nullptr, nullptr, synonyms.Size() ? &synonyms : nullptr);
+    EXPECT_EQ(error, expected_error);
+    return hits;
+  }
+
+  static void ExpectScores(const std::vector<ScoredResult>& actual, const std::vector<ScoredResult>& expected) {
+    ASSERT_EQ(actual.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+      EXPECT_EQ(actual[i].doc_id, expected[i].doc_id);
+      EXPECT_NEAR(actual[i].score, expected[i].score, 1e-10) << expected[i].doc_id;
+    }
+  }
+};
+
+TEST_F(ScoredQueryTest, FieldWeightsAndPhraseScope) {
+  auto title = Scores("@title:blue");
+  auto body = Scores("@body:blue");
+  ASSERT_EQ(title.size(), 2u);
+  ASSERT_EQ(body.size(), 2u);
+  QueryOptions options;
+  for (auto scorer : {ScorerType::kBm25, ScorerType::kTfIdf, ScorerType::kTfIdfDocNorm}) {
+    options.scorer = scorer;
+    ExpectScores(Scores("blue", options), {body[0], {"d2", title[0].score + body[1].score}, title[1]});
+  }
+  options.scorer = ScorerType::kDismax;
+  ExpectScores(Scores("blue", options), {body[0], {"d2", std::max(title[0].score, body[1].score)}, title[1]});
+  options.scorer = ScorerType::kDocScore;
+  ExpectScores(Scores("blue", options), {{"d1", 1}, {"d2", 2}, {"d3", 1}});
+
+  // Explicit phrases return the raw phrase score, even for DOCSCORE.
+  auto raw = text_indices.Get("title")->PhraseSearch({"red", "blue"}, 0, true);
+  ASSERT_EQ(raw.size(), 1u);
+  ExpectScores(Scores(R"(@title:"red blue")", options), {{"d2", raw.front().score}});
+  ExpectScores(Scores(R"("red blue")"), {{"d2", 3 * raw.front().score}});
+}
+
+TEST_F(ScoredQueryTest, CandidateAndMatchesRecursiveScoresWithGlobalStats) {
+  std::unordered_map<std::string, GlobalBm25Stats> stats{{"title", {100, 4, {{"red", 10}, {"blue", 70}}}},
+                                                         {"body", {200, 3, {{"red", 60}, {"blue", 8}}}}};
+  QueryOptions opts;
+  auto local = Scores("@title:red");
+  opts.global_bm25_stats = &stats;
+  auto global = Scores("@title:red", opts);
+  ASSERT_EQ(global.size(), 3u);
+  ASSERT_EQ(local.size(), global.size());
+  EXPECT_NE(global.front().score, local.front().score);
+  for (auto scorer : {ScorerType::kBm25, ScorerType::kDismax}) {
+    opts.scorer = scorer;
+    for (auto query :
+         {"red blue", "red blue @status:{active} @price:[50 100]",
+          "@title:red @body:blue @price:[(49 200] @price:[0 (101]", "red @status:{active} @category:{hat}"}) {
+      SCOPED_TRACE(query);
+      auto fast = Scores(query, opts);
+      ASSERT_FALSE(fast.empty());
+      // A nonempty synonym dictionary forces recursive scoring without expanding these terms.
+      synonyms.Update("unrelated", {"bronze", "copper"});
+      ExpectScores(fast, Scores(query, opts));
+      synonyms.Clear();
+    }
+  }
+}
+
+TEST_F(ScoredQueryTest, TagBatchAndPerTermScoresAtMaskBoundary) {
+  QueryOptions opts;
+  opts.scorer = ScorerType::kDismax;
+  auto red = Scores("red", opts);
+  auto blue = Scores("blue", opts);
+  ASSERT_EQ(red.size(), 3u);
+  ASSERT_EQ(blue.size(), 3u);
+  for (int n : {63, 64, 65}) {
+    std::string prefix = "@status:{active} @price:[50 100]";
+    for (int i = 1; i < n; ++i) prefix += " red";
+    ExpectScores(Scores(prefix + " blue", opts), {{"d1", 2 + (n - 1) * red[0].score + blue[0].score},
+                                                  {"d2", 2 + (n - 1) * red[1].score + blue[1].score}});
+    EXPECT_TRUE(Scores(prefix + " cyan", opts).empty());
+  }
+}
+
+TEST_F(ScoredQueryTest, ProximityAndExpansionKeepDistinctScoreRules) {
+  QueryOptions opts;
+  opts.infields = {"title"};
+  auto red = Scores("red", opts);
+  auto blue = Scores("blue", opts);
+  ASSERT_EQ(red.size(), 3u);
+  ASSERT_EQ(blue.size(), 2u);
+  opts.has_slop = true;
+  opts.inorder = true;
+  ExpectScores(Scores("red blue", opts), {{"d2", red[1].score + blue[0].score}});
+  synonyms.Update("color", {"red", "blue"});
+  ExpectScores(Scores("red", opts),
+               {red[0], {"d2", std::max(red[1].score, blue[0].score)}, {"d3", std::max(red[2].score, blue[1].score)}});
+  opts.stem = false;
+  ExpectScores(Scores("red", opts), red);
+}
+
+TEST_F(ScoredQueryTest, SynonymAndPhoneticHitsCompeteBeforeFieldWeight) {
+  auto& field = AddField("name", FieldType::kText);
+  field.phonetic = "dm:en";
+  field.weight = 2.5;
+  auto& names = text_indices.GetOrCreate("name");
+  names.Add("d1", "john jon jack", true);
+  names.Add("d2", "jon", true);
+  names.Add("d3", "jack", true);
+  synonyms.Update("names", {"john", "jack"});
+  auto john = names.Search({"john"});
+  auto jack = names.Search({"jack"});
+  auto phonetic = names.PhoneticSearch("john");
+  ASSERT_EQ(phonetic.size(), 2u);
+  std::unordered_map<std::string, double> best;
+  for (const auto* hits : {&john, &jack, &phonetic}) {
+    for (const auto& hit : *hits) best[hit.doc_id] = std::max(best[hit.doc_id], hit.score);
+  }
+  ASSERT_EQ(best.size(), 3u);
+  ExpectScores(Scores("@name:john"),
+               {{"d1", 2.5 * best.at("d1")}, {"d2", 2.5 * best.at("d2")}, {"d3", 2.5 * best.at("d3")}});
+}
+
+TEST_F(ScoredQueryTest, BooleanFiltersOptionalAndExpiry) {
+  doc_store.SetExpireAtMs("d3", 1);
+  ExpectScores(Scores("@category:{shoes} | @status:{active}"), {{"d1", 2}, {"d2", 1}, {"d4", 1}});
+  ExpectScores(Scores("-@category:{hat}"), {{"d1", 1}, {"d4", 1}});
+  ExpectScores(Scores("~@category:{hat}"), {{"d1", 0}, {"d2", 1}, {"d4", 0}});
+  ExpectScores(Scores("red @status:{inactive}"), {});
+}
+
+TEST_F(ScoredQueryTest, FilterShortCircuitAndErrors) {
+  EXPECT_TRUE(Scores("@price:red", {}, "ERR field is not a TEXT field").empty());
+  EXPECT_TRUE(Scores("red @category:[0 1] @price:{x}", {}, "ERR field is not a TAG field").empty());
+  EXPECT_TRUE(Scores("red @status:{none} @unknown:[0 1]", {}, "ERR query field not in schema").empty());
+  // Scoped text bypasses the TAG batch. The empty TAG stops evaluation before the invalid range.
+  EXPECT_TRUE(Scores("@title:red @status:{none} @unknown:[0 1]").empty());
+  QueryOptions expired;
+  expired.deadline_ms = 1;
+  EXPECT_TRUE(Scores("red blue", expired, "ERR query timeout").empty());
+}
 
 TEST_F(QueryEvalTest, MatchAll) {
   auto r = Eval("*");

@@ -6,6 +6,10 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Search scoring (Phase 93)
+
+- Separate text scoring, boolean evaluation and candidate selection for scored queries. Share field selection and filter execution with unscored queries while preserving field weights, global BM25 statistics and per-term DISMAX scores.
+
 ### Search query evaluation (Phase 92)
 
 - Separate boolean evaluation, field lookups and AND planning. Share candidate matching and rare-term selection with paged queries while preserving expiry checks, filter order and range distance aliases.
