@@ -106,10 +106,15 @@ if {[catch {
   redis_command $mfd RL.RULE.SET rl:quota more CONCURRENCY LIMIT 2 NOW 0
   # Exercise both rule storage and canonical replication beyond their inline capacity.
   set rules {}
-  for {set i 1} {$i <= 6} {incr i} {
+  for {set i 1} {$i <= 9} {incr i} {
     lappend rules RULE b$i TOKEN_BUCKET CAPACITY 100 REFILL $i PERIOD 500 MAX_DEBT $i
   }
   redis_command $mfd RL.CREATE rl:many {*}$rules
+  # Exceed the eight inline cost slots, split the costs at LEASE and NOW, and
+  # use the primary's default TTL despite the replica's local setting.
+  set many [redis_command $mfd RL.ACQUIRE rl:many COST b1 1 b2 2 b3 3 b4 4 LEASE "id\x00many" \
+    COST b5 5 b6 6 NOW 100 COST b7 7 b8 8 b9 9 NOW 0]
+  assert_eq [dict get $many allowed] 1 "nine costs admitted"
   foreach id {first second} {
     redis_command $mfd RL.ACQUIRE rl:quota LEASE $id TTL 60000 NOW 1000 COST conc 1
   }
@@ -172,7 +177,7 @@ if {[catch {
     "Replica replays RL.RULE.SET and RL.ACQUIRE above local quotas"
 
   assert_eq [redis_command $rfd DEBUG DIGEST-VALUE rl:many] [redis_command $mfd DEBUG DIGEST-VALUE rl:many] \
-    "Replica received all six token buckets"
+    "Replica received all nine token buckets, costs and the lease"
   foreach key {rl:rates rl:wall rl:credit} {
     assert_eq [redis_command $rfd DEBUG DIGEST-VALUE $key] [redis_command $mfd DEBUG DIGEST-VALUE $key] \
       "replicated rate change uses primary timestamp for $key"

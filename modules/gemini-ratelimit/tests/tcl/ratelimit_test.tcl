@@ -248,6 +248,59 @@ if {[catch {
   assert_eq [redis_command $fd DEBUG DIGEST-VALUE rl:spec_set] $before "failed RULE.SET preserves state"
   redis_command $fd DEL rl:spec_create rl:spec_set
 
+  # NOW ends a list only at a rule boundary. COST inside the list is a name.
+  redis_command $fd RL.CREATE rl:costs RULE b TOKEN_BUCKET CAPACITY 10 REFILL 1 PERIOD 1000 \
+    RULE g GCRA LIMIT 5 PERIOD 1000 RULE c CONCURRENCY LIMIT 1
+  set before [redis_command $fd DEBUG DIGEST-VALUE rl:costs]
+  foreach command {RL.ACQUIRE RL.PEEK} {
+    foreach {args expected} {
+      {COST b}                         {ERR COST expects <rule> <cost> pairs}
+      {COST b NOW 1}                   {ERR invalid COST value}
+      {COST b -1 NOW bad}              {ERR invalid COST value}
+      {COST b 9223372036854775808}     {ERR invalid COST value}
+      {COST b 1 NOW bad}               {ERR invalid NOW timestamp}
+      {COST NOW}                       {ERR invalid NOW timestamp}
+      {COST b 1 NOW 0 g 1}             {ERR syntax error}
+      {COST b 1 COST}                  {ERR COST expects <rule> <cost> pairs}
+      {COST b 1 COST 2}                {RLRULENOTFOUND rule not found}
+      {COST b 2 NOW 1 COST b 0}        {ERR duplicate ratelimit rule name}
+    } {
+      assert_err [list redis_command $fd $command rl:costs NOW 0 {*}$args] $expected "$command $args"
+    }
+  }
+  # LEASE is a separator only for ACQUIRE. In PEEK a name is looked up after parsing its cost.
+  foreach {args expected} {
+    {LEASE id COST b 1}                {ERR syntax error}
+    {COST b 1 LEASE}                   {ERR COST expects <rule> <cost> pairs}
+    {COST b 1 LEASE id}                {ERR invalid COST value}
+    {COST b 1 lease 3}                 {RLRULENOTFOUND rule not found}
+  } {
+    assert_err [list redis_command $fd RL.PEEK rl:costs {*}$args] $expected "PEEK $args"
+  }
+  foreach {args expected} {
+    {COST NOW 1}                       {ERR COST <rule> <cost> is required}
+    {COST lease 3}                     {ERR COST <rule> <cost> is required}
+    {COST b 1 LEASE}                   {ERR invalid or duplicate LEASE id}
+    {COST b 1 LEASE id TTL}            {ERR invalid LEASE TTL}
+    {LEASE id TTL 0 COST b 1}          {ERR invalid LEASE TTL}
+    {LEASE id NOW 0 TTL 1 COST b 1}    {ERR syntax error}
+    {COST b 1 LEASE id LEASE other}    {ERR invalid or duplicate LEASE id}
+  } {
+    assert_err [list redis_command $fd RL.ACQUIRE rl:costs {*}$args] $expected "ACQUIRE $args"
+  }
+  set all [redis_command $fd RL.PEEK rl:costs COST NOW 0]
+  assert_eq [dict size [dict get $all rules]] 3 "empty PEEK costs default to all rules"
+  set args {COST b 2 now 90 COST g 1 c 0 NOW 0}
+  set peek [redis_command $fd RL.PEEK rl:costs {*}$args]
+  assert_eq [redis_command $fd DEBUG DIGEST-VALUE rl:costs] $before "errors and PEEK leave state unchanged"
+  assert_eq [redis_command $fd RL.ACQUIRE rl:costs {*}$args] $peek "same prediction and committed balances"
+  set leased [redis_command $fd RL.ACQUIRE rl:costs COST c 1 lease "x\x00y" ttl 17 NOW 90 now 0 COST b 1]
+  assert_eq [dict get $leased lease_id] "x\x00y" "binary lease after COST"
+  foreach {time allowed} {16 0 17 1} {
+    assert_eq [dict get [redis_command $fd RL.PEEK rl:costs COST c 1 NOW $time] allowed] $allowed "expiry at $time"
+  }
+  redis_command $fd DEL rl:costs
+
   # Issue #105. Validate metadata and queue-time arity checks for all commands.
   foreach {name arity} {
     CREATE -7 RULE.SET -6 RULE.DEL 3 RESET -2 ACQUIRE -5 SETTLE -3

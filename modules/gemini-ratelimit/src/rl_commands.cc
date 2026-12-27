@@ -11,6 +11,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -614,62 +615,80 @@ void ReplicateAcquire(ValkeyModuleCtx* ctx, ValkeyModuleString* key, ValkeyModul
   }
 }
 
+struct CostOptions {
+  int64_t now_ms = ValkeyModule_Milliseconds();
+  InlineVec<RuleCostView, 8> costs;
+};
+
+// Only ACQUIRE accepts leases and needs the original rule arguments for
+// replication. All string views and argument pointers borrow command argv.
+struct AcquireOptions : CostOptions {
+  std::string_view lease_id;
+  ValkeyModuleString* lease_id_arg = nullptr;
+  int64_t lease_ttl_ms = 0;
+  InlineVec<ValkeyModuleString*, 8> rule_args;
+};
+
+const char* ParseAcquireLease(ValkeyModuleString** argv, int argc, int& pos, AcquireOptions& acquire) {
+  if (acquire.lease_id_arg || pos + 1 >= argc) return "ERR invalid or duplicate LEASE id";
+  acquire.lease_id_arg = argv[pos + 1];
+  acquire.lease_id = ArgView(acquire.lease_id_arg);
+  if (acquire.lease_id.empty()) return "ERR invalid or duplicate LEASE id";
+  pos += 2;
+  if (pos < argc && EqIgnoreCase(ArgView(argv[pos]), "TTL")) {
+    if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &acquire.lease_ttl_ms) || acquire.lease_ttl_ms <= 0) {
+      return "ERR invalid LEASE TTL";
+    }
+    pos += 2;
+  }
+  return nullptr;
+}
+
+// A list ends at NOW or, for ACQUIRE only, LEASE. Inside a list even COST
+// occupies a rule-name slot. The caller discards the request on failure.
+template <typename Options>
+const char* ParseCostOptions(ValkeyModuleString** argv, int argc, Options& out) {
+  constexpr bool kAcquire = std::is_same_v<Options, AcquireOptions>;
+  bool in_costs = false;
+  int pos = 2;
+  while (pos < argc) {
+    const auto token = ArgView(argv[pos]);
+    if constexpr (kAcquire) {
+      if (EqIgnoreCase(token, "LEASE")) {
+        if (const char* err = ParseAcquireLease(argv, argc, pos, out)) return err;
+        in_costs = false;
+        continue;
+      }
+    }
+    if (EqIgnoreCase(token, "NOW")) {
+      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &out.now_ms)) return "ERR invalid NOW timestamp";
+      pos += 2;
+      in_costs = false;
+    } else if (in_costs) {
+      if (pos + 1 >= argc) return "ERR COST expects <rule> <cost> pairs";
+      int64_t value = 0;
+      if (!ParseI64(argv[pos + 1], &value) || value < 0) return "ERR invalid COST value";
+      out.costs.emplace_back(RuleCostView{token, value});
+      if constexpr (kAcquire) out.rule_args.push_back(argv[pos]);
+      pos += 2;
+    } else if (EqIgnoreCase(token, "COST")) {
+      in_costs = true;
+      ++pos;
+    } else {
+      return "ERR syntax error";
+    }
+  }
+  return nullptr;
+}
+
 // RL.ACQUIRE key [LEASE <id> [TTL <ms>]] [NOW <ms>] COST <rule1> <n1> [<rule2> <n2> ...]
 int CmdAcquire(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc < 5) return ValkeyModule_WrongArity(ctx);
 
-  std::string_view lease_id;
-  ValkeyModuleString* lease_id_arg = nullptr;
-  int64_t lease_ttl_ms = 0;
-  int64_t now_ms = ValkeyModule_Milliseconds();
-  InlineVec<RuleCostView, 8> costs;
-  InlineVec<ValkeyModuleString*, 8> rule_args;
-
-  int pos = 2;
-  bool seen_cost = false;
-  while (pos < argc) {
-    std::string_view kw = ArgView(argv[pos]);
-    if (EqIgnoreCase(kw, "LEASE")) {
-      if (!lease_id.empty() || pos + 1 >= argc || ArgView(argv[pos + 1]).empty()) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid or duplicate LEASE id");
-      }
-      lease_id_arg = argv[pos + 1];
-      lease_id = ArgView(lease_id_arg);
-      pos += 2;
-      if (pos < argc && EqIgnoreCase(ArgView(argv[pos]), "TTL")) {
-        if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &lease_ttl_ms) || lease_ttl_ms <= 0) {
-          return ValkeyModule_ReplyWithError(ctx, "ERR invalid LEASE TTL");
-        }
-        pos += 2;
-      }
-    } else if (EqIgnoreCase(kw, "NOW")) {
-      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &now_ms)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid NOW timestamp");
-      }
-      pos += 2;
-    } else if (EqIgnoreCase(kw, "COST")) {
-      seen_cost = true;
-      ++pos;
-      while (pos < argc) {
-        std::string_view maybe_kw = ArgView(argv[pos]);
-        if (EqIgnoreCase(maybe_kw, "LEASE") || EqIgnoreCase(maybe_kw, "NOW")) break;
-        if (pos + 1 >= argc) return ValkeyModule_ReplyWithError(ctx, "ERR COST expects <rule> <cost> pairs");
-        int64_t c = 0;
-        if (!ParseI64(argv[pos + 1], &c) || c < 0) {
-          return ValkeyModule_ReplyWithError(ctx, "ERR invalid COST value");
-        }
-        costs.emplace_back(RuleCostView{maybe_kw, c});
-        rule_args.push_back(argv[pos]);
-        pos += 2;
-      }
-    } else {
-      return ValkeyModule_ReplyWithError(ctx, "ERR syntax error");
-    }
-  }
-
-  if (!seen_cost || costs.empty()) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR COST <rule> <cost> is required");
-  }
+  AcquireOptions options;
+  if (const char* err = ParseCostOptions(argv, argc, options)) return ValkeyModule_ReplyWithError(ctx, err);
+  const auto& costs = options.costs;
+  if (costs.empty()) return ValkeyModule_ReplyWithError(ctx, "ERR COST <rule> <cost> is required");
 
   ValkeyModuleKey* key = nullptr;
   bool wrong_type = false;
@@ -684,8 +703,8 @@ int CmdAcquire(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   }
 
   AcquireResult res;
-  RlErr err =
-      lim->Acquire(costs.data(), costs.size(), lease_id, lease_ttl_ms, now_ms, false, SnapshotLimiterLimits(ctx), &res);
+  RlErr err = lim->Acquire(costs.data(), costs.size(), options.lease_id, options.lease_ttl_ms, options.now_ms, false,
+                           SnapshotLimiterLimits(ctx), &res);
   ValkeyModule_CloseKey(key);
   if (err != RlErr::kOk) {
     return ValkeyModule_ReplyWithError(ctx, RlErrToMessage(err));
@@ -705,8 +724,8 @@ int CmdAcquire(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     }
     ValkeyModule_SignalModifiedKey(ctx, argv[1]);
     // Deterministically replicate with explicit resolved TTL and NOW <now_ms>.
-    const int64_t effective_ttl_ms = !lease_id.empty() ? std::max<int64_t>(1, res.lease_ttl_ms) : 0;
-    ReplicateAcquire(ctx, argv[1], lease_id_arg, effective_ttl_ms, now_ms, costs, rule_args);
+    const int64_t effective_ttl_ms = options.lease_id_arg ? std::max<int64_t>(1, res.lease_ttl_ms) : 0;
+    ReplicateAcquire(ctx, argv[1], options.lease_id_arg, effective_ttl_ms, options.now_ms, costs, options.rule_args);
   } else {
     metrics.rejected.fetch_add(1, std::memory_order_relaxed);
   }
@@ -1054,33 +1073,8 @@ int CmdThrottle(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 int CmdPeek(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc < 2) return ValkeyModule_WrongArity(ctx);
 
-  int64_t now_ms = ValkeyModule_Milliseconds();
-  InlineVec<RuleCostView, 8> costs;
-  int pos = 2;
-  while (pos < argc) {
-    std::string_view kw = ArgView(argv[pos]);
-    if (EqIgnoreCase(kw, "NOW")) {
-      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &now_ms)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid NOW timestamp");
-      }
-      pos += 2;
-    } else if (EqIgnoreCase(kw, "COST")) {
-      ++pos;
-      while (pos < argc) {
-        std::string_view maybe_kw = ArgView(argv[pos]);
-        if (EqIgnoreCase(maybe_kw, "NOW")) break;
-        if (pos + 1 >= argc) return ValkeyModule_ReplyWithError(ctx, "ERR COST expects <rule> <cost> pairs");
-        int64_t c = 0;
-        if (!ParseI64(argv[pos + 1], &c) || c < 0) {
-          return ValkeyModule_ReplyWithError(ctx, "ERR invalid COST value");
-        }
-        costs.emplace_back(RuleCostView{maybe_kw, c});
-        pos += 2;
-      }
-    } else {
-      return ValkeyModule_ReplyWithError(ctx, "ERR syntax error");
-    }
-  }
+  CostOptions options;
+  if (const char* err = ParseCostOptions(argv, argc, options)) return ValkeyModule_ReplyWithError(ctx, err);
 
   ValkeyModuleKey* key = nullptr;
   bool wrong_type = false;
@@ -1094,7 +1088,9 @@ int CmdPeek(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     return ValkeyModule_ReplyWithError(ctx, "ERR ratelimit key not found");
   }
 
+  auto& costs = options.costs;
   if (costs.empty()) {
+    costs.reserve(lim->Rules().size());
     for (const auto& r : lim->Rules()) {
       costs.emplace_back(RuleCostView{r.config.name, 0});
     }
@@ -1107,7 +1103,7 @@ int CmdPeek(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   }
 
   AcquireResult res;
-  RlErr err = lim->Acquire(costs.data(), costs.size(), "", 0, now_ms, true, SnapshotLimiterLimits(ctx), &res);
+  RlErr err = lim->Acquire(costs.data(), costs.size(), "", 0, options.now_ms, true, SnapshotLimiterLimits(ctx), &res);
   ValkeyModule_CloseKey(key);
   if (err != RlErr::kOk) {
     return ValkeyModule_ReplyWithError(ctx, RlErrToMessage(err));
