@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### CRDT state validation
+
+- Share generation, counter and tombstone checks between GMCD decoding and invariant diagnostics.
+  Keep local events, peer deltas and complete states distinct when checking observed dots.
+
 ### JSON multi-key writes
 
 - Share child path evaluation and depth checks between `JSON.SET` and `JSON.MSET`.

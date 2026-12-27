@@ -4,6 +4,7 @@
 #include <map>
 #include <set>
 
+#include "crdt_validation.h"
 #include "crdt_writer_refs.h"
 
 namespace gemini_crdt {
@@ -605,10 +606,7 @@ void CrdtState::EraseEmptyFields() {
 CrdtErr CrdtState::Merge(const Delta& d, MergeStats* stats, std::vector<uint32_t>* remap_out) {
   const CrdtState& ds = d.st;
   if (!IsValidCrdtType(static_cast<uint8_t>(ds.type))) return CrdtErr::kInvalidPayload;
-  if (ds.write_gen > kMaxGeneration || ds.folded_gen > kMaxGeneration) return CrdtErr::kInvalidPayload;
-  if (ds.folded_gen > 0 && (ds.folded_gen >= kMaxGeneration || ds.write_gen < ds.folded_gen + 1)) {
-    return CrdtErr::kInvalidPayload;
-  }
+  if (validation::GenerationError(ds.write_gen, ds.folded_gen)) return CrdtErr::kInvalidPayload;
   // 1. Type and folded-generation check.
   if (type != CrdtType::kNone && type != ds.type) return CrdtErr::kWrongType;
   if (!d.full && ds.folded_gen > folded_gen) return CrdtErr::kStale;
@@ -772,17 +770,14 @@ CrdtErr CrdtState::Merge(const Delta& d, MergeStats* stats, std::vector<uint32_t
   bool changed = false;
   bool data_changed = false;
   uint64_t conflicts = 0;
-  std::set<Dot> removed;
 
   // Delta store dots (local indices, excluding ignored writers), and the subset already known before this merge.
-  std::vector<Dot> dstore_raw;
-  ds.CollectStoreDots(&dstore_raw);
   std::vector<Dot> dstore;
-  dstore.reserve(dstore_raw.size());
-  for (const Dot& x : dstore_raw) {
+  ForEachStoreDot(ds, [&](const Dot& x) {
     if (!dw_ignored[x.writer]) dstore.push_back(R(x));
-  }
-  std::sort(dstore.begin(), dstore.end());
+  });
+  // Writer remapping may change the order of an otherwise sorted store.
+  validation::SortStoreDots(dstore);
   std::vector<Dot> known_before;
   for (const Dot& x : dstore) {
     if (ctx.Contains(x)) known_before.push_back(x);
@@ -836,20 +831,21 @@ CrdtErr CrdtState::Merge(const Delta& d, MergeStats* stats, std::vector<uint32_t
   }
 
   // 4. Tombstones: remove D_r from the store, record r and D_r as known, keep r -> D_r unless collected.
+  std::set<Dot> removed;
+  auto remove_observed = [&](const Dot& dot) {
+    const bool erased = RemoveStoreDot(dot);
+    if (ctx.AddDot(dot) || erased) {
+      changed = true;
+      data_changed = true;
+    }
+    // Removal lists are often consecutive for a single writer. The hint
+    // remains optional after writer remapping or repeated observations.
+    removed.emplace_hint(removed.end(), dot);
+  };
   for (const auto& [r, dr] : ds.tombstones) {
     if (dw_ignored[r.writer]) {
       for (const Dot& x : dr) {
-        if (dw_ignored[x.writer]) continue;
-        Dot lx = R(x);
-        if (RemoveStoreDot(lx)) {
-          changed = true;
-          data_changed = true;
-        }
-        if (ctx.AddDot(lx)) {
-          changed = true;
-          data_changed = true;
-        }
-        removed.insert(lx);
+        if (!dw_ignored[x.writer]) remove_observed(R(x));
       }
       continue;
     }
@@ -860,17 +856,7 @@ CrdtErr CrdtState::Merge(const Delta& d, MergeStats* stats, std::vector<uint32_t
       if (!dw_ignored[x.writer]) ld.push_back(R(x));
     }
     std::sort(ld.begin(), ld.end());
-    for (const Dot& x : ld) {
-      if (RemoveStoreDot(x)) {
-        changed = true;
-        data_changed = true;
-      }
-      if (ctx.AddDot(x)) {
-        changed = true;
-        data_changed = true;
-      }
-      removed.insert(x);
-    }
+    for (const Dot& x : ld) remove_observed(x);
     if (ctx.AddDot(lr)) {
       changed = true;
       data_changed = true;
@@ -1706,84 +1692,70 @@ void CrdtState::Defrag(DefragAllocFn fn, void* ctx_ptr) noexcept {
   }
 }
 
-bool CrdtState::CheckInvariants(std::string* why) const {
-  auto fail = [&](const char* msg) {
-    if (why) *why = msg;
-    return false;
-  };
-  if (write_gen > kMaxGeneration || folded_gen > kMaxGeneration) {
-    return fail("v2: generation exceeds kMaxGeneration");
+namespace {
+
+bool IndexMatches(const RmMap<Dot, RmString>& index, const Dot& dot, const RmString& key) {
+  auto it = index.find(dot);
+  return it != index.end() && View(it->second) == View(key);
+}
+
+const char* SetIndexError(const SetState& set) {
+  size_t total = 0;
+  for (const auto& [member, dots] : set.members) {
+    if (dots.empty()) return "empty member";
+    total += dots.size();
+    for (const Dot& dot : dots) {
+      if (!IndexMatches(set.by_dot, dot, member)) return "set index mismatch";
+    }
   }
-  if (folded_gen > 0 && (folded_gen >= kMaxGeneration || write_gen < folded_gen + 1)) {
-    return fail("v2: write_gen must be >= folded_gen + 1");
+  return total == set.by_dot.size() ? nullptr : "set index size mismatch";
+}
+
+// Only register entries belong in the reverse index. Check each field's
+// counter before its entries to preserve the first diagnostic on corruption.
+const char* MapFieldError(const CrdtState& state, const MapState& map) {
+  size_t total = 0;
+  for (const auto& [field, value] : map.fields) {
+    if (value.Empty()) return "empty field";
+    if (!validation::CheckCounterDomain(state, nullptr, value.counter)) return "I1: map counter dot outside context";
+    total += value.regs.size();
+    for (const auto& entry : value.regs) {
+      if (!IndexMatches(map.by_dot, entry.dot, field)) return "map index mismatch";
+    }
   }
+  return total == map.by_dot.size() ? nullptr : "map index size mismatch";
+}
+
+const char* InvariantError(const CrdtState& state) {
+  if (const char* error = validation::GenerationError(state.write_gen, state.folded_gen)) return error;
+  // A standalone counter has no live store dots, only slots and reset bases.
+  if (const auto* counter = state.Counter()) {
+    if (!validation::CheckCounterDomain(state, nullptr, *counter)) return "I1: counter dot outside context";
+    return validation::TombstoneError(state, nullptr, [](const Dot&) { return false; });
+  }
+
   std::vector<Dot> store;
-  CollectStoreDots(&store);
-  std::vector<Dot> sorted = store;
-  std::sort(sorted.begin(), sorted.end());
-  if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end()) return fail("duplicate store dot");
-  for (const Dot& d : store) {
-    if (!ctx.Contains(d)) return fail("I1: store dot outside context");
+  state.CollectStoreDots(&store);
+  validation::SortStoreDots(store);
+  if (std::adjacent_find(store.begin(), store.end()) != store.end()) return "duplicate store dot";
+  for (const Dot& dot : store) {
+    if (!state.ctx.Contains(dot)) return "I1: store dot outside context";
   }
-  auto check_counter = [&](const CounterState& c) {
-    if (c.folded.active) {
-      if (folded_gen == 0) return false;
-      if (c.folded.reset_gen > 0) {
-        if (c.folded.reset_gen != folded_gen) return false;
-        if (c.folded.value != 0) return false;
-        if (!ctx.Contains(c.folded.rdot)) return false;
-        if (tables.Writer(c.folded.rdot.writer).gen < folded_gen + 1) return false;
-      }
-    }
-    for (const auto& [w, s] : c.slots) {
-      if (tables.Writer(w).gen < folded_gen) return false;
-      if (!ctx.Contains(w, s.t)) return false;
-    }
-    for (const auto& [w, b] : c.bases) {
-      if (tables.Writer(w).gen < folded_gen) return false;
-      if (tables.Writer(b.rdot.writer).gen < tables.Writer(w).gen) return false;
-      if (!ctx.Contains(b.rdot)) return false;
-      if (!ctx.Contains(w, b.obs_t)) return false;
-    }
-    return true;
-  };
-  if (const CounterState* c = Counter()) {
-    if (!check_counter(*c)) return fail("I1: counter dot outside context");
+  if (const auto* set = state.Set()) {
+    if (const char* error = SetIndexError(*set)) return error;
+  } else if (const auto* map = state.Map()) {
+    if (const char* error = MapFieldError(state, *map)) return error;
   }
-  if (const SetState* s = Set()) {
-    size_t total = 0;
-    for (const auto& [member, dots] : s->members) {
-      if (dots.empty()) return fail("empty member");
-      total += dots.size();
-      for (const Dot& d : dots) {
-        auto it = s->by_dot.find(d);
-        if (it == s->by_dot.end() || View(it->second) != View(member)) return fail("set index mismatch");
-      }
-    }
-    if (total != s->by_dot.size()) return fail("set index size mismatch");
-  }
-  if (const MapState* m = Map()) {
-    size_t total = 0;
-    for (const auto& [field, fs] : m->fields) {
-      if (fs.Empty()) return fail("empty field");
-      if (!check_counter(fs.counter)) return fail("I1: map counter dot outside context");
-      total += fs.regs.size();
-      for (const auto& e : fs.regs) {
-        auto it = m->by_dot.find(e.dot);
-        if (it == m->by_dot.end() || View(it->second) != View(field)) return fail("map index mismatch");
-      }
-    }
-    if (total != m->by_dot.size()) return fail("map index size mismatch");
-  }
-  for (const auto& [r, dr] : tombstones) {
-    if (!ctx.Contains(r)) return fail("tombstone event outside context");
-    if (gc_floor.Contains(r)) return fail("tombstone below gc floor");
-    for (const Dot& x : dr) {
-      if (!ctx.Contains(x)) return fail("I2: removed dot outside context");
-      if (std::binary_search(sorted.begin(), sorted.end(), x)) return fail("I2: removed dot still stored");
-    }
-  }
-  return true;
+  return validation::TombstoneError(
+      state, nullptr, [&](const Dot& dot) { return std::binary_search(store.begin(), store.end(), dot); });
+}
+
+}  // namespace
+
+bool CrdtState::CheckInvariants(std::string* why) const {
+  const char* error = InvariantError(*this);
+  if (error && why) *why = error;
+  return !error;
 }
 
 // ---------------------------------------------------------------------------

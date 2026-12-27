@@ -1083,6 +1083,174 @@ CounterState& TestCounter(CrdtState& state) {
   return state.Counter() ? *state.Counter() : state.Map()->fields[RmString("f")].counter;
 }
 
+void ExpectViolation(const CrdtState& state, const char* reason) {
+  std::string why = "untouched";
+  EXPECT_FALSE(state.CheckInvariants(nullptr));
+  EXPECT_FALSE(state.CheckInvariants(&why));
+  EXPECT_EQ(why, reason);
+}
+
+TEST(CrdtObjectTest, InvariantDiagnosticsPreferGenerationAndDuplicateErrors) {
+  CrdtObject state(CrdtType::kMvReg);
+  const Dot dot{state.tables.InternWriter("a", 0, 1), 5};
+  state.AddRegEntry(dot, "a");
+  // Separate the duplicate dots so an adjacent scan alone cannot find them.
+  const Dot later{dot.writer, 7};
+  state.AddRegEntry(later, "later");
+  state.ctx.AddDot(later);
+  state.Reg()->entries.push_back(RegEntry{dot, RmString("b")});
+  state.write_gen = kMaxGeneration;
+  state.folded_gen = kMaxGeneration + 1;
+  ExpectViolation(state, "v2: generation exceeds kMaxGeneration");
+  state.folded_gen = kMaxGeneration;
+  ExpectViolation(state, "v2: write_gen must be >= folded_gen + 1");
+  --state.folded_gen;
+  ExpectViolation(state, "duplicate store dot");
+  state.Reg()->entries.pop_back();
+  ExpectViolation(state, "I1: store dot outside context");
+  state.ctx.AddDot(dot);
+  std::string why = "untouched";
+  EXPECT_TRUE(state.CheckInvariants(&why));
+  EXPECT_EQ(why, "untouched");
+}
+
+TEST(CrdtObjectTest, InvariantsRequireCompleteCounterObservationsEvenInMapFields) {
+  for (auto type : {CrdtType::kCounter, CrdtType::kMap}) {
+    SCOPED_TRACE(static_cast<int>(type));
+    CrdtObject state(type);
+    const char* reason = state.Map() ? "I1: map counter dot outside context" : "I1: counter dot outside context";
+    const auto w = state.tables.InternWriter("w", 1, 1);
+    const Dot reset{state.tables.InternWriter("r", 2, 2), 4};
+    state.write_gen = 2;
+    state.folded_gen = 1;
+    state.ctx.AddRange(w, 1, 3);
+    auto& counter = TestCounter(state);
+    counter.slots[w] = CounterSlot{3, 0, 3, 3};
+    counter.folded = FoldedCounter{true, 0, 1, reset};
+    ExpectViolation(state, reason);
+    state.ctx.AddDot(reset);
+    ASSERT_TRUE(state.CheckInvariants(nullptr));
+    counter.folded.rdot = Dot{w, 2};
+    ExpectViolation(state, reason);
+    counter.folded.rdot = reset;
+    counter.folded.value = 1;
+    ExpectViolation(state, reason);
+    counter.folded.value = 0;
+    counter.bases[w] = CounterBase{1, 0, 1, 1, reset};
+    ExpectViolation(state, reason);
+    state.ctx.AddDot(Dot{w, 1});
+    ASSERT_TRUE(state.CheckInvariants(nullptr));
+    counter.slots[w].t = 4;
+    ExpectViolation(state, reason);
+  }
+}
+
+TEST(CrdtObjectTest, InvariantsDistinguishMissingAndMisnamedStoreEntries) {
+  for (auto type : {CrdtType::kSet, CrdtType::kMap}) {
+    CrdtObject state(type);
+    const Dot d{state.tables.InternWriter("s", 0, 1), 1};
+    state.ctx.AddDot(d);
+    auto check_index = [&](auto& index, const char* mismatch, const char* wrong_size) {
+      index[d] = RmString("other");
+      ExpectViolation(state, mismatch);
+      index.erase(d);
+      ExpectViolation(state, mismatch);
+      state.RebuildIndexes();
+      ASSERT_TRUE(state.CheckInvariants(nullptr));
+      const Dot extra{d.writer, 2};
+      state.ctx.AddDot(extra);
+      index[extra] = RmString("x");
+      ExpectViolation(state, wrong_size);
+    };
+    if (auto* set = state.Set()) {
+      set->members.emplace(RmString("x"), DotList{});
+      ExpectViolation(state, "empty member");
+      state.AddSetDot("x", d);
+      check_index(set->by_dot, "set index mismatch", "set index size mismatch");
+    } else {
+      auto* map = state.Map();
+      ASSERT_NE(map, nullptr);
+      map->fields.emplace(RmString("x"), FieldState{});
+      ExpectViolation(state, "empty field");
+      state.AddMapRegEntry("x", d, "v");
+      check_index(map->by_dot, "map index mismatch", "map index size mismatch");
+    }
+  }
+}
+
+TEST(CrdtObjectTest, InvariantsPreserveLiveDotsWhenWriterOrderIsReversed) {
+  CrdtObject state(CrdtType::kSet);
+  Delta full;
+  full.full = true;
+  full.st.type = CrdtType::kSet;
+  full.st.InitPayload(full.st.type);
+  for (auto* name : {"b", "a"}) {
+    const Dot dot{state.tables.InternWriter(name, 0, 1), 1};
+    state.AddSetDot(name, dot);
+    state.ctx.AddDot(dot);
+  }
+  for (auto* name : {"a", "b"}) {
+    const Dot dot{full.st.tables.InternWriter(name, 0, 1), 1};
+    full.st.AddSetDot(name, dot);
+    full.st.ctx.AddDot(dot);
+  }
+  MergeStats stats;
+  ASSERT_EQ(state.Merge(full, &stats), CrdtErr::kOk);
+  EXPECT_FALSE(stats.data_changed);
+  EXPECT_EQ(Members(state), (Strs{"a", "b"}));
+  EXPECT_TRUE(state.CheckInvariants(nullptr));
+}
+
+TEST(CrdtObjectTest, InvariantsApplyObservedRemovalsAfterReclaimingTheEventWriter) {
+  for (bool reclaimed : {false, true}) {
+    SCOPED_TRACE(reclaimed);
+    CrdtObject state(CrdtType::kSet);
+    state.write_gen = 2;
+    state.folded_gen = reclaimed ? 1 : 0;
+    const Dot victim{state.tables.InternWriter("b", 0, 2), 1};
+    const Dot keep{state.tables.InternWriter("a", 0, 1), 1};
+    state.ctx.AddDot(victim);
+    state.ctx.AddDot(keep);
+    state.AddSetDot("victim", victim);
+    state.AddSetDot("keep", keep);
+
+    // Only the removal event is in range. Its observed dot is known to the receiver.
+    Delta raw, wire;
+    raw.st.type = CrdtType::kSet;
+    raw.st.InitPayload(raw.st.type);
+    const Dot event{raw.st.tables.InternWriter("c", 0, 3), 1};
+    raw.st.ctx.AddDot(event);
+    raw.st.tombstones[event].push_back(Dot{raw.st.tables.InternWriter("b", 0, 2), 1});
+    ASSERT_EQ(Wire(raw, &wire), CrdtErr::kOk);
+    MergeStats stats;
+    ASSERT_EQ(state.Merge(wire, &stats), CrdtErr::kOk);
+    EXPECT_TRUE(stats.data_changed);
+    EXPECT_EQ(Members(state), (Strs{"keep"}));
+    EXPECT_EQ(state.tombstones.empty(), reclaimed);
+    EXPECT_TRUE(state.CheckInvariants(nullptr));
+    ASSERT_EQ(state.Merge(wire, &stats), CrdtErr::kOk);
+    EXPECT_FALSE(stats.data_changed);
+    EXPECT_EQ(Members(state), (Strs{"keep"}));
+  }
+}
+
+TEST(CrdtObjectTest, InvariantsCheckTombstoneCoverageFloorAndStoreInOrder) {
+  CrdtObject state(CrdtType::kSet);
+  const Dot removed{state.tables.InternWriter("s", 0, 1), 1};
+  const Dot event{removed.writer, 2};
+  state.tombstones[event].push_back(removed);
+  state.gc_floor.AddDot(event);
+  ExpectViolation(state, "tombstone event outside context");
+  state.ctx.AddDot(event);
+  ExpectViolation(state, "tombstone below gc floor");
+  state.gc_floor.Clear();
+  ExpectViolation(state, "I2: removed dot outside context");
+  state.ctx.AddDot(removed);
+  ASSERT_TRUE(state.CheckInvariants(nullptr));
+  state.AddSetDot("x", removed);
+  ExpectViolation(state, "I2: removed dot still stored");
+}
+
 TEST(CrdtObjectTest, V2MergeCountsFoldedSlotAndBaseConflictsIndependently) {
   for (CrdtType type : {CrdtType::kCounter, CrdtType::kMap}) {
     SCOPED_TRACE(static_cast<int>(type));
