@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -124,6 +125,10 @@ struct LocalFieldBm25Stats {
 std::vector<LocalFieldBm25Stats> CollectQueryTermStats(
     const QueryNode& node, const IndexSpec& spec, const TextFieldIndices& text_indices,
     const QueryOptions& qopts = {}, const SynonymMap* synonyms = nullptr);
+
+// Both FILTER and query ranges accept an optional '(' and infinite endpoints.
+// The token is borrowed. Only use the decoded bound on success.
+bool ParseNumericBound(std::string_view token, double& value, bool& exclusive);
 
 bool ParseQuery(const std::string& input, ParsedQuery& out,
                 std::string& error_msg,

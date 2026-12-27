@@ -6,6 +6,10 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Search command options (Phase 95)
+
+- Share numeric bounds between FILTER and query ranges. Separate field lists, formatting, filters and sorting in the option parser while preserving the restricted option set of FT.EXPLAIN and FT.EXPLAINCLI.
+
 ### FT.HYBRID execution (Phase 94)
 
 - Share vector and text evaluation across local and shard queries. Synchronous and asynchronous requests apply the same fusion, pagination and reply formatting while keeping the full hit count and protocol-specific score fields.

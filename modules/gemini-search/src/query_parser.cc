@@ -1385,22 +1385,18 @@ std::vector<LocalFieldBm25Stats> CollectQueryTermStats(
 // Recursive descent parser
 // =============================================================
 
-static bool ParseNumericBound(const std::string& token, double& value,
-                              bool& exclusive) {
-  std::string s = token;
-  exclusive = false;
-  if (!s.empty() && s[0] == '(') {
-    exclusive = true;
-    s = s.substr(1);
-  }
-  if (s == "inf" || s == "+inf") {
+bool ParseNumericBound(std::string_view token, double& value, bool& exclusive) {
+  exclusive = token.starts_with('(');
+  if (exclusive) token.remove_prefix(1);
+  if (token == "inf" || token == "+inf") {
     value = std::numeric_limits<double>::infinity();
     return true;
   }
-  if (s == "-inf") {
+  if (token == "-inf") {
     value = -std::numeric_limits<double>::infinity();
     return true;
   }
+  std::string s(token);
   char* endptr = nullptr;
   value = std::strtod(s.c_str(), &endptr);
   return endptr != s.c_str() && *endptr == '\0' && !std::isnan(value);
