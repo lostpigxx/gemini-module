@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### JSON serialization
+
+- Share array and object formatting across documents and JSONPath replies. Keep reply wrappers
+  outside the document depth limit and include formatting in the reply byte limit.
+
 ### Queue background scheduling
 
 - Separate the timer's due-key checks from `Q.TICK` execution. Preserve round-robin scheduling
