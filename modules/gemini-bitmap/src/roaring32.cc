@@ -660,8 +660,8 @@ struct BitsetRecyclePool {
   }
 };
 
-void AppendIntersectedContainer(Roaring32* out, BitsetRecyclePool* pool, uint16_t key,
-                                const Container& ca, const Container& cb) {
+void AppendIntersectedContainer(Roaring32* out, BitsetRecyclePool* pool, uint16_t key, const Container& ca,
+                                const Container& cb) {
   BitsetContainer* slot =
       (ca.type == ContainerType::kBitset && cb.type == ContainerType::kBitset) ? pool->Pop() : nullptr;
   Container c = ContainerAndReuse(ca, cb, &slot);

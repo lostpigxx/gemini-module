@@ -996,8 +996,8 @@ bool TryInPlaceAndOp(ValkeyModuleCtx* ctx, ValkeyModuleString* dest_name, Bitmap
   const RoaringBitmap* a = inputs[0];
   const RoaringBitmap* b = inputs[1];
   if (!a || !b || a->Empty() || b->Empty()) return false;
-  auto* dest_key = static_cast<ValkeyModuleKey*>(
-      ValkeyModule_OpenKey(ctx, dest_name, VALKEYMODULE_READ | VALKEYMODULE_WRITE));
+  auto* dest_key =
+      static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, dest_name, VALKEYMODULE_READ | VALKEYMODULE_WRITE));
   const int ktype = ValkeyModule_KeyType(dest_key);
   if (ktype != VALKEYMODULE_KEYTYPE_MODULE || ValkeyModule_ModuleTypeGetType(dest_key) != BitmapModuleType) {
     ValkeyModule_CloseKey(dest_key);

@@ -89,9 +89,8 @@ struct Avx2AndNotOp {
 // Block-accumulated AVX2 popcount: accumulates 8 vectors (32 words, max byte = 64 <= 255)
 // per vpsadbw reduction, cutting horizontal reduction work by 8x.
 BITMAP_AVX2_TARGET inline uint32_t BitsetPopcntAvx2(const uint64_t* words) {
-  const __m256i lookup = _mm256_setr_epi8(
-      0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
-      0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
+  const __m256i lookup =
+      _mm256_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
   const __m256i low_mask = _mm256_set1_epi8(0x0F);
   const __m256i zero = _mm256_setzero_si256();
   __m256i acc = zero;
@@ -108,9 +107,8 @@ BITMAP_AVX2_TARGET inline uint32_t BitsetPopcntAvx2(const uint64_t* words) {
 
 template <class Op>
 BITMAP_AVX2_TARGET inline uint32_t BitsetBinaryPopcntAvx2(const uint64_t* a, const uint64_t* b) {
-  const __m256i lookup = _mm256_setr_epi8(
-      0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
-      0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
+  const __m256i lookup =
+      _mm256_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
   const __m256i low_mask = _mm256_set1_epi8(0x0F);
   const __m256i zero = _mm256_setzero_si256();
   __m256i acc = zero;
@@ -128,9 +126,8 @@ BITMAP_AVX2_TARGET inline uint32_t BitsetBinaryPopcntAvx2(const uint64_t* a, con
 
 template <class Op>
 BITMAP_AVX2_TARGET inline uint32_t BitsetBinaryStoreAvx2(uint64_t* dst, const uint64_t* a, const uint64_t* b) {
-  const __m256i lookup = _mm256_setr_epi8(
-      0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
-      0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
+  const __m256i lookup =
+      _mm256_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
   const __m256i low_mask = _mm256_set1_epi8(0x0F);
   const __m256i zero = _mm256_setzero_si256();
   __m256i acc = zero;
