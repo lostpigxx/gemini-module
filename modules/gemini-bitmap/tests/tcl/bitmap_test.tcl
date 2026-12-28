@@ -332,6 +332,43 @@ assert_eq "OP XOR self deletes dst" [redis_command $fd EXISTS dst_del] "0"
 redis_command $fd RB.ADD dst_del 1 2 3
 assert_eq "OP DIFF self clears dst" [redis_command $fd RB.OP DIFF dst_del s1 s1] "0"
 assert_eq "OP DIFF self deletes dst" [redis_command $fd EXISTS dst_del] "0"
+# In-place RB.OP AND overwriting existing bitmap clears TTL, handles empty deletion, and preserves aliased dest==src
+redis_command $fd RB.SETRANGE dst_ip 0 10000
+redis_command $fd EXPIRE dst_ip 300
+assert_eq "dst_ip has TTL before overwrite" [expr {[redis_command $fd PTTL dst_ip] > 0}] "1"
+assert_eq "OP AND in-place overwrite" [redis_command $fd RB.OP AND dst_ip s1 s2] "51"
+assert_eq "OP AND in-place clears TTL" [redis_command $fd PTTL dst_ip] "-1"
+assert_eq "OP AND in-place cardinality" [redis_command $fd RB.CARD dst_ip] "51"
+redis_command $fd RB.ADD disj_src 999999
+assert_eq "OP AND in-place empty deletes dst" [redis_command $fd RB.OP AND dst_ip s1 disj_src] "0"
+assert_eq "OP AND in-place empty key absent" [redis_command $fd EXISTS dst_ip] "0"
+redis_command $fd RB.ADD alias_a 10 20 30 40
+redis_command $fd RB.ADD alias_b 20 40 60
+assert_eq "OP AND aliased dest==src" [redis_command $fd RB.OP AND alias_a alias_a alias_b] "2"
+assert_eq "OP AND aliased dest==src contains 20" [redis_command $fd RB.GET alias_a 20] "1"
+assert_eq "OP AND aliased dest==src drops 10" [redis_command $fd RB.GET alias_a 10] "0"
+redis_command $fd DEL disj_src alias_a alias_b
+
+# Keyspace "del" notification parity on non-empty in-place RB.OP AND vs RB.OP OR overwrite
+set saved_nke [lindex [redis_command $fd CONFIG GET notify-keyspace-events] 1]
+redis_command $fd CONFIG SET notify-keyspace-events Kg
+redis_command $fd RB.SETRANGE dst_ks_and 0 500
+redis_command $fd RB.SETRANGE dst_ks_or 0 500
+redis_command $fd SET dst_ks_sentinel 1
+set fd_ks_sub [redis_connect 127.0.0.1 $port]
+redis_command $fd_ks_sub SUBSCRIBE __keyspace@0__:dst_ks_and __keyspace@0__:dst_ks_or __keyspace@0__:dst_ks_sentinel
+redis_read_reply $fd_ks_sub
+redis_read_reply $fd_ks_sub
+assert_eq "OP AND in-place keyspace overwrite" [redis_command $fd RB.OP AND dst_ks_and s1 s2] "51"
+assert_eq "OP OR keyspace overwrite" [redis_command $fd RB.OP OR dst_ks_or s1 s2] "150"
+redis_command $fd DEL dst_ks_sentinel
+set ks_ev_and [redis_read_reply $fd_ks_sub]
+set ks_ev_or [redis_read_reply $fd_ks_sub]
+assert_eq "OP AND in-place emits del keyspace event" $ks_ev_and {message __keyspace@0__:dst_ks_and del}
+assert_eq "OP OR emits del keyspace event" $ks_ev_or {message __keyspace@0__:dst_ks_or del}
+close $fd_ks_sub
+redis_command $fd CONFIG SET notify-keyspace-events $saved_nke
+redis_command $fd DEL dst_ks_and dst_ks_or
 assert_eq "OP single source AND" [redis_command $fd RB.OP AND dst_single s1] "100"
 assert_eq "OPCARD single source" [redis_command $fd RB.OPCARD OR s1] "100"
 set empty_payload "GMBM\x01\x00\x00\x00\x00"

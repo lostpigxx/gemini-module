@@ -287,3 +287,132 @@ TEST(BitmapOpsTest, SparseAndOrAndDiffJumpAndStopWhenRhsExhausted) {
     EXPECT_LE(v2.lhs_shard_key_reads, 16U);
   }
 }
+
+TEST(BitmapOpsTest, BitmapAndIntoReusesBitsetBuffersAndHandlesTransitions) {
+  static_assert(sizeof(BitsetContainer) == 8192);
+  static_assert(sizeof(Container) == 16);
+
+  RoaringBitmap a;
+  RoaringBitmap b;
+  // Dense 256K-bit bitmaps across 4 bitset containers (every 2nd / 3rd bit).
+  for (uint64_t x = 0; x < 262144; x += 2) a.Add(x);
+  for (uint64_t x = 0; x < 262144; x += 3) b.Add(x);
+  // Also add 64-bit high shards to test high-shard transition cleanup.
+  a.Add((7ULL << 32) + 42);
+  b.Add((7ULL << 32) + 42);
+  a.Add((9ULL << 32) + 100);
+
+  RoaringBitmap dst;
+  BitmapAndInto(&dst, a, b);
+  RoaringBitmap* expected = BitmapAnd(a, b);
+  EXPECT_EQ(dst.Cardinality(), expected->Cardinality());
+  EXPECT_TRUE(dst.Contains((7ULL << 32) + 42));
+  EXPECT_FALSE(dst.Contains((9ULL << 32) + 100));
+  DestroyBitmap(expected);
+
+  // Second dense intersection on 32-bit-only inputs should reuse all 4 bitset buffers with zero allocs.
+  RoaringBitmap a32;
+  RoaringBitmap b32;
+  for (uint64_t x = 0; x < 262144; x += 2) a32.Add(x);
+  for (uint64_t x = 0; x < 262144; x += 3) b32.Add(x);
+  BitmapAndInto(&dst, a32, b32);
+  uint64_t alloc_before = RMTestAllocCalls().load(std::memory_order_relaxed);
+  BitmapAndInto(&dst, a32, b32);
+  uint64_t alloc_after = RMTestAllocCalls().load(std::memory_order_relaxed);
+  EXPECT_EQ(alloc_after - alloc_before, 0U);
+  EXPECT_EQ(dst.Cardinality(), BitmapAndCard(a32, b32));
+
+  // Transition to sparse array result (<= 4096 bits) and then to completely empty.
+  RoaringBitmap sparse;
+  for (uint64_t x = 0; x < 1000; x += 6) sparse.Add(x);
+  BitmapAndInto(&dst, a32, sparse);
+  EXPECT_EQ(dst.Cardinality(), sparse.Cardinality());
+
+  RoaringBitmap disjoint;
+  disjoint.Add(1);
+  disjoint.Add(5);
+  BitmapAndInto(&dst, a32, disjoint);
+  EXPECT_TRUE(dst.Empty());
+  EXPECT_EQ(dst.Cardinality(), 0U);
+}
+
+TEST(BitmapOpsTest, AliasedBitmapAndIntoAndAssignAndAreSafe) {
+  auto build_pair = [](RoaringBitmap* a, RoaringBitmap* b) {
+    // Dense Bitset containers
+    for (uint64_t x = 0; x < 262144; x += 2) a->Add(x);
+    for (uint64_t x = 0; x < 262144; x += 3) b->Add(x);
+    // Sparse Array containers (container key 10)
+    for (uint64_t i = 0; i < 64; i++) {
+      a->Add((10ULL << 16) + i * 10);
+      b->Add((10ULL << 16) + i * 15);
+    }
+    // Contiguous Run containers (container keys 20..22)
+    a->AddRange((20ULL << 16) + 100, (22ULL << 16) + 5000);
+    b->AddRange((20ULL << 16) + 2000, (22ULL << 16) + 3000);
+    // 64-bit high shards (Bitset + Array + Run)
+    for (uint64_t x = 0; x < 20000; x += 2) a->Add((7ULL << 32) + x);
+    for (uint64_t x = 0; x < 20000; x += 3) b->Add((7ULL << 32) + x);
+    a->Add((8ULL << 32) + 42);
+    b->Add((8ULL << 32) + 42);
+    a->AddRange((9ULL << 32) + 10, (9ULL << 32) + 5000);
+    b->AddRange((9ULL << 32) + 2500, (9ULL << 32) + 8000);
+  };
+
+  RoaringBitmap ref_a;
+  RoaringBitmap ref_b;
+  build_pair(&ref_a, &ref_b);
+  RoaringBitmap* expected = BitmapAnd(ref_a, ref_b);
+
+  // 1. Aliased dst == &a
+  {
+    RoaringBitmap a;
+    RoaringBitmap b;
+    build_pair(&a, &b);
+    BitmapAndInto(&a, a, b);
+    EXPECT_EQ(a.Cardinality(), expected->Cardinality());
+    EXPECT_EQ(BitmapXorCard(a, *expected), 0U);
+  }
+
+  // 2. Aliased dst == &b
+  {
+    RoaringBitmap a;
+    RoaringBitmap b;
+    build_pair(&a, &b);
+    BitmapAndInto(&b, a, b);
+    EXPECT_EQ(b.Cardinality(), expected->Cardinality());
+    EXPECT_EQ(BitmapXorCard(b, *expected), 0U);
+  }
+
+  // 3. Aliased dst == &a == &b
+  {
+    RoaringBitmap a;
+    RoaringBitmap b;
+    build_pair(&a, &b);
+    BitmapAndInto(&a, a, a);
+    EXPECT_EQ(a.Cardinality(), ref_a.Cardinality());
+    EXPECT_EQ(BitmapXorCard(a, ref_a), 0U);
+  }
+
+  // 4. Direct Roaring32::AssignAnd aliasing (this == &a, this == &b, this == &a == &b)
+  {
+    Roaring32 r1 = ref_a.LowShard().Clone();
+    Roaring32 r2 = ref_b.LowShard().Clone();
+    Roaring32 exp32 = Roaring32And(r1, r2);
+
+    r1.AssignAnd(r1, r2);
+    EXPECT_EQ(r1.Cardinality(), exp32.Cardinality());
+    EXPECT_EQ(Roaring32XorCard(r1, exp32), 0U);
+
+    Roaring32 r1b = ref_a.LowShard().Clone();
+    r2.AssignAnd(r1b, r2);
+    EXPECT_EQ(r2.Cardinality(), exp32.Cardinality());
+    EXPECT_EQ(Roaring32XorCard(r2, exp32), 0U);
+
+    Roaring32 rself = ref_a.LowShard().Clone();
+    rself.AssignAnd(rself, rself);
+    EXPECT_EQ(rself.Cardinality(), ref_a.LowShard().Cardinality());
+    EXPECT_EQ(Roaring32XorCard(rself, ref_a.LowShard()), 0U);
+  }
+
+  DestroyBitmap(expected);
+}

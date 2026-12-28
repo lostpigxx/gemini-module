@@ -26,7 +26,7 @@ void EncodeContainer(gemini::BinWriter* w, const Container& c) {
     }
     case ContainerType::kBitset: {
       const auto* bc = c.AsBitset();
-      w->WriteU16(static_cast<uint16_t>(bc->card - 1));
+      w->WriteU16(static_cast<uint16_t>(c.Cardinality() - 1));
       for (size_t i = 0; i < kBitsetWords; i++) w->WriteU64(bc->words[i]);
       break;
     }

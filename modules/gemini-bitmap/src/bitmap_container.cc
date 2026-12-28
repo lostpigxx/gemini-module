@@ -48,8 +48,11 @@ void EnsureArrayCap(ArrayContainer* ac, uint32_t needed) {
 }
 
 BitsetContainer* AllocBitset() {
-  auto* bc = static_cast<BitsetContainer*>(RMCalloc(1, sizeof(BitsetContainer)));
-  return bc;
+  return static_cast<BitsetContainer*>(RMCalloc(1, sizeof(BitsetContainer)));
+}
+
+BitsetContainer* AllocBitsetUninitialized() {
+  return static_cast<BitsetContainer*>(RMAlloc(sizeof(BitsetContainer)));
 }
 
 void FreeBitset(BitsetContainer* bc) {
@@ -322,6 +325,57 @@ RunContainer* RunsFromWords(const uint64_t* words, uint32_t card, uint32_t n_run
   return rc;
 }
 
+void RecycleOrFreeBitset(BitsetContainer* bc, BitsetContainer** recycle_slot) {
+  if (recycle_slot && !*recycle_slot) {
+    *recycle_slot = bc;
+  } else {
+    FreeBitset(bc);
+  }
+}
+
+Container ArrayFromBitsetWords(const uint64_t* words, uint32_t card) {
+  auto* ac = AllocArray(static_cast<uint16_t>(card));
+  uint16_t pos = 0;
+  for (uint32_t i = 0; i < kBitsetWords; i++) {
+    uint64_t w = words[i];
+    uint16_t base = static_cast<uint16_t>(i << 6);
+    while (w != 0) {
+      ac->data[pos++] = static_cast<uint16_t>(base + Ctz64(w));
+      w &= (w - 1);
+    }
+  }
+  ac->size = pos;
+  return Container(ContainerType::kArray, ac);
+}
+
+// Convert an already-allocated BitsetContainer into the right container type without copying words.
+Container ContainerFromOwnedBitset(BitsetContainer* bc, uint32_t card, bool check_runs,
+                                   BitsetContainer** recycle_slot = nullptr) {
+  if (card == 0) {
+    RecycleOrFreeBitset(bc, recycle_slot);
+    return Container();
+  }
+  if (card == kContainerMaxCard) {
+    RecycleOrFreeBitset(bc, recycle_slot);
+    Run16 full{0, 65535};
+    return Container::MakeRunFromRuns(&full, 1, kContainerMaxCard);
+  }
+  if (check_runs || card <= kArrayMaxSize) {
+    const uint32_t runs = CountRunsInBitset(bc->words);
+    if (PreferRuns(runs, card)) {
+      Container res(ContainerType::kRun, RunsFromWords(bc->words, card, runs));
+      RecycleOrFreeBitset(bc, recycle_slot);
+      return res;
+    }
+    if (card <= kArrayMaxSize) {
+      Container res = ArrayFromBitsetWords(bc->words, card);
+      RecycleOrFreeBitset(bc, recycle_slot);
+      return res;
+    }
+  }
+  return Container(ContainerType::kBitset, bc, card);
+}
+
 // Choose the most compact representation (Run vs Array vs Bitset) directly from bitset words.
 Container ContainerFromBitsetWords(const uint64_t* words, uint32_t card) {
   if (card == 0) return Container();
@@ -331,20 +385,7 @@ Container ContainerFromBitsetWords(const uint64_t* words, uint32_t card) {
   }
   const uint32_t runs = CountRunsInBitset(words);
   if (PreferRuns(runs, card)) return Container(ContainerType::kRun, RunsFromWords(words, card, runs));
-  if (card <= kArrayMaxSize) {
-    auto* ac = AllocArray(static_cast<uint16_t>(card));
-    uint16_t pos = 0;
-    for (uint32_t i = 0; i < kBitsetWords; i++) {
-      uint64_t w = words[i];
-      uint16_t base = static_cast<uint16_t>(i << 6);
-      while (w != 0) {
-        ac->data[pos++] = static_cast<uint16_t>(base + Ctz64(w));
-        w &= (w - 1);
-      }
-    }
-    ac->size = pos;
-    return Container(ContainerType::kArray, ac);
-  }
+  if (card <= kArrayMaxSize) return ArrayFromBitsetWords(words, card);
   return Container::MakeBitsetFromWords(words, card);
 }
 
@@ -378,6 +419,7 @@ void Container::Destroy() {
       FreeRun(AsRun());
       break;
   }
+  bitset_card = 0;
   ptr = nullptr;
 }
 
@@ -390,7 +432,7 @@ Container Container::Clone() const {
     }
     case ContainerType::kBitset: {
       const auto* bc = AsBitset();
-      return MakeBitsetFromWords(bc->words, bc->card);
+      return MakeBitsetFromWords(bc->words, bitset_card);
     }
     case ContainerType::kRun: {
       const auto* rc = AsRun();
@@ -427,8 +469,7 @@ Container Container::MakeArrayFromSorted(const uint16_t* vals, uint32_t count) {
     for (uint32_t i = 0; i < count; i++) {
       bc->words[vals[i] >> 6] |= (1ULL << (vals[i] & 63));
     }
-    bc->card = count;
-    return Container(ContainerType::kBitset, bc);
+    return Container(ContainerType::kBitset, bc, count);
   }
   auto* ac = AllocArray(static_cast<uint16_t>(count));
   std::memcpy(ac->data, vals, sizeof(uint16_t) * count);
@@ -437,10 +478,9 @@ Container Container::MakeArrayFromSorted(const uint16_t* vals, uint32_t count) {
 }
 
 Container Container::MakeBitsetFromWords(const uint64_t* words, uint32_t card) {
-  auto* bc = AllocBitset();
+  auto* bc = AllocBitsetUninitialized();
   std::memcpy(bc->words, words, sizeof(bc->words));
-  bc->card = card;
-  return Container(ContainerType::kBitset, bc);
+  return Container(ContainerType::kBitset, bc, card);
 }
 
 Container Container::MakeRunFromRuns(const Run16* runs, uint16_t n_runs, uint32_t card) {
@@ -459,22 +499,24 @@ Container Container::MakeRunFromRuns(const Run16* runs, uint16_t n_runs, uint32_
 void Container::ConvertToBitset() {
   if (!ptr || type == ContainerType::kBitset) return;
   auto* bc = AllocBitset();
+  uint32_t card = 0;
   if (type == ContainerType::kArray) {
     const auto* ac = AsArray();
     for (uint16_t i = 0; i < ac->size; i++) {
       bc->words[ac->data[i] >> 6] |= (1ULL << (ac->data[i] & 63));
     }
-    bc->card = ac->size;
+    card = ac->size;
     FreeArray(AsArray());
   } else {
     const auto* rc = AsRun();
     for (uint16_t i = 0; i < rc->n_runs; i++) {
       BitsetSetRangeWords(bc->words, rc->runs[i].start, static_cast<uint16_t>(rc->runs[i].End()));
     }
-    bc->card = rc->card;
+    card = rc->card;
     FreeRun(AsRun());
   }
   type = ContainerType::kBitset;
+  bitset_card = card;
   ptr = bc;
 }
 
@@ -523,13 +565,14 @@ void Container::ConvertToRun() {
     ptr = rc;
   } else {
     const auto* bc = AsBitset();
-    if (bc->card == 0) {
+    if (bitset_card == 0) {
       Destroy();
       return;
     }
-    auto* rc = RunsFromWords(bc->words, bc->card, CountRunsInBitset(bc->words));
+    auto* rc = RunsFromWords(bc->words, bitset_card, CountRunsInBitset(bc->words));
     FreeBitset(AsBitset());
     type = ContainerType::kRun;
+    bitset_card = 0;
     ptr = rc;
   }
 }
@@ -537,7 +580,7 @@ void Container::ConvertToRun() {
 void Container::Normalize() {
   if (Empty()) return;
   if (type == ContainerType::kBitset) {
-    if (AsBitset()->card <= kArrayMaxSize) {
+    if (bitset_card <= kArrayMaxSize) {
       ConvertToArray();
     }
   } else if (type == ContainerType::kRun) {
@@ -645,7 +688,7 @@ bool Container::Add(uint16_t x) {
       uint64_t& w = bc->words[x >> 6];
       if (w & mask) return false;
       w |= mask;
-      bc->card++;
+      bitset_card++;
       return true;
     }
     case ContainerType::kRun: {
@@ -704,10 +747,10 @@ bool Container::Remove(uint16_t x) {
       uint64_t& w = bc->words[x >> 6];
       if (!(w & mask)) return false;
       w &= ~mask;
-      bc->card--;
-      if (bc->card == 0) {
+      bitset_card--;
+      if (bitset_card == 0) {
         Destroy();
-      } else if (bc->card <= kArrayMaxSize) {
+      } else if (bitset_card <= kArrayMaxSize) {
         ConvertToArray();
       }
       return true;
@@ -780,8 +823,8 @@ uint32_t Container::AddRange(uint16_t start, uint16_t end) {
     auto* bc = AsBitset();
     uint32_t added = BitsetSetRangeWords(bc->words, start, end);
     if (added == 0) return 0;
-    bc->card += added;
-    if (bc->card == kContainerMaxCard) {
+    bitset_card += added;
+    if (bitset_card == kContainerMaxCard) {
       Destroy();
       Run16 full{0, 65535};
       *this = MakeRunFromRuns(&full, 1, kContainerMaxCard);
@@ -872,15 +915,16 @@ uint32_t Container::RemoveRange(uint16_t start, uint16_t end) {
       auto* bc = AsBitset();
       uint32_t removed = BitsetClearRangeWords(bc->words, start, end);
       if (removed == 0) return 0;
-      bc->card -= removed;
-      if (bc->card == 0) {
+      bitset_card -= removed;
+      if (bitset_card == 0) {
         Destroy();
-      } else if (bc->card <= kArrayMaxSize) {
+      } else if (bitset_card <= kArrayMaxSize) {
         uint32_t runs = CountRunsInBitset(bc->words);
-        if (PreferRuns(runs, bc->card)) {
-          auto* rc = RunsFromWords(bc->words, bc->card, runs);
+        if (PreferRuns(runs, bitset_card)) {
+          auto* rc = RunsFromWords(bc->words, bitset_card, runs);
           FreeBitset(bc);
           type = ContainerType::kRun;
+          bitset_card = 0;
           ptr = rc;
         } else {
           ConvertToArray();
@@ -932,21 +976,22 @@ int64_t Container::FlipRange(uint16_t start, uint16_t end) {
   if (type == ContainerType::kBitset) {
     auto* bc = AsBitset();
     int64_t delta = BitsetFlipRangeWords(bc->words, start, end);
-    bc->card = static_cast<uint32_t>(static_cast<int64_t>(bc->card) + delta);
-    if (bc->card == 0) {
+    bitset_card = static_cast<uint32_t>(static_cast<int64_t>(bitset_card) + delta);
+    if (bitset_card == 0) {
       Destroy();
-    } else if (bc->card == kContainerMaxCard) {
+    } else if (bitset_card == kContainerMaxCard) {
       Destroy();
       Run16 full{0, 65535};
       *this = MakeRunFromRuns(&full, 1, kContainerMaxCard);
     } else {
       uint32_t runs = CountRunsInBitset(bc->words);
-      if (PreferRuns(runs, bc->card)) {
-        auto* rc = RunsFromWords(bc->words, bc->card, runs);
+      if (PreferRuns(runs, bitset_card)) {
+        auto* rc = RunsFromWords(bc->words, bitset_card, runs);
         FreeBitset(bc);
         type = ContainerType::kRun;
+        bitset_card = 0;
         ptr = rc;
-      } else if (bc->card <= kArrayMaxSize) {
+      } else if (bitset_card <= kArrayMaxSize) {
         ConvertToArray();
       }
     }
@@ -990,7 +1035,7 @@ uint32_t Container::Cardinality() const {
     case ContainerType::kArray:
       return AsArray()->size;
     case ContainerType::kBitset:
-      return AsBitset()->card;
+      return bitset_card;
     case ContainerType::kRun:
       return AsRun()->card;
   }
@@ -1687,12 +1732,17 @@ Container RunAndBitset(const RunContainer* rc, const BitsetContainer* bc) {
 
 }  // namespace
 
-Container ContainerAnd(const Container& a, const Container& b) {
+void FreeRecycledBitset(BitsetContainer* bc) {
+  FreeBitset(bc);
+}
+
+Container ContainerAndReuse(const Container& a, const Container& b, BitsetContainer** reusable_bc) {
   if (a.Empty() || b.Empty()) return Container();
   if (a.type == ContainerType::kBitset && b.type == ContainerType::kBitset) {
-    uint64_t words[kBitsetWords];
-    uint32_t card = BitsetAnd(words, a.AsBitset()->words, b.AsBitset()->words);
-    return ContainerFromBitsetWords(words, card);
+    BitsetContainer* bc = (reusable_bc && *reusable_bc) ? *reusable_bc : AllocBitsetUninitialized();
+    if (reusable_bc && *reusable_bc == bc) *reusable_bc = nullptr;
+    uint32_t card = BitsetAnd(bc->words, a.AsBitset()->words, b.AsBitset()->words);
+    return ContainerFromOwnedBitset(bc, card, /*check_runs=*/false, reusable_bc);
   }
   if (a.type == ContainerType::kArray && b.type == ContainerType::kArray) {
     return ArrayAndArray(a.AsArray(), b.AsArray());
@@ -1718,6 +1768,10 @@ Container ContainerAnd(const Container& a, const Container& b) {
   return RunAndBitset(b.AsRun(), a.AsBitset());
 }
 
+Container ContainerAnd(const Container& a, const Container& b) {
+  return ContainerAndReuse(a, b, nullptr);
+}
+
 Container ContainerOr(const Container& a, const Container& b) {
   if (a.Empty()) return b.Clone();
   if (b.Empty()) return a.Clone();
@@ -1725,9 +1779,9 @@ Container ContainerOr(const Container& a, const Container& b) {
   if (b.Cardinality() == kContainerMaxCard) return b.Clone();
 
   if (a.type == ContainerType::kBitset && b.type == ContainerType::kBitset) {
-    uint64_t words[kBitsetWords];
-    uint32_t card = BitsetOr(words, a.AsBitset()->words, b.AsBitset()->words);
-    return ContainerFromBitsetWords(words, card);
+    auto* bc = AllocBitsetUninitialized();
+    uint32_t card = BitsetOr(bc->words, a.AsBitset()->words, b.AsBitset()->words);
+    return ContainerFromOwnedBitset(bc, card, /*check_runs=*/false);
   }
   if (a.type == ContainerType::kArray && b.type == ContainerType::kArray) {
     const auto* aa = a.AsArray();
@@ -1784,9 +1838,9 @@ Container ContainerXor(const Container& a, const Container& b) {
   if (b.Empty()) return a.Clone();
 
   if (a.type == ContainerType::kBitset && b.type == ContainerType::kBitset) {
-    uint64_t words[kBitsetWords];
-    uint32_t card = BitsetXor(words, a.AsBitset()->words, b.AsBitset()->words);
-    return ContainerFromBitsetWords(words, card);
+    auto* bc = AllocBitsetUninitialized();
+    uint32_t card = BitsetXor(bc->words, a.AsBitset()->words, b.AsBitset()->words);
+    return ContainerFromOwnedBitset(bc, card, /*check_runs=*/false);
   }
   if (a.type == ContainerType::kArray && b.type == ContainerType::kArray) {
     const auto* aa = a.AsArray();
@@ -1821,9 +1875,9 @@ Container ContainerAndNot(const Container& a, const Container& b) {
   if (b.Cardinality() == kContainerMaxCard) return Container();
 
   if (a.type == ContainerType::kBitset && b.type == ContainerType::kBitset) {
-    uint64_t words[kBitsetWords];
-    uint32_t card = BitsetAndNot(words, a.AsBitset()->words, b.AsBitset()->words);
-    return ContainerFromBitsetWords(words, card);
+    auto* bc = AllocBitsetUninitialized();
+    uint32_t card = BitsetAndNot(bc->words, a.AsBitset()->words, b.AsBitset()->words);
+    return ContainerFromOwnedBitset(bc, card, /*check_runs=*/false);
   }
   if (a.type == ContainerType::kArray && b.type == ContainerType::kArray) {
     const auto* aa = a.AsArray();

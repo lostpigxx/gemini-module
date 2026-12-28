@@ -623,15 +623,73 @@ void Roaring32::Defrag(DefragAllocFn fn, void* ctx) {
   DefragStep(fn, nullptr, ctx, true, 0, nullptr, &work);
 }
 
-// ======================================================================
-// Binary 32-bit operations
-// ======================================================================
+void Roaring32::Reserve(uint32_t cap) {
+  if (cap > capacity_) EnsureCap(cap);
+}
 
-Roaring32 Roaring32And(const Roaring32& a, const Roaring32& b) {
-  Roaring32 out;
+namespace {
+
+struct BitsetRecyclePool {
+  static constexpr size_t kInlineCap = 64;
+  BitsetContainer* inline_buf[kInlineCap];
+  size_t inline_len = 0;
+  std::vector<BitsetContainer*> overflow;
+
+  ~BitsetRecyclePool() {
+    for (size_t i = 0; i < inline_len; i++) FreeRecycledBitset(inline_buf[i]);
+    for (auto* bc : overflow) FreeRecycledBitset(bc);
+  }
+
+  void Push(BitsetContainer* bc) {
+    if (!bc) return;
+    if (inline_len < kInlineCap) {
+      inline_buf[inline_len++] = bc;
+    } else {
+      overflow.push_back(bc);
+    }
+  }
+
+  BitsetContainer* Pop() {
+    if (!overflow.empty()) {
+      auto* bc = overflow.back();
+      overflow.pop_back();
+      return bc;
+    }
+    if (inline_len > 0) return inline_buf[--inline_len];
+    return nullptr;
+  }
+};
+
+void AppendIntersectedContainer(Roaring32* out, BitsetRecyclePool* pool, uint16_t key, const Container& ca,
+                                const Container& cb) {
+  BitsetContainer* slot =
+      (ca.type == ContainerType::kBitset && cb.type == ContainerType::kBitset) ? pool->Pop() : nullptr;
+  Container c = ContainerAndReuse(ca, cb, &slot);
+  if (slot) pool->Push(slot);
+  if (!c.Empty()) out->AppendContainer(key, std::move(c));
+}
+
+template <class Fn>
+void ForEachCommonContainer(const Roaring32& a, const Roaring32& b, Fn&& on_match) {
+  const uint32_t na = a.NumContainers();
+  const uint32_t nb = b.NumContainers();
+  if (na > nb * 16U || nb > na * 16U) {
+    const Roaring32& small = (na <= nb) ? a : b;
+    const Roaring32& big = (na <= nb) ? b : a;
+    uint32_t j = 0;
+    for (uint32_t i = 0; i < small.NumContainers() && j < big.NumContainers(); i++) {
+      uint16_t ks = small.KeyAt(i);
+      j = GallopLowerBoundIndex(j, big.NumContainers(), ks, [&](uint32_t idx) { return big.KeyAt(idx); });
+      if (j < big.NumContainers() && big.KeyAt(j) == ks) {
+        on_match(ks, small.ContainerAt(i), big.ContainerAt(j));
+        j++;
+      }
+    }
+    return;
+  }
   uint32_t i = 0;
   uint32_t j = 0;
-  while (i < a.NumContainers() && j < b.NumContainers()) {
+  while (i < na && j < nb) {
     uint16_t ka = a.KeyAt(i);
     uint16_t kb = b.KeyAt(j);
     if (ka < kb) {
@@ -639,12 +697,52 @@ Roaring32 Roaring32And(const Roaring32& a, const Roaring32& b) {
     } else if (ka > kb) {
       j++;
     } else {
-      Container c = ContainerAnd(a.ContainerAt(i), b.ContainerAt(j));
-      if (!c.Empty()) out.AppendContainer(ka, std::move(c));
+      on_match(ka, a.ContainerAt(i), b.ContainerAt(j));
       i++;
       j++;
     }
   }
+}
+
+}  // namespace
+
+void Roaring32::AssignAnd(const Roaring32& a, const Roaring32& b) {
+  if (this == &a || this == &b) {
+    Roaring32 tmp;
+    tmp.AssignAnd(a, b);
+    *this = std::move(tmp);
+    return;
+  }
+  if (a.Empty() || b.Empty()) {
+    Clear();
+    return;
+  }
+  BitsetRecyclePool pool;
+  for (uint32_t idx = 0; idx < size_; idx++) {
+    if (auto* bc = containers_[idx].ReleaseBitset()) {
+      pool.Push(bc);
+    }
+    containers_[idx].~Container();
+  }
+  size_ = 0;
+  card_ = 0;
+
+  const uint32_t min_n = std::min(a.NumContainers(), b.NumContainers());
+  if (min_n > capacity_ && min_n <= 64) EnsureCap(min_n);
+
+  ForEachCommonContainer(a, b, [&](uint16_t key, const Container& ca, const Container& cb) {
+    AppendIntersectedContainer(this, &pool, key, ca, cb);
+  });
+  if (size_ == 0) Clear();
+}
+
+// ======================================================================
+// Binary 32-bit operations
+// ======================================================================
+
+Roaring32 Roaring32And(const Roaring32& a, const Roaring32& b) {
+  Roaring32 out;
+  out.AssignAnd(a, b);
   return out;
 }
 
