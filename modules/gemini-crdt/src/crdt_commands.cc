@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -748,98 +749,44 @@ size_t AutoCompact(ValkeyModuleCtx* ctx, ValkeyModuleString* key, CrdtObject* ob
   return rec;
 }
 
-int CmdMerge(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  ValkeyModule_AutoMemory(ctx);
-  if (argc != 3) return ValkeyModule_WrongArity(ctx);
-  int flags = Flags(ctx);
-  if (IsReplicaNode(flags) && !FromPrimaryOrLoading(flags)) return ValkeyModule_ReplyWithError(ctx, kErrReadonly);
-
-  Delta delta;
-  CrdtErr e = DecodeDelta(ArgView(argv[2]), &delta);
-  if (e != CrdtErr::kOk) {
-    if (e == CrdtErr::kInvalidPayload || e == CrdtErr::kUnsupportedVersion) {
-      GetCrdtMetrics().invalid_delta_rejections.fetch_add(1, std::memory_order_relaxed);
-    }
-    return ReplyCrdtErr(ctx, e, CrdtType::kNone);
-  }
-
-  OpenedKey k;
-  if (!OpenCrdtKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE, &k)) return VALKEYMODULE_OK;
-  if (k.obj) {
-    if (k.obj->type != delta.st.type) return ReplyWrongCrdtType(ctx, k.obj->type);
-    if (!BindingMatches(ctx, argv[1], k.obj)) return ReplyBindingMismatch(ctx);
-  }
-  uint64_t key_binding = k.obj ? k.obj->binding : KeyBinding(ValkeyModule_GetSelectedDb(ctx), ArgView(argv[1]));
+int RejectMerge(ValkeyModuleCtx* ctx, CrdtErr error, CrdtType type) {
   auto& m = GetCrdtMetrics();
-  CrdtProcessState& ps = GetCrdtProcessState();
-  // Reject delayed pre-fold deltas on a locally deleted multi-site key before it has recovered the
-  // remembered folded baseline (per-key lookup only so unrelated brand-new keys are never blocked).
-  if (ActsAsPrimary(flags)) {
-    uint64_t req_fg = 0;
-    DeletedGenInfo rec;
-    if (ps.RecallKeyGen(key_binding, &rec) && rec.HasRecovery()) req_fg = rec.folded_gen;
-    if (k.obj && k.obj->recovery.Active() && k.obj->recovery.required_folded_gen > req_fg) {
-      req_fg = k.obj->recovery.required_folded_gen;
-    }
-    if (req_fg > 0 && (!k.obj || k.obj->folded_gen < req_fg) && delta.st.folded_gen < req_fg &&
-        delta.st.write_gen <= req_fg) {
-      m.stale_base_rejections.fetch_add(1, std::memory_order_relaxed);
-      return ValkeyModule_ReplyWithError(ctx, kErrStale);
-    }
+  if (error == CrdtErr::kStale) m.stale_base_rejections.fetch_add(1, std::memory_order_relaxed);
+  if (error == CrdtErr::kInvalidPayload || error == CrdtErr::kUnsupportedVersion) {
+    m.invalid_delta_rejections.fetch_add(1, std::memory_order_relaxed);
   }
-  bool created = false;
-  CrdtObject* obj = k.obj;
-  if (!obj) {
-    obj = NewCrdtObject(CrdtType::kNone);
-    if (!obj) return ValkeyModule_ReplyWithError(ctx, "ERR out of memory");
-    obj->binding = key_binding;
-    created = true;
-  }
+  if (error == CrdtErr::kWriterLimit) m.writer_limit_rejections.fetch_add(1, std::memory_order_relaxed);
+  return ReplyCrdtErr(ctx, error, type);
+}
 
-  MergeStats stats;
-  e = obj->MergeExternal(delta, ps.epoch, &stats);
-  if (e != CrdtErr::kOk) {
-    CrdtType t = obj->type;
-    if (created) DestroyCrdtObject(obj);
-    if (e == CrdtErr::kStale) m.stale_base_rejections.fetch_add(1, std::memory_order_relaxed);
-    if (e == CrdtErr::kInvalidPayload) m.invalid_delta_rejections.fetch_add(1, std::memory_order_relaxed);
-    if (e == CrdtErr::kWriterLimit) m.writer_limit_rejections.fetch_add(1, std::memory_order_relaxed);
-    return ReplyCrdtErr(ctx, e, t);
-  }
-  m.merges.fetch_add(1, std::memory_order_relaxed);
-  if (ps.clock.Observe(delta.st.MaxTimestamp(), NowMs(), GetCrdtConfig().max_clock_drift_ms.load())) {
-    m.clock_drift_clamps.fetch_add(1, std::memory_order_relaxed);
-  }
-  RecordConflicts(ctx, stats.dot_conflicts, argv[1]);
+// On primaries only, reject delayed pre-fold deltas until this key recovers its remembered baseline.
+// Inspect both sources without persisting recovery changes for a rejected or duplicate merge.
+bool PredatesRecovery(uint64_t binding, const CrdtObject* obj, const CrdtState& incoming) {
+  DeletedGenInfo rec;
+  uint64_t required = 0;
+  if (GetCrdtProcessState().RecallKeyGen(binding, &rec) && rec.HasRecovery()) required = rec.folded_gen;
+  if (obj && obj->recovery.Active()) required = std::max(required, obj->recovery.required_folded_gen);
+  return required > 0 && (!obj || obj->folded_gen < required) && incoming.folded_gen < required &&
+         incoming.write_gen <= required;
+}
 
-  bool changed = stats.changed;
-  if (created) {
-    if (!changed || (obj->ctx.Empty() && obj->folded_gen == 0 && obj->write_gen == 0)) {
-      DestroyCrdtObject(obj);
-      obj = nullptr;
-      changed = false;
-    } else {
-      ValkeyModule_ModuleTypeSetValue(k.key, CrdtModuleType, obj);
-    }
-  }
-  if (changed) {
-    SignalModified(ctx, argv[1]);
-    m.merges_changed.fetch_add(1, std::memory_order_relaxed);
-    ValkeyModule_Replicate(ctx, "CRDT.MERGE", "ss", argv[1], argv[2]);
-    if (stats.data_changed) Notify(ctx, "crdt.merge", argv[1]);
-    const std::string& site = GetCrdtConfig().site_id;
-    // Always sync/clear recovery obligations on primaries, replicas, and AOF replay alike so
-    // replicas and AOF restarts retain identical protection as the primary.
-    if (obj) SyncAndCheckRecovery(obj, site);
-    if (ActsAsPrimary(flags)) {
-      if (GetCrdtConfig().auto_gc.load() && !site.empty()) {
-        AutoCollect(ctx, argv[1], obj, site);
-      }
-      CompactTombstonesToCap(ctx, argv[1], obj);
-      if (!site.empty()) AutoCompact(ctx, argv[1], obj, site);
-    }
-  }
+// Publish committed changes, including peer-only updates. Only changes to data generate a merge event.
+void PublishMerge(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, CrdtObject* obj, bool data_changed, bool primary) {
+  SignalModified(ctx, argv[1]);
+  GetCrdtMetrics().merges_changed.fetch_add(1, std::memory_order_relaxed);
+  ValkeyModule_Replicate(ctx, "CRDT.MERGE", "ss", argv[1], argv[2]);
+  if (data_changed) Notify(ctx, "crdt.merge", argv[1]);
 
+  const std::string& site = GetCrdtConfig().site_id;
+  // Replicas, AOF replay and slot import must track the same recovery obligations as the primary.
+  SyncAndCheckRecovery(obj, site);
+  if (!primary) return;
+  if (GetCrdtConfig().auto_gc.load() && !site.empty()) AutoCollect(ctx, argv[1], obj, site);
+  CompactTombstonesToCap(ctx, argv[1], obj);
+  if (!site.empty()) AutoCompact(ctx, argv[1], obj, site);
+}
+
+int ReplyMerge(ValkeyModuleCtx* ctx, const CrdtObject* obj, bool changed) {
   std::string enc;
   if (obj) {
     EncodeContext(obj->tables, obj->ctx, &enc, obj->write_gen, obj->folded_gen);
@@ -851,6 +798,58 @@ int CmdMerge(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   ValkeyModule_ReplyWithLongLong(ctx, changed ? 1 : 0);
   ValkeyModule_ReplyWithSimpleString(ctx, "context");
   return ValkeyModule_ReplyWithStringBuffer(ctx, enc.data(), enc.size());
+}
+
+int CmdMerge(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  ValkeyModule_AutoMemory(ctx);
+  if (argc != 3) return ValkeyModule_WrongArity(ctx);
+  int flags = Flags(ctx);
+  if (IsReplicaNode(flags) && !FromPrimaryOrLoading(flags)) return ValkeyModule_ReplyWithError(ctx, kErrReadonly);
+
+  Delta delta;
+  CrdtErr e = DecodeDelta(ArgView(argv[2]), &delta);
+  if (e != CrdtErr::kOk) return RejectMerge(ctx, e, CrdtType::kNone);
+
+  OpenedKey k;
+  if (!OpenCrdtKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE, &k)) return VALKEYMODULE_OK;
+  if (k.obj) {
+    if (k.obj->type != delta.st.type) return ReplyWrongCrdtType(ctx, k.obj->type);
+    if (!BindingMatches(ctx, argv[1], k.obj)) return ReplyBindingMismatch(ctx);
+  }
+  uint64_t binding = k.obj ? k.obj->binding : KeyBinding(ValkeyModule_GetSelectedDb(ctx), ArgView(argv[1]));
+  bool primary = ActsAsPrimary(flags);
+  if (primary && PredatesRecovery(binding, k.obj, delta.st)) return RejectMerge(ctx, CrdtErr::kStale, delta.st.type);
+
+  // Existing values are borrowed. Only a new value is ours to discard on rejection or no-op.
+  std::unique_ptr<CrdtObject, decltype(&DestroyCrdtObject)> pending(nullptr, DestroyCrdtObject);
+  CrdtObject* obj = k.obj;
+  if (!obj) {
+    pending.reset(NewCrdtObject(CrdtType::kNone));
+    if (!pending) return ValkeyModule_ReplyWithError(ctx, "ERR out of memory");
+    pending->binding = binding;
+    obj = pending.get();
+  }
+
+  auto& ps = GetCrdtProcessState();
+  MergeStats stats;
+  e = obj->MergeExternal(delta, ps.epoch, &stats);
+  if (e != CrdtErr::kOk) return RejectMerge(ctx, e, obj->type);
+
+  auto& m = GetCrdtMetrics();
+  m.merges.fetch_add(1, std::memory_order_relaxed);
+  if (ps.clock.Observe(delta.st.MaxTimestamp(), NowMs(), GetCrdtConfig().max_clock_drift_ms.load())) {
+    m.clock_drift_clamps.fetch_add(1, std::memory_order_relaxed);
+  }
+  RecordConflicts(ctx, stats.dot_conflicts, argv[1]);
+
+  if (!stats.changed) return ReplyMerge(ctx, k.obj, false);
+  if (pending) {
+    // A peer table alone does not create a key, but a generation watermark must survive.
+    if (obj->ctx.Empty() && obj->folded_gen == 0 && obj->write_gen == 0) return ReplyMerge(ctx, nullptr, false);
+    ValkeyModule_ModuleTypeSetValue(k.key, CrdtModuleType, pending.release());
+  }
+  PublishMerge(ctx, argv, obj, stats.data_changed, primary);
+  return ReplyMerge(ctx, obj, true);
 }
 
 int CmdGc(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
