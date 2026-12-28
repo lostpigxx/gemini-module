@@ -469,8 +469,7 @@ TEST(GraphAlgoTest, HybridPullPprMatchesSparsePushOnUnitAndWeightedGraphs) {
         ASSERT_EQ(ref->SetNode("pad_" + std::to_string(i), {}), GraphErr::kOk);
       }
       PprQuery ref_q = q;
-      ref_q.seeds = {
-          {ref->FindNodeId("v0"), 0.6}, {ref->FindNodeId("v5"), 0.3}, {ref->FindNodeId("v11"), 0.1}};
+      ref_q.seeds = {{ref->FindNodeId("v0"), 0.6}, {ref->FindNodeId("v5"), 0.3}, {ref->FindNodeId("v11"), 0.1}};
       auto push_res = ComputePPR(*ref, ref_q);
       ASSERT_EQ(pull_res.size(), push_res.size());
       for (size_t i = 0; i < pull_res.size(); ++i) {

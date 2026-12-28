@@ -128,8 +128,8 @@ bool Graph::MergeProps(RmVector<PropEntry>* target,
   return changed;
 }
 
-bool Graph::MergeLazyProps(LazyPropVec* target,
-                           const std::vector<std::pair<std::string_view, PropValue>>& incoming, bool replace_all) {
+bool Graph::MergeLazyProps(LazyPropVec* target, const std::vector<std::pair<std::string_view, PropValue>>& incoming,
+                           bool replace_all) {
   if (incoming.empty()) {
     if (!replace_all || target->empty()) return false;
     target->Reset();

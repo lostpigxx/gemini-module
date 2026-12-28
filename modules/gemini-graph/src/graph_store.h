@@ -162,9 +162,9 @@ struct PprPullCsr {
   size_t num_nodes = 0;
   RmVector<uint32_t> pull_offsets;  // size = num_nodes + 1
   RmVector<NodeId> pull_src;
-  RmVector<double> pull_w;          // populated when !unit
-  RmVector<double> inv_out_deg;     // populated when unit: 1.0 / out_deg (or 0.0 if dangling)
-  RmVector<uint8_t> has_out;        // populated when !unit: 1 if node has outgoing transition
+  RmVector<double> pull_w;       // populated when !unit
+  RmVector<double> inv_out_deg;  // populated when unit: 1.0 / out_deg (or 0.0 if dangling)
+  RmVector<uint8_t> has_out;     // populated when !unit: 1 if node has outgoing transition
 
   bool Matches(Direction d, const TimeFilter& tf, const std::vector<SymId>& sorted_types, bool is_unit,
                size_t n) const noexcept {
