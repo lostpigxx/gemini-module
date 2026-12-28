@@ -683,7 +683,7 @@ int64_t QuotaLimiter::ReadConcurrency(const Rule& rule, int64_t now_ms, int64_t 
   auto index = indexed_->slot_expiries.find(rule.config.name);
   if (index == indexed_->slot_expiries.end()) return active;
   const auto& slots = index->second;
-  if (slots.empty()) return active;
+  if (slots.empty()) return 0;
   latest = slots.rbegin()->first;
   if (latest <= now_ms) return 0;
   auto first = slots.begin();

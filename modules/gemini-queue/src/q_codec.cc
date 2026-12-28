@@ -151,9 +151,9 @@ struct DecodedMetadata {
   uint32_t pending_deps = 0;
 
   bool Empty() const {
-    return result_sv.empty() && last_error_sv.empty() && dedup_key_sv.empty() && dlq_seq == 0 &&
-           completed_at_ms == 0 && terminal_expire_at_ms == 0 && backoff_base_ms == 0 &&
-           backoff_max_ms == kDefaultBackoffMaxMs && pending_deps == 0;
+    return result_sv.empty() && last_error_sv.empty() && dedup_key_sv.empty() && dlq_seq == 0 && completed_at_ms == 0 &&
+           terminal_expire_at_ms == 0 && backoff_base_ms == 0 && backoff_max_ms == kDefaultBackoffMaxMs &&
+           pending_deps == 0;
   }
 
   void Apply(JobRecord& j) const {

@@ -105,7 +105,7 @@ class CompactRmString {
     char* p = HeapPtr();
     if (void* moved = fn(ctx, p)) {
       char* mp = static_cast<char*>(moved);
-      std::memcpy(raw_, &mp, sizeof(mp));
+      std::memcpy(raw_, static_cast<const void*>(&mp), sizeof(mp));
     }
   }
 
@@ -116,7 +116,7 @@ class CompactRmString {
   bool IsHeap() const noexcept { return (raw_[15] & kHeapFlag) != 0; }
   char* HeapPtr() const noexcept {
     char* p = nullptr;
-    std::memcpy(&p, raw_, sizeof(p));
+    std::memcpy(static_cast<void*>(&p), raw_, sizeof(p));
     return p;
   }
   uint32_t HeapLen() const noexcept {
@@ -125,7 +125,7 @@ class CompactRmString {
     return n;
   }
   void SetHeap(char* p, uint32_t n) noexcept {
-    std::memcpy(raw_, &p, sizeof(p));
+    std::memcpy(raw_, static_cast<const void*>(&p), sizeof(p));
     std::memcpy(raw_ + sizeof(char*), &n, sizeof(n));
     raw_[12] = raw_[13] = raw_[14] = 0;
     raw_[15] = kHeapFlag;
@@ -786,10 +786,9 @@ class QueueEngine {
   bool HasDueBackgroundWork(int64_t now_ms, const QueueLimits& limits) const noexcept {
     return (!delay_heap_.empty() && delay_heap_.front().at_ms <= now_ms) ||
            (!lease_heap_.empty() && lease_heap_.front().at_ms <= now_ms) ||
-           (!terminal_heap_.empty() &&
-            (counts_.TotalTerminal() > limits.max_completed ||
-             (terminal_heap_.front().at_ms != std::numeric_limits<int64_t>::max() &&
-              terminal_heap_.front().at_ms <= now_ms))) ||
+           (!terminal_heap_.empty() && (counts_.TotalTerminal() > limits.max_completed ||
+                                        (terminal_heap_.front().at_ms != std::numeric_limits<int64_t>::max() &&
+                                         terminal_heap_.front().at_ms <= now_ms))) ||
            (!dedup_heap_.empty() && dedup_heap_.front().expire_at_ms <= now_ms);
   }
 
