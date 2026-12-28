@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### RateLimit lease scaling and Queue dequeue/memory optimization
+
+- `gemini-ratelimit`: Added an O(1) earliest-expiry fast path in `ReadConcurrency` and `ActiveLeaseCountAt` when no indexed lease has expired yet, and eliminated redundant `ReadConcurrency`/`EvaluateRule` re-evaluations on already-rejected rules in `EvaluateCosts`.
+- `gemini-queue`: Introduced 16-byte exact-size `CompactRmString` (15-byte inline SSO + exact-size heap allocation with active defrag support) for `job_id`, `payload`, and inline `worker_id` (eliminating per-job 240 B `JobExtra` heap allocations during `Q.DEQUEUE`), shrank `ReadyEntry` from 24 B to 16 B by dropping redundant `gen`, and added a due-head fast short-circuit in `DequeueViews` before invoking `Tick`.
+
 ### Graph PPR, subgraph, and edge storage optimization
 
 - `gemini-graph`: Added a Hybrid Sparse-Push to Transposed Dense-Pull transition with a mutation-invalidated `PprPullCsr` cache and fused L1 convergence tracking in `ComputePPR`, upgraded `ExtractSubgraph`'s `FlatIdSet` to a 256-slot stack-inline hash set, and shrank `EdgeRecord` from 80 B to a single 64 B cache line via lazy `LazyPropVec` edge property allocation (with active defrag support).

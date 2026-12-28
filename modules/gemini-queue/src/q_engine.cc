@@ -163,7 +163,7 @@ void QueueEngine::DecCount(JobState s) {
 
 void QueueEngine::PushReady(uint32_t slot_id) {
   const JobSlot& slot = slots_[slot_id];
-  ready_heap_.push_back(ReadyEntry{slot.job.priority, slot.job.ready_seq, slot_id, slot.gen});
+  ready_heap_.push_back(ReadyEntry{slot.job.ready_seq, slot.job.priority, slot_id});
   std::push_heap(ready_heap_.begin(), ready_heap_.end(), ReadyCmp{});
 }
 
@@ -230,7 +230,7 @@ void QueueEngine::MaybeCompactReadyHeap() {
   fresh.reserve(counts_.ready);
   for (uint32_t i = 0; i < slots_.size(); ++i) {
     if (slots_[i].occupied && slots_[i].job.state == JobState::kReady) {
-      fresh.push_back(ReadyEntry{slots_[i].job.priority, slots_[i].job.ready_seq, i, slots_[i].gen});
+      fresh.push_back(ReadyEntry{slots_[i].job.ready_seq, slots_[i].job.priority, i});
     }
   }
   std::make_heap(fresh.begin(), fresh.end(), ReadyCmp{});
@@ -386,7 +386,7 @@ void QueueEngine::RegisterDedup(uint32_t slot_id, int64_t expire_at_ms) {
   const JobRecord& job = slot.job;
   if (expire_at_ms == 0 && job.state == JobState::kDead) return;
   const auto& key = job.extra->dedup_key;
-  DedupRecord rec{slot_id, slot.gen, job.create_seq, expire_at_ms, job.state, job.job_id};
+  DedupRecord rec{slot_id, slot.gen, job.create_seq, expire_at_ms, job.state, ToRmString(job.job_id.View())};
   dedup_map_.insert_or_assign(key, std::move(rec));
   if (expire_at_ms > 0) {
     dedup_heap_.push_back(DedupHeapEntry{expire_at_ms, key});
@@ -403,7 +403,7 @@ void QueueEngine::AttachPendingParents(uint32_t slot_id, const std::vector<uint3
   ex->pending_deps = static_cast<uint32_t>(parents.size());
   ex->unresolved_deps.reserve(parents.size());
   for (uint32_t pslot : parents) {
-    ex->unresolved_deps.insert(slots_[pslot].job.job_id);
+    ex->unresolved_deps.insert(ToRmString(slots_[pslot].job.job_id.View()));
     slots_[pslot].job.EnsureExtra()->dependents.push_back(SlotRef{slot_id, slot.gen});
   }
   IncCount(JobState::kPending);
@@ -653,10 +653,11 @@ void QueueEngine::ResolveDependency(uint32_t slot_id, const RmString& parent_id,
 // updates indexes, so the parent's ID remains valid throughout the loop.
 void QueueEngine::HandleParentCompleted(JobRecord& parent, int64_t now_ms, AckResult& result) {
   if (!parent.extra || parent.extra->dependents.empty()) return;
+  RmString parent_id = ToRmString(parent.job_id.View());
   for (const SlotRef& ref : TakeOrderedDependents(*parent.extra)) {
     if (!IsValidRef(ref.slot_id, ref.gen)) continue;
     if (slots_[ref.slot_id].job.state != JobState::kPending) continue;
-    ResolveDependency(ref.slot_id, parent.job_id, now_ms, &result.unblocked_ready, &result.unblocked_delayed);
+    ResolveDependency(ref.slot_id, parent_id, now_ms, &result.unblocked_ready, &result.unblocked_delayed);
   }
 }
 
@@ -674,7 +675,7 @@ void QueueEngine::HandleParentFailed(uint32_t initial_parent_slot, int64_t now_m
     if (pslot >= slots_.size() || !slots_[pslot].occupied) continue;
     JobExtra* pex = slots_[pslot].job.extra;
     if (!pex || pex->dependents.empty()) continue;
-    const RmString& parent_id = slots_[pslot].job.job_id;
+    RmString parent_id = ToRmString(slots_[pslot].job.job_id.View());
     for (const SlotRef& ref : TakeOrderedDependents(*pex)) {
       if (!IsValidRef(ref.slot_id, ref.gen)) continue;
       JobRecord& child = slots_[ref.slot_id].job;
@@ -740,8 +741,8 @@ uint32_t QueueEngine::CreateEnqueuedJob(const EnqueueOpts& opts, std::string_vie
                                         int64_t now_ms) {
   uint32_t slot_id = AllocSlot();
   JobRecord& job = slots_[slot_id].job;
-  job.job_id = ToRmString(job_id);
-  job.payload = ToRmString(opts.payload);
+  job.job_id.assign(job_id);
+  job.payload.assign(opts.payload);
   job.priority = opts.priority;
   job.create_seq = ++next_create_seq_;
   job.created_at_ms = now_ms;
@@ -882,7 +883,7 @@ size_t QueueEngine::DequeueViews(uint32_t count, std::string_view worker_id, int
                                  uint64_t lease_seed) {
   if (count == 0 || paused_) return 0;
 
-  if (!delay_heap_.empty() || !lease_heap_.empty() || !terminal_heap_.empty() || !dedup_heap_.empty()) {
+  if (HasDueBackgroundWork(now_ms, limits)) {
     TickResult tr = Tick(now_ms, kDefaultInlineTickBatch, limits);
     if (tick_out) *tick_out = tr;
   } else if (tick_out) {
@@ -903,7 +904,7 @@ size_t QueueEngine::DequeueViews(uint32_t count, std::string_view worker_id, int
     std::pop_heap(ready_heap_.begin(), ready_heap_.end(), ReadyCmp{});
     ready_heap_.pop_back();
 
-    if (!IsValidRef(top.slot_id, top.gen)) continue;
+    if (top.slot_id >= slots_.size() || !slots_[top.slot_id].occupied) continue;
     JobRecord& job = slots_[top.slot_id].job;
     if (job.state != JobState::kReady || job.ready_seq != top.ready_seq) continue;
 
@@ -919,9 +920,9 @@ size_t QueueEngine::DequeueViews(uint32_t count, std::string_view worker_id, int
     job.active_ttl_ms = ttl;
     job.lease_expire_at_ms = SaturatingAddI64(now_ms, ttl);
     if (has_worker) {
-      job.EnsureExtra()->worker_id.assign(worker_id);
-    } else if (job.extra) {
-      job.extra->worker_id.clear();
+      job.worker_id.assign(worker_id);
+    } else {
+      job.worker_id.clear();
     }
     IncCount(JobState::kActive);
     PushLease(top.slot_id);
@@ -986,7 +987,7 @@ AckResult QueueEngine::Ack(std::string_view job_id, uint64_t lease_id, bool chec
   job.lease_id = 0;
   job.active_ttl_ms = 0;
   job.lease_expire_at_ms = 0;
-  if (job.extra) job.extra->worker_id.clear();
+  job.worker_id.clear();
   stats_.acked++;
 
   ClearLifecycleDedup(slot_id);
@@ -1026,7 +1027,7 @@ NackResult QueueEngine::Nack(std::string_view job_id, uint64_t lease_id, bool ch
   job.lease_id = 0;
   job.active_ttl_ms = 0;
   job.lease_expire_at_ms = 0;
-  if (job.extra) job.extra->worker_id.clear();
+  job.worker_id.clear();
   if (!error_msg.empty()) {
     job.EnsureExtra()->last_error.assign(error_msg);
   }
@@ -1122,7 +1123,7 @@ CancelResult QueueEngine::Cancel(std::string_view job_id, bool force_active, int
   job.lease_id = 0;
   job.active_ttl_ms = 0;
   job.lease_expire_at_ms = 0;
-  if (job.extra) job.extra->worker_id.clear();
+  job.worker_id.clear();
   stats_.cancelled++;
   ClearLifecycleDedup(slot_id);
 
@@ -1162,7 +1163,7 @@ uint32_t QueueEngine::ExpireDueLease(int64_t now_ms, TickResult& res) {
   job.active_ttl_ms = 0;
   job.lease_expire_at_ms = 0;
   JobExtra* ex = job.EnsureExtra();
-  ex->worker_id.clear();
+  job.worker_id.clear();
   ex->last_error.assign("lease expired");
   stats_.expired_leases++;
 
@@ -1686,7 +1687,7 @@ static bool ValidDecodedDependencies(const JobRecord& job) {
     std::unordered_set<std::string_view> seen;
     seen.reserve(dep_cnt);
     for (const auto& d : job.extra->deps) {
-      if (d.empty() || d == job.job_id || !seen.insert(d.View()).second) {
+      if (d.empty() || d.View() == job.job_id.View() || !seen.insert(d.View()).second) {
         return false;
       }
     }
@@ -1763,7 +1764,8 @@ QErr QueueEngine::FinalizeDecode() {
         delay_heap_.push_back(TimeEntry{job.visible_at_ms, job.create_seq, i, slots_[i].gen});
         break;
       case JobState::kReady:
-        ready_heap_.push_back(ReadyEntry{job.priority, job.ready_seq, i, slots_[i].gen});
+        if (job.ready_seq > next_ready_seq_) next_ready_seq_ = job.ready_seq;
+        ready_heap_.push_back(ReadyEntry{job.ready_seq, job.priority, i});
         break;
       case JobState::kActive:
         lease_heap_.push_back(TimeEntry{job.lease_expire_at_ms, job.lease_id, i, slots_[i].gen});
