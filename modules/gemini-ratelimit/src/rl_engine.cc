@@ -625,6 +625,7 @@ size_t QuotaLimiter::ActiveLeaseCountAt(int64_t now_ms) const {
     return active;
   }
   if (indexed_->lease_expiries.empty() || indexed_->lease_expiries.rbegin()->first <= now_ms) return 0;
+  if (indexed_->lease_expiries.begin()->first > now_ms) return indexed_->leases.size();
   size_t active = indexed_->leases.size();
   for (const auto& [expiry, count] : indexed_->lease_expiries) {
     if (expiry > now_ms) break;
@@ -682,11 +683,15 @@ int64_t QuotaLimiter::ReadConcurrency(const Rule& rule, int64_t now_ms, int64_t 
   auto index = indexed_->slot_expiries.find(rule.config.name);
   if (index == indexed_->slot_expiries.end()) return active;
   const auto& slots = index->second;
-  const auto first = slots.upper_bound(now_ms);
-  if (first == slots.end()) return 0;
+  if (slots.empty()) return 0;
   latest = slots.rbegin()->first;
-  for (auto it = slots.begin(); it != first; ++it) {
-    active = std::max<int64_t>(0, ClampI64(active - it->second));
+  if (latest <= now_ms) return 0;
+  auto first = slots.begin();
+  if (first->first <= now_ms) {
+    first = slots.upper_bound(now_ms);
+    for (auto it = slots.begin(); it != first; ++it) {
+      active = std::max<int64_t>(0, ClampI64(active - it->second));
+    }
   }
   // When a limit was lowered, include the excess slots already in use.
   auto missing = static_cast<Int128>(active) + cost - rule.config.limit;
@@ -740,7 +745,7 @@ static RlErr EvaluateSlidingWindow(const Rule& rule, int64_t cost, int64_t now_m
     } else {
       eval_out->retry_after_ms = std::max<int64_t>(1, cfg.period_ms - elapsed);
     }
-    eval_out->reset_after_ms = cfg.period_ms - elapsed;
+    eval_out->reset_after_ms = (curr_cnt > 0 || prev_cnt > 0) ? (cfg.period_ms - elapsed) : 0;
   }
   return RlErr::kOk;
 }
@@ -911,11 +916,11 @@ RlErr QuotaLimiter::EvaluateCosts(const RuleCostView* costs, size_t num_costs, c
 
   if (!out->allowed) {
     // Report actual balances after atomic rejection, retaining individual
-    // admission and retry decisions.
+    // admission and retry decisions. Rejected rules already reflect unmodified balances.
     out->reset_after_ms = 0;
     for (size_t i = 0; i < num_costs; ++i) {
       auto& result = out->rules[i];
-      if (costs[i].cost > 0) {
+      if (result.allowed && costs[i].cost > 0) {
         const Rule& current = rules_[static_cast<size_t>(indices[i])];
         int64_t ready = now_ms;
         int64_t latest = now_ms;

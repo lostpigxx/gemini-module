@@ -144,16 +144,16 @@ namespace {
 // The wire format interleaves inline job fields with sparse metadata. Borrow
 // the strings until we know whether this job needs a JobExtra allocation.
 struct DecodedMetadata {
-  std::string_view result_sv, last_error_sv, worker_id_sv, dedup_key_sv;
+  std::string_view result_sv, last_error_sv, dedup_key_sv;
   uint64_t dlq_seq = 0;
   int64_t completed_at_ms = 0, terminal_expire_at_ms = 0;
   int64_t backoff_base_ms = 0, backoff_max_ms = kDefaultBackoffMaxMs;
   uint32_t pending_deps = 0;
 
   bool Empty() const {
-    return result_sv.empty() && last_error_sv.empty() && worker_id_sv.empty() && dedup_key_sv.empty() && dlq_seq == 0 &&
-           completed_at_ms == 0 && terminal_expire_at_ms == 0 && backoff_base_ms == 0 &&
-           backoff_max_ms == kDefaultBackoffMaxMs && pending_deps == 0;
+    return result_sv.empty() && last_error_sv.empty() && dedup_key_sv.empty() && dlq_seq == 0 && completed_at_ms == 0 &&
+           terminal_expire_at_ms == 0 && backoff_base_ms == 0 && backoff_max_ms == kDefaultBackoffMaxMs &&
+           pending_deps == 0;
   }
 
   void Apply(JobRecord& j) const {
@@ -161,7 +161,6 @@ struct DecodedMetadata {
     JobExtra* ex = j.EnsureExtra();
     if (!result_sv.empty()) ex->result.assign(result_sv);
     if (!last_error_sv.empty()) ex->last_error.assign(last_error_sv);
-    if (!worker_id_sv.empty()) ex->worker_id.assign(worker_id_sv);
     if (!dedup_key_sv.empty()) ex->dedup_key.assign(dedup_key_sv);
     ex->dlq_seq = dlq_seq;
     ex->completed_at_ms = completed_at_ms;
@@ -202,8 +201,15 @@ bool ReadDependencies(gemini::BinReader& r, JobRecord& j) {
 }
 
 bool ReadJobIdentity(gemini::BinReader& r, JobRecord& j, DecodedMetadata& meta) {
-  return r.ReadLengthPrefixed(&j.job_id) && r.ReadLengthPrefixed(&j.payload) && r.ReadBytes(&meta.result_sv) &&
-         r.ReadBytes(&meta.last_error_sv) && r.ReadBytes(&meta.worker_id_sv) && r.ReadBytes(&meta.dedup_key_sv);
+  std::string_view job_id_sv, payload_sv, worker_id_sv;
+  if (!r.ReadBytes(&job_id_sv) || !r.ReadBytes(&payload_sv) || !r.ReadBytes(&meta.result_sv) ||
+      !r.ReadBytes(&meta.last_error_sv) || !r.ReadBytes(&worker_id_sv) || !r.ReadBytes(&meta.dedup_key_sv)) {
+    return false;
+  }
+  j.job_id.assign(job_id_sv);
+  j.payload.assign(payload_sv);
+  j.worker_id.assign(worker_id_sv);
+  return true;
 }
 
 bool ReadJobTiming(gemini::BinReader& r, JobRecord& j, DecodedMetadata& meta) {

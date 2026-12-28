@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <new>
 #include <string>
@@ -29,18 +30,130 @@ using RmVector = gemini::DefragVector<T>;
 
 inline constexpr uint32_t kQueueNoSlot = std::numeric_limits<uint32_t>::max();
 
+// 16-byte compact exact-size string with 15-byte inline SSO, zero capacity
+// over-allocation for >15B strings, strict-aliasing safe storage, and defrag support.
+class CompactRmString {
+ public:
+  static constexpr size_t kSsoMax = 15;
+  static constexpr uint8_t kHeapFlag = 0x80u;
+
+  CompactRmString() noexcept { raw_[15] = 0; }
+  CompactRmString(const char* p, size_t n) {
+    raw_[15] = 0;
+    assign(p, n);
+  }
+  explicit CompactRmString(std::string_view sv) : CompactRmString(sv.data(), sv.size()) {}
+  ~CompactRmString() noexcept { ResetHeap(); }
+
+  CompactRmString(const CompactRmString& o) {
+    raw_[15] = 0;
+    assign(o.View());
+  }
+  CompactRmString& operator=(const CompactRmString& o) {
+    if (this != &o) assign(o.View());
+    return *this;
+  }
+  CompactRmString(CompactRmString&& o) noexcept {
+    std::memcpy(raw_, o.raw_, sizeof(raw_));
+    o.raw_[15] = 0;
+  }
+  CompactRmString& operator=(CompactRmString&& o) noexcept {
+    if (this != &o) {
+      ResetHeap();
+      std::memcpy(raw_, o.raw_, sizeof(raw_));
+      o.raw_[15] = 0;
+    }
+    return *this;
+  }
+
+  void assign(std::string_view sv) { assign(sv.data(), sv.size()); }
+  void assign(const char* p, size_t n) {
+    if (n <= kSsoMax) {
+      uint8_t tmp[kSsoMax];
+      if (n > 0) std::memcpy(tmp, p, n);
+      ResetHeap();
+      if (n > 0) std::memcpy(raw_, tmp, n);
+      raw_[15] = static_cast<uint8_t>(n);
+      return;
+    }
+    if (n > std::numeric_limits<uint32_t>::max()) std::abort();
+    if (IsHeap() && HeapLen() == n) {
+      if (HeapPtr() != p) std::memmove(HeapPtr(), p, n);
+      return;
+    }
+    char* buf = static_cast<char*>(RMAlloc(n));
+    if (!buf) std::abort();
+    std::memcpy(buf, p, n);
+    ResetHeap();
+    SetHeap(buf, static_cast<uint32_t>(n));
+  }
+
+  void clear() noexcept {
+    ResetHeap();
+    raw_[15] = 0;
+  }
+
+  const char* data() const noexcept { return IsHeap() ? HeapPtr() : reinterpret_cast<const char*>(raw_); }
+  size_t size() const noexcept { return IsHeap() ? static_cast<size_t>(HeapLen()) : static_cast<size_t>(raw_[15]); }
+  bool empty() const noexcept { return size() == 0; }
+  std::string_view View() const noexcept { return std::string_view(data(), size()); }
+
+  size_t HeapBytes() const noexcept { return IsHeap() ? RMMallocSize(HeapPtr(), HeapLen()) : 0; }
+
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept {
+    if (!IsHeap() || !fn) return;
+    char* p = HeapPtr();
+    if (void* moved = fn(ctx, p)) {
+      uintptr_t addr = reinterpret_cast<uintptr_t>(moved);
+      std::memcpy(raw_, &addr, sizeof(addr));
+    }
+  }
+
+  bool operator==(std::string_view sv) const noexcept { return View() == sv; }
+  bool operator==(const CompactRmString& o) const noexcept { return View() == o.View(); }
+
+ private:
+  bool IsHeap() const noexcept { return (raw_[15] & kHeapFlag) != 0; }
+  char* HeapPtr() const noexcept {
+    uintptr_t addr = 0;
+    std::memcpy(&addr, raw_, sizeof(addr));
+    return reinterpret_cast<char*>(addr);
+  }
+  uint32_t HeapLen() const noexcept {
+    uint32_t n = 0;
+    std::memcpy(&n, raw_ + sizeof(char*), sizeof(n));
+    return n;
+  }
+  void SetHeap(char* p, uint32_t n) noexcept {
+    uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+    std::memcpy(raw_, &addr, sizeof(addr));
+    std::memcpy(raw_ + sizeof(char*), &n, sizeof(n));
+    raw_[12] = raw_[13] = raw_[14] = 0;
+    raw_[15] = kHeapFlag;
+  }
+  void ResetHeap() noexcept {
+    if (IsHeap()) {
+      RMFreeSized(HeapPtr(), HeapLen());
+      raw_[15] = 0;
+    }
+  }
+
+  alignas(char*) uint8_t raw_[16];
+};
+static_assert(sizeof(char*) == 8, "CompactRmString requires 64-bit pointers");
+static_assert(sizeof(CompactRmString) == 16, "CompactRmString must stay 16 bytes");
+
 struct SlotRef {
   uint32_t slot_id = 0;
   uint32_t gen = 0;
 };
 
 // Cold optional fields allocated lazily via RMAlloc only when set (DAG, dedup,
-// worker_id, result, error, backoff, terminal timestamps, or DLQ metadata).
-// Standard queued FIFO/priority/delayed jobs keep extra == nullptr.
+// result, error, backoff, terminal timestamps, or DLQ metadata).
+// Standard queued and active FIFO/priority/delayed jobs keep extra == nullptr.
 struct JobExtra {
   RmString result;
   RmString last_error;
-  RmString worker_id;
   RmString dedup_key;
 
   RmVector<RmString> deps;
@@ -62,7 +175,6 @@ struct JobExtra {
   void Defrag(DefragAllocFn fn, void* ctx) noexcept {
     result.Defrag(fn, ctx);
     last_error.Defrag(fn, ctx);
-    worker_id.Defrag(fn, ctx);
     dedup_key.Defrag(fn, ctx);
     deps.Defrag(fn, ctx);
     unresolved_deps.Defrag(fn, ctx);
@@ -71,7 +183,7 @@ struct JobExtra {
 
   size_t MemoryUsage() const noexcept {
     size_t mem = sizeof(JobExtra);
-    mem += result.HeapBytes() + last_error.HeapBytes() + worker_id.HeapBytes() + dedup_key.HeapBytes();
+    mem += result.HeapBytes() + last_error.HeapBytes() + dedup_key.HeapBytes();
     mem += deps.HeapBytes();
     for (const auto& d : deps) mem += d.HeapBytes();
     mem += unresolved_deps.HeapBytes();
@@ -85,8 +197,9 @@ struct JobRecord {
   static constexpr uint8_t kFlagKeepCompleted = 1u << 0;
   static constexpr uint8_t kFlagHasLifecycleDedup = 1u << 1;
 
-  RmString job_id;
-  RmString payload;
+  CompactRmString job_id;
+  CompactRmString payload;
+  CompactRmString worker_id;
   JobExtra* extra = nullptr;
 
   uint64_t create_seq = 0;
@@ -117,6 +230,7 @@ struct JobRecord {
   JobRecord(JobRecord&& o) noexcept
       : job_id(std::move(o.job_id)),
         payload(std::move(o.payload)),
+        worker_id(std::move(o.worker_id)),
         extra(o.extra),
         create_seq(o.create_seq),
         ready_seq(o.ready_seq),
@@ -142,6 +256,7 @@ struct JobRecord {
       FreeExtra();
       job_id = std::move(o.job_id);
       payload = std::move(o.payload);
+      worker_id = std::move(o.worker_id);
       extra = o.extra;
       o.extra = nullptr;
       create_seq = o.create_seq;
@@ -201,7 +316,7 @@ struct JobRecord {
 
   std::string_view ResultView() const noexcept { return extra ? extra->result.View() : std::string_view{}; }
   std::string_view LastErrorView() const noexcept { return extra ? extra->last_error.View() : std::string_view{}; }
-  std::string_view WorkerIdView() const noexcept { return extra ? extra->worker_id.View() : std::string_view{}; }
+  std::string_view WorkerIdView() const noexcept { return worker_id.View(); }
   std::string_view DedupKeyView() const noexcept { return extra ? extra->dedup_key.View() : std::string_view{}; }
   int64_t BackoffBaseMs() const noexcept { return extra ? extra->backoff_base_ms : 0; }
   int64_t BackoffMaxMs() const noexcept { return extra ? extra->backoff_max_ms : kDefaultBackoffMaxMs; }
@@ -212,13 +327,14 @@ struct JobRecord {
   uint32_t StaleDependents() const noexcept { return extra ? extra->stale_dependents : 0; }
 
   size_t HeapBytes() const noexcept {
-    return job_id.HeapBytes() + payload.HeapBytes() + (extra ? extra->MemoryUsage() : 0);
+    return job_id.HeapBytes() + payload.HeapBytes() + worker_id.HeapBytes() + (extra ? extra->MemoryUsage() : 0);
   }
 
   JobRecord CloneWithoutDependents() const {
     JobRecord dst;
     dst.job_id = job_id;
     dst.payload = payload;
+    dst.worker_id = worker_id;
     dst.create_seq = create_seq;
     dst.ready_seq = ready_seq;
     dst.created_at_ms = created_at_ms;
@@ -236,16 +352,14 @@ struct JobRecord {
     dst.on_dep_fail = on_dep_fail;
     dst.flags = flags;
     if (extra) {
-      const bool need_extra = !extra->result.empty() || !extra->last_error.empty() || !extra->worker_id.empty() ||
-                              !extra->dedup_key.empty() || !extra->deps.empty() || !extra->unresolved_deps.empty() ||
-                              extra->backoff_base_ms != 0 || extra->backoff_max_ms != kDefaultBackoffMaxMs ||
-                              extra->completed_at_ms != 0 || extra->terminal_expire_at_ms != 0 || extra->dlq_seq != 0 ||
-                              extra->pending_deps != 0;
+      const bool need_extra = !extra->result.empty() || !extra->last_error.empty() || !extra->dedup_key.empty() ||
+                              !extra->deps.empty() || !extra->unresolved_deps.empty() || extra->backoff_base_ms != 0 ||
+                              extra->backoff_max_ms != kDefaultBackoffMaxMs || extra->completed_at_ms != 0 ||
+                              extra->terminal_expire_at_ms != 0 || extra->dlq_seq != 0 || extra->pending_deps != 0;
       if (need_extra) {
         JobExtra* dex = dst.EnsureExtra();
         dex->result = extra->result;
         dex->last_error = extra->last_error;
-        dex->worker_id = extra->worker_id;
         dex->dedup_key = extra->dedup_key;
         dex->deps = extra->deps;
         dex->unresolved_deps = extra->unresolved_deps;
@@ -263,6 +377,7 @@ struct JobRecord {
   void Defrag(DefragAllocFn fn, void* ctx) noexcept {
     job_id.Defrag(fn, ctx);
     payload.Defrag(fn, ctx);
+    worker_id.Defrag(fn, ctx);
     if (extra) {
       if (fn) {
         if (void* np = fn(ctx, extra)) {
@@ -566,12 +681,14 @@ class QueueEngine {
   static constexpr uint32_t kNoSlot = kQueueNoSlot;
   using JobSlot = QueueJobSlot;
 
+  // 16-byte compact ready-heap entry (4 entries per 64B cache line).
+  // Monotonic ready_seq uniquely identifies each ready transition across slot reuse.
   struct ReadyEntry {
-    int32_t priority = 0;
     uint64_t ready_seq = 0;
+    int32_t priority = 0;
     uint32_t slot_id = 0;
-    uint32_t gen = 0;
   };
+  static_assert(sizeof(ReadyEntry) == 16, "ReadyEntry must stay compact at 16 bytes");
 
   struct TimeEntry {
     int64_t at_ms = 0;
@@ -667,6 +784,15 @@ class QueueEngine {
   int64_t ComputeRetryDelayMs(const JobRecord& job) const;
   JobSnapshot BuildSnapshot(uint32_t slot_id) const;
 
+  bool HasDueBackgroundWork(int64_t now_ms, const QueueLimits& limits) const noexcept {
+    return (!delay_heap_.empty() && delay_heap_.front().at_ms <= now_ms) ||
+           (!lease_heap_.empty() && lease_heap_.front().at_ms <= now_ms) ||
+           (!terminal_heap_.empty() && (counts_.TotalTerminal() > limits.max_completed ||
+                                        (terminal_heap_.front().at_ms != std::numeric_limits<int64_t>::max() &&
+                                         terminal_heap_.front().at_ms <= now_ms))) ||
+           (!dedup_heap_.empty() && dedup_heap_.front().expire_at_ms <= now_ms);
+  }
+
   RmVector<JobSlot> slots_;
   RmVector<uint32_t> free_slots_;
   SlotIdIndex id_index_;
@@ -694,6 +820,7 @@ class QueueEngine {
 
 }  // namespace gemini_queue
 
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_queue::CompactRmString);
 GEMINI_TRIVIALLY_RELOCATABLE(::gemini_queue::JobExtra);
 GEMINI_TRIVIALLY_RELOCATABLE(::gemini_queue::JobRecord);
 GEMINI_TRIVIALLY_RELOCATABLE(::gemini_queue::DedupRecord);

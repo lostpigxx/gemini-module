@@ -1886,5 +1886,80 @@ TEST(QueueEngineTest, ColdSplitJobExtraLazyAllocationAndTypedErrors) {
   EXPECT_STREQ(QErrMessage(QErr::kDepCycle), "QDEPCYCLE dependency cycle detected");
 }
 
+TEST(QueueEngineTest, InlineWorkerIdAvoidsJobExtraOnDequeueAndCompactStringIsExact) {
+  QueueEngine q;
+  QueueLimits lim = DefaultLimits();
+
+  // Enqueue with 71-byte payload (>15B SSO) and short id (<=15B SSO).
+  const std::string payload(71, 'x');
+  for (int i = 0; i < 32; ++i) {
+    EnqueueOpts o;
+    o.job_id = "job_" + std::to_string(i);
+    o.payload = payload;
+    o.keep_completed = false;
+    ASSERT_EQ(q.Enqueue(o, 1000, lim).err, QErr::kOk);
+  }
+
+  // Dequeue with both SSO worker_id and heap worker_id: neither allocates JobExtra.
+  auto d1 = q.Dequeue(16, "worker-01", 30000, 1000, lim);
+  ASSERT_EQ(d1.size(), 16u);
+  auto d2 = q.Dequeue(16, "very-long-worker-identifier-exceeding-sso", 30000, 1000, lim);
+  ASSERT_EQ(d2.size(), 16u);
+
+  q.ForEachOccupiedJob([](const JobRecord& j) {
+    EXPECT_EQ(j.extra, nullptr);
+    EXPECT_EQ(j.job_id.HeapBytes(), 0u);
+    EXPECT_GE(j.payload.HeapBytes(), 71u);
+    EXPECT_LE(j.payload.HeapBytes(), 96u);  // Exact-size allocation (no 2x geometric growth to 128B)
+  });
+
+  JobSnapshot snap;
+  ASSERT_TRUE(q.GetJob(d1[0].job_id, &snap));
+  EXPECT_EQ(snap.worker_id, "worker-01");
+  ASSERT_TRUE(q.GetJob(d2[0].job_id, &snap));
+  EXPECT_EQ(snap.worker_id, "very-long-worker-identifier-exceeding-sso");
+
+  // Ack clears worker_id and frees slot cleanly.
+  for (const auto& j : d1) ASSERT_EQ(q.Ack(j.job_id, j.lease_id, true, "", 1010, lim).err, QErr::kOk);
+  for (const auto& j : d2) ASSERT_EQ(q.Ack(j.job_id, j.lease_id, true, "", 1010, lim).err, QErr::kOk);
+  EXPECT_EQ(q.TotalJobs(), 0u);
+  EXPECT_EQ(q.FreeSlotRetainedHeapBytes(), 0u);
+}
+
+TEST(QueueEngineTest, CompactRmStringSelfAliasingAndSubstrings) {
+  // 1) SSO self-assign and SSO -> SSO substring
+  CompactRmString sso("hello_world");
+  sso.assign(sso.View());
+  EXPECT_EQ(sso.View(), "hello_world");
+  sso.assign(sso.View().substr(2, 5));
+  EXPECT_EQ(sso.View(), "llo_w");
+  sso.assign(sso.View().substr(0, 0));
+  EXPECT_TRUE(sso.empty());
+
+  // 2) Heap self-assign (same length)
+  const std::string long_val = "0123456789abcdef_heap_payload_xyz";
+  CompactRmString heap(long_val);
+  EXPECT_GT(heap.HeapBytes(), 0u);
+  heap.assign(heap.View());
+  EXPECT_EQ(heap.View(), long_val);
+
+  // 3) Heap -> shorter heap substring
+  heap.assign(heap.View().substr(4, 20));
+  EXPECT_EQ(heap.View(), long_val.substr(4, 20));
+  EXPECT_GT(heap.HeapBytes(), 0u);
+
+  // 4) Heap -> SSO substring (must read slice before freeing heap buffer)
+  heap.assign(heap.View().substr(2, 7));
+  EXPECT_EQ(heap.View(), long_val.substr(6, 7));
+  EXPECT_EQ(heap.HeapBytes(), 0u);
+
+  // 5) Heap -> empty substring
+  heap.assign(long_val);
+  EXPECT_GT(heap.HeapBytes(), 0u);
+  heap.assign(heap.View().substr(5, 0));
+  EXPECT_TRUE(heap.empty());
+  EXPECT_EQ(heap.HeapBytes(), 0u);
+}
+
 }  // namespace
 }  // namespace gemini_queue
