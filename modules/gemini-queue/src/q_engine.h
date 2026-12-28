@@ -104,8 +104,8 @@ class CompactRmString {
     if (!IsHeap() || !fn) return;
     char* p = HeapPtr();
     if (void* moved = fn(ctx, p)) {
-      char* mp = static_cast<char*>(moved);
-      std::memcpy(raw_, static_cast<const void*>(&mp), sizeof(mp));
+      uintptr_t addr = reinterpret_cast<uintptr_t>(moved);
+      std::memcpy(raw_, &addr, sizeof(addr));
     }
   }
 
@@ -115,9 +115,9 @@ class CompactRmString {
  private:
   bool IsHeap() const noexcept { return (raw_[15] & kHeapFlag) != 0; }
   char* HeapPtr() const noexcept {
-    char* p = nullptr;
-    std::memcpy(static_cast<void*>(&p), raw_, sizeof(p));
-    return p;
+    uintptr_t addr = 0;
+    std::memcpy(&addr, raw_, sizeof(addr));
+    return reinterpret_cast<char*>(addr);
   }
   uint32_t HeapLen() const noexcept {
     uint32_t n = 0;
@@ -125,7 +125,8 @@ class CompactRmString {
     return n;
   }
   void SetHeap(char* p, uint32_t n) noexcept {
-    std::memcpy(raw_, static_cast<const void*>(&p), sizeof(p));
+    uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+    std::memcpy(raw_, &addr, sizeof(addr));
     std::memcpy(raw_ + sizeof(char*), &n, sizeof(n));
     raw_[12] = raw_[13] = raw_[14] = 0;
     raw_[15] = kHeapFlag;
