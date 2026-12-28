@@ -1688,6 +1688,153 @@ TEST(CrdtObjectTest, V2ExtractDeltaBaseIntersectsWithLocalCtxAndEmptyOpsNoOp) {
   EXPECT_EQ(dab.st.tables.SiteCount(), 1u);
 }
 
+TEST(CrdtObjectTest, ClearCountsMembersOrRegisterEntriesButRemovesEveryObservedDot) {
+  for (auto type : {CrdtType::kSet, CrdtType::kLww, CrdtType::kMvReg}) {
+    SCOPED_TRACE(static_cast<int>(type));
+    Node a("a", type, 7), b("b", type, 8);
+    ASSERT_EQ(type == CrdtType::kSet ? a.Add({"x"}) : a.Set("x"), CrdtErr::kOk);
+    ASSERT_EQ(type == CrdtType::kSet ? b.Add({"x"}) : b.Set("y"), CrdtErr::kOk);
+    SyncAll({&a, &b});
+    ASSERT_EQ(a.O().EntriesCount(), 2u);
+    Delta delta, wire;
+    LocalResult result;
+    ASSERT_EQ(a.O().Clear(a.Env(), &delta, &result), CrdtErr::kOk);
+    EXPECT_EQ(result.count, type == CrdtType::kSet ? 1 : 2);
+    EXPECT_EQ(result.events, 1u);
+    ASSERT_EQ(Wire(delta, &wire), CrdtErr::kOk);
+    ASSERT_EQ(wire.st.tombstones.size(), 1u);
+    EXPECT_EQ(wire.st.tombstones.begin()->second.size(), 2u);
+    ASSERT_EQ(b.MergeDelta(wire), CrdtErr::kOk);
+    EXPECT_EQ(b.O().EntriesCount(), 0u);
+    const auto before = StateBytes(b.O());
+    b.clock.Reset(kMaxTimestamp);
+    LocalResult empty;
+    ASSERT_EQ(b.Clear(&empty), CrdtErr::kOk);
+    EXPECT_FALSE(empty.has_event);
+    EXPECT_EQ(empty.count, 0);
+    EXPECT_EQ(StateBytes(b.O()), before);
+  }
+}
+
+TEST(CrdtObjectTest, ClearAndSetRemSortDotsAfterRemappingTheLocalWriter) {
+  Node a("a", CrdtType::kSet, 7), b("b", CrdtType::kSet, 8);
+  ASSERT_EQ(a.Add({"z", "x"}), CrdtErr::kOk);
+  ASSERT_EQ(SyncOnce(a, b), CrdtErr::kOk);
+  // b interns a's writer first. Its own writer will be first in the event.
+  ASSERT_EQ(b.Add({"y"}), CrdtErr::kOk);
+  for (size_t count : {0u, 8u, 9u, 16u, 17u, 32u}) {
+    SCOPED_TRACE(count);
+    std::vector<std::string_view> names{"z", "y", "z", "x", "", "w", "y", "x", "x"};
+    names.resize(count);
+    const auto original = names;
+    CrdtObject copy;
+    b.O().CloneInto(&copy);
+    copy.own = b.O().own;
+    Delta d;
+    LocalResult result;
+    const auto err = names.empty() ? copy.Clear(b.Env(), &d, &result) : copy.SetRem(b.Env(), names, &d, &result);
+    ASSERT_EQ(err, CrdtErr::kOk);
+    EXPECT_EQ(names, original);
+    ASSERT_EQ(d.st.tombstones.size(), 1u);
+    const auto& removed = d.st.tombstones.begin()->second;
+    ASSERT_EQ(removed.size(), 3u);
+    EXPECT_LT(removed[0], removed[1]);
+    EXPECT_LT(removed[1], removed[2]);
+    EXPECT_EQ(result.count, 3);
+    EXPECT_EQ(copy.SetCard(), 0u);
+  }
+}
+
+TEST(CrdtObjectTest, ClearAndDeleteAllEmitTheSameMapReset) {
+  Node a("a", CrdtType::kMap, 7), b("b", CrdtType::kMap, 8);
+  ASSERT_EQ(a.MapIncr("gone", 2), CrdtErr::kOk);
+  ASSERT_EQ(a.MapDel({"gone"}), CrdtErr::kOk);
+  ASSERT_EQ(a.MapIncr("zero", 0), CrdtErr::kOk);
+  ASSERT_EQ(a.MapSet({{"mixed", "x"}, {"text", "v"}}), CrdtErr::kOk);
+  ASSERT_EQ(b.MapIncr("mixed", 4), CrdtErr::kOk);
+  SyncAll({&a, &b});
+  Node copy("a", CrdtType::kMap, 9);
+  a.O().CloneInto(&copy.O());
+  copy.clock.Reset(a.clock.Current());
+  copy.now_ms = a.now_ms;
+  a.O().own = OwnWriter();
+  a.rng = copy.rng;
+
+  Delta clear, del, wire;
+  LocalResult c, d;
+  ASSERT_EQ(a.O().Clear(a.Env(), &clear, &c), CrdtErr::kOk);
+  ASSERT_EQ(copy.O().MapDel(copy.Env(), {"text", "gone", "mixed", "zero", "text"}, &del, &d), CrdtErr::kOk);
+  EXPECT_EQ(c.events, 1u);
+  EXPECT_EQ(c.count, 3);
+  EXPECT_EQ(d.count, c.count);
+  std::string x, y;
+  EncodeDelta(clear, &x);
+  EncodeDelta(del, &y);
+  EXPECT_EQ(x, y);
+  EXPECT_EQ(StateBytes(a.O()), StateBytes(copy.O()));
+  const auto cleared = StateBytes(copy.O());
+  LocalResult retry;
+  ASSERT_EQ(copy.MapDel({"text", "gone", "mixed", "zero"}, &retry), CrdtErr::kOk);
+  EXPECT_EQ(retry.count, 0);
+  EXPECT_FALSE(retry.has_event);
+  EXPECT_EQ(StateBytes(copy.O()), cleared);
+  // Even a zero-valued increment after the reset needs a new offset.
+  ASSERT_EQ(copy.MapIncr("zero", 0), CrdtErr::kOk);
+  LocalResult fresh;
+  ASSERT_EQ(copy.MapDel({"text", "gone", "mixed", "zero"}, &fresh), CrdtErr::kOk);
+  EXPECT_EQ(fresh.count, 1);
+  EXPECT_TRUE(fresh.has_event);
+  ASSERT_EQ(Wire(clear, &wire), CrdtErr::kOk);
+  ASSERT_NE(wire.st.Map(), nullptr);
+  EXPECT_EQ(wire.st.Map()->fields.size(), 2u);
+  ASSERT_EQ(b.MapIncr("zero", 3), CrdtErr::kOk);
+  ASSERT_EQ(b.MergeDelta(wire), CrdtErr::kOk);
+  ASSERT_EQ(b.MergeDelta(wire), CrdtErr::kOk);
+  const std::vector<std::pair<std::string, std::string>> expected{{"zero", "3"}};
+  EXPECT_EQ(MapAll(b.O()), expected);
+  ExpectInvariants(b);
+}
+
+TEST(CrdtObjectTest, ClearChecksPendingRecoveryBeforeStartingAnEvent) {
+  Node a("a", CrdtType::kMap, 9);
+  ASSERT_EQ(a.MapSet({{"first", "v"}}), CrdtErr::kOk);
+  ASSERT_EQ(a.MapIncr("last", 0), CrdtErr::kOk);
+  auto env = a.Env();
+  // A resettable field sorts first. It must not hide a later stale field.
+  env.min_write_gen = 1;
+  Delta safe;
+  LocalResult added;
+  ASSERT_EQ(a.O().MapIncr(env, "early", 1, 0, &safe, &added), CrdtErr::kOk);
+  const auto before = StateBytes(a.O());
+  env.min_write_gen = 2;
+  env.required_folded_gen = 1;
+  env.random_wid = [] {
+    ADD_FAILURE() << "stale reset allocated a writer";
+    return 1;
+  };
+  LocalResult result;
+  Delta delta;
+  EXPECT_EQ(a.O().Clear(env, &delta, &result), CrdtErr::kStale);
+  EXPECT_EQ(a.O().MapDel(env, {"first", "last"}, &delta, &result), CrdtErr::kStale);
+  EXPECT_EQ(a.O().MapSet(env, {{"first", "v2"}, {"last", "v2"}}, &delta, &result), CrdtErr::kStale);
+  EXPECT_FALSE(result.has_event);
+  EXPECT_EQ(StateBytes(a.O()), before);
+
+  // A slot exactly at the remembered floor can be reset. An already reset
+  // older slot cannot block it, even while recovery is still pending.
+  ASSERT_EQ(a.MapDel({"last"}), CrdtErr::kOk);
+  env = a.Env();
+  env.min_write_gen = 1;
+  env.required_folded_gen = 1;
+  Delta update, removal;
+  LocalResult add;
+  ASSERT_EQ(a.O().MapIncr(env, "new", 1, 0, &update, &add), CrdtErr::kOk);
+  ASSERT_EQ(a.O().Clear(env, &removal, &result), CrdtErr::kOk);
+  EXPECT_EQ(result.count, 3);
+  EXPECT_EQ(a.O().MapVisibleCount(), 0u);
+  ExpectInvariants(a);
+}
+
 TEST(CrdtObjectTest, V2UnrecoveredPreFoldResetRejectedForCounterAndMap) {
   // Simulates a deleted multi-site folded key (required_folded_gen=1, min_write_gen=2) that
   // holds an unfolded gen=0 slot (e.g. from a slow peer) and attempts CLEAR / MAP.DEL / MAP.SET.

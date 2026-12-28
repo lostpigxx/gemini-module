@@ -1,8 +1,10 @@
 #include "crdt_object.h"
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <set>
+#include <span>
 
 #include "crdt_validation.h"
 #include "crdt_writer_refs.h"
@@ -1821,14 +1823,27 @@ class EventBuilder {
     wmap_.emplace(ow, dw);
     return dw;
   }
-  Dot Map(const Dot& x) { return Dot{W(x.writer), x.t}; }
-
-  DotList MapSorted(const std::vector<Dot>& in) {
+  // Index scans usually visit one writer's dots consecutively. Remapping
+  // can change their order, and callers may supply overlapping observations.
+  DotList MapSorted(std::span<const Dot> in) {
     DotList out;
     out.reserve(in.size());
-    for (const Dot& x : in) out.push_back(Map(x));
-    std::sort(out.begin(), out.end());
-    out.erase(std::unique(out.begin(), out.end()), out.end());
+    uint32_t previous = kNoIndex;
+    uint32_t mapped = kNoIndex;
+    bool ordered = true;
+    for (const Dot& x : in) {
+      if (previous != x.writer) {
+        previous = x.writer;
+        mapped = W(x.writer);
+      }
+      const Dot dot{mapped, x.t};
+      if (!out.empty() && !(out.back() < dot)) ordered = false;
+      out.push_back(dot);
+    }
+    if (!ordered) {
+      std::sort(out.begin(), out.end());
+      out.erase(std::unique(out.begin(), out.end()), out.end());
+    }
     return out;
   }
 
@@ -1839,6 +1854,24 @@ class EventBuilder {
     last_t_ = t;
     ++events_;
     *out = Dot{dw_, t};
+    return CrdtErr::kOk;
+  }
+
+  // The caller has already selected at least one live dot or reset. All
+  // removals share one event. The callback borrows the source until Commit
+  // and may add counter offsets only to the in-progress delta.
+  template <class ResetCounters>
+  CrdtErr RemoveObserved(const std::vector<Dot>& live, int64_t count, LocalResult* res, ResetCounters reset) {
+    CrdtErr e = Begin();
+    if (e != CrdtErr::kOk) return e;
+    Dot event;
+    e = Next(&event);
+    if (e != CrdtErr::kOk) return e;
+    if (!live.empty()) d_->st.tombstones.emplace(event, MapSorted(live));
+    reset(event);
+    e = Commit(res);
+    if (e != CrdtErr::kOk) return e;
+    res->count = count;
     return CrdtErr::kOk;
   }
 
@@ -1875,12 +1908,28 @@ class EventBuilder {
   uint32_t events_ = 0;
 };
 
-std::vector<std::string_view> Unique(const std::vector<std::string_view>& in) {
-  std::vector<std::string_view> v = in;
-  std::sort(v.begin(), v.end());
-  v.erase(std::unique(v.begin(), v.end()), v.end());
-  return v;
-}
+// The views borrow command arguments. Keep short lists on the stack and
+// sort a private copy so canonical event order does not change caller order.
+class CommandNames {
+ public:
+  std::span<const std::string_view> Unique(const std::vector<std::string_view>& names) {
+    if (names.size() <= 1) return names;
+    std::span<std::string_view> copy;
+    if (names.size() <= local_.size()) {
+      std::copy(names.begin(), names.end(), local_.begin());
+      copy = std::span(local_).first(names.size());
+    } else {
+      large_ = names;
+      copy = large_;
+    }
+    std::sort(copy.begin(), copy.end());
+    return {copy.begin(), std::unique(copy.begin(), copy.end())};
+  }
+
+ private:
+  std::array<std::string_view, 16> local_;
+  std::vector<std::string_view> large_;
+};
 
 // Live slots (and live FoldedCounter) of a counter as reset offsets with reset dot `r` (delta indices).
 void ResetLiveSlots(EventBuilder* eb, const CounterState& src, const Dot& r, CounterState* dst) {
@@ -1897,6 +1946,28 @@ void ResetLiveSlots(EventBuilder* eb, const CounterState& src, const Dot& r, Cou
     b.rdot = r;
     dst->bases[eb->W(w)] = b;
   }
+}
+
+// A local reset cannot supersede a live contribution from before a missing
+// fold. Already reset slots and writers at the required generation are safe.
+bool ResetNeedsRecovery(const CrdtState& state, const LocalEnv& env, const CounterState& counter) {
+  if (env.required_folded_gen <= state.folded_gen) return false;
+  if (counter.folded.Live()) return true;
+  for (const auto& [writer, slot] : counter.slots) {
+    if (state.tables.Writer(writer).gen < env.required_folded_gen && counter.SlotLive(writer, slot)) return true;
+  }
+  return false;
+}
+
+// The delta owns its field name. Register removals need only the shared
+// tombstone, so never emit an empty counter for them.
+void AddMapReset(EventBuilder& eb, MapState& out, const RmString& field, const CounterState& counter,
+                 const Dot& event) {
+  CounterState offsets;
+  ResetLiveSlots(&eb, counter, event, &offsets);
+  if (offsets.Empty()) return;
+  auto it = out.fields.emplace(RmString(field.data(), field.size()), FieldState()).first;
+  it->second.counter = std::move(offsets);
 }
 
 bool HasLiveSlot(const CounterState& c) {
@@ -1977,7 +2048,8 @@ CrdtErr CrdtObject::SetAdd(const LocalEnv& env, const std::vector<std::string_vi
   for (auto m : members) {
     if (m.size() > kMaxMemberLen) return CrdtErr::kMemberTooLong;
   }
-  std::vector<std::string_view> uniq = Unique(members);
+  CommandNames names;
+  const auto uniq = names.Unique(members);
   if (uniq.empty()) {
     if (res) res->count = 0;
     return CrdtErr::kOk;
@@ -1994,8 +2066,7 @@ CrdtErr CrdtObject::SetAdd(const LocalEnv& env, const std::vector<std::string_vi
     if (it == ss->members.end()) {
       ++added;
     } else {
-      std::vector<Dot> live(it->second.begin(), it->second.end());
-      delta->st.tombstones.emplace(t, eb.MapSorted(live));
+      delta->st.tombstones.emplace(t, eb.MapSorted(it->second));
     }
     delta->st.AddSetDot(m, t);
   }
@@ -2010,26 +2081,22 @@ CrdtErr CrdtObject::SetRem(const LocalEnv& env, const std::vector<std::string_vi
   for (auto m : members) {
     if (m.size() > kMaxMemberLen) return CrdtErr::kMemberTooLong;
   }
-  std::vector<std::string_view> uniq = Unique(members);
+  CommandNames names;
+  const auto uniq = names.Unique(members);
   std::vector<Dot> live;
+  const auto& entries = Set()->members;
   int64_t removed = 0;
   for (auto m : uniq) {
-    auto it = Set()->members.find(m);
-    if (it == Set()->members.end()) continue;
+    auto it = entries.find(m);
+    if (it == entries.end()) continue;
+    if (!removed && uniq.size() > 1) live.reserve(std::min(uniq.size(), entries.size()));
     ++removed;
-    live.insert(live.end(), it->second.begin(), it->second.end());
+    for (const Dot& dot : it->second) live.push_back(dot);
   }
   res->count = 0;
   if (removed == 0) return CrdtErr::kOk;
   EventBuilder eb(this, env, delta);
-  CrdtErr e = eb.Begin();
-  if (e != CrdtErr::kOk) return e;
-  Dot r;
-  if ((e = eb.Next(&r)) != CrdtErr::kOk) return e;
-  delta->st.tombstones.emplace(r, eb.MapSorted(live));
-  if ((e = eb.Commit(res)) != CrdtErr::kOk) return e;
-  res->count = removed;
-  return CrdtErr::kOk;
+  return eb.RemoveObserved(live, removed, res, [](const Dot&) {});
 }
 
 CrdtErr CrdtObject::RegSet(const LocalEnv& env, std::string_view value, Delta* delta, LocalResult* res) {
@@ -2066,13 +2133,7 @@ CrdtErr CrdtObject::MapSet(const LocalEnv& env, const std::vector<std::pair<std:
   if (env.required_folded_gen > folded_gen) {
     for (const auto& [f, v] : last) {
       auto fit = m->fields.find(f);
-      if (fit == m->fields.end()) continue;
-      if (fit->second.counter.folded.Live()) return CrdtErr::kStale;
-      for (const auto& [w, s] : fit->second.counter.slots) {
-        if (tables.Writer(w).gen < env.required_folded_gen && fit->second.counter.SlotLive(w, s)) {
-          return CrdtErr::kStale;
-        }
-      }
+      if (fit != m->fields.end() && ResetNeedsRecovery(*this, env, fit->second.counter)) return CrdtErr::kStale;
     }
   }
   EventBuilder eb(this, env, delta);
@@ -2089,8 +2150,10 @@ CrdtErr CrdtObject::MapSet(const LocalEnv& env, const std::vector<std::pair<std:
       std::vector<Dot> live;
       for (const auto& en : fit->second.regs) live.push_back(en.dot);
       if (!live.empty()) delta->st.tombstones.emplace(t, eb.MapSorted(live));
-      auto dfit = delta->st.Map()->fields.find(f);
-      ResetLiveSlots(&eb, fit->second.counter, t, &dfit->second.counter);
+      if (!fit->second.counter.Empty()) {
+        auto dfit = delta->st.Map()->fields.find(f);
+        ResetLiveSlots(&eb, fit->second.counter, t, &dfit->second.counter);
+      }
     }
     if (!visible_before) ++added;
   }
@@ -2105,52 +2168,40 @@ CrdtErr CrdtObject::MapDel(const LocalEnv& env, const std::vector<std::string_vi
   for (auto f : fields) {
     if (f.size() > kMaxMemberLen) return CrdtErr::kMemberTooLong;
   }
-  std::vector<std::string_view> uniq = Unique(fields);
   const MapState* m = Map();
-  if (env.required_folded_gen > folded_gen) {
-    for (auto f : uniq) {
-      auto fit = m->fields.find(f);
-      if (fit == m->fields.end()) continue;
-      if (fit->second.counter.folded.Live()) return CrdtErr::kStale;
-      for (const auto& [w, s] : fit->second.counter.slots) {
-        if (tables.Writer(w).gen < env.required_folded_gen && fit->second.counter.SlotLive(w, s)) {
-          return CrdtErr::kStale;
-        }
-      }
-    }
+  // A cleared map can retain counter offsets long after its last value.
+  // For a bulk retry, check the smaller map before sorting all arguments.
+  if (m->by_dot.empty() && m->fields.size() <= fields.size() &&
+      std::none_of(m->fields.begin(), m->fields.end(), [](const auto& f) { return HasLiveSlot(f.second.counter); })) {
+    res->count = 0;
+    return CrdtErr::kOk;
   }
   std::vector<Dot> live;
-  std::vector<const RmString*> touched;
+  // Borrow only the fields with live counters. Their entries stay valid
+  // until Commit, after all reset offsets have been copied into the delta.
+  using Entry = decltype(m->fields)::value_type;
+  std::vector<const Entry*> counters;
   int64_t removed = 0;
-  for (auto f : uniq) {
-    auto fit = m->fields.find(f);
-    if (fit == m->fields.end()) continue;
-    bool any = !fit->second.regs.empty() || HasLiveSlot(fit->second.counter);
-    if (!any) continue;
-    if (MapFieldVisible(fit->second)) ++removed;
-    for (const auto& en : fit->second.regs) live.push_back(en.dot);
-    touched.push_back(&fit->first);
+  CommandNames names;
+  for (auto f : names.Unique(fields)) {
+    auto it = m->fields.find(f);
+    if (it == m->fields.end()) continue;
+    const auto& field = it->second;
+    if (HasLiveSlot(field.counter)) {
+      if (ResetNeedsRecovery(*this, env, field.counter)) return CrdtErr::kStale;
+      counters.push_back(&*it);
+    } else if (field.regs.empty()) {
+      continue;
+    }
+    if (MapFieldVisible(field)) ++removed;
+    for (const auto& entry : field.regs) live.push_back(entry.dot);
   }
   res->count = 0;
-  if (touched.empty()) return CrdtErr::kOk;
+  if (live.empty() && counters.empty()) return CrdtErr::kOk;
   EventBuilder eb(this, env, delta);
-  CrdtErr e = eb.Begin();
-  if (e != CrdtErr::kOk) return e;
-  Dot r;
-  if ((e = eb.Next(&r)) != CrdtErr::kOk) return e;
-  if (!live.empty()) delta->st.tombstones.emplace(r, eb.MapSorted(live));
-  MapState* dm = delta->st.Map();
-  for (const RmString* f : touched) {
-    const FieldState& fs = m->fields.find(View(*f))->second;
-    CounterState tmp;
-    ResetLiveSlots(&eb, fs.counter, r, &tmp);
-    if (tmp.Empty()) continue;
-    auto dfit = dm->fields.emplace(RmString(f->data(), f->size()), FieldState()).first;
-    dfit->second.counter = std::move(tmp);
-  }
-  if ((e = eb.Commit(res)) != CrdtErr::kOk) return e;
-  res->count = removed;
-  return CrdtErr::kOk;
+  return eb.RemoveObserved(live, removed, res, [&](const Dot& event) {
+    for (const auto* field : counters) AddMapReset(eb, *delta->st.Map(), field->first, field->second.counter, event);
+  });
 }
 
 CrdtErr CrdtObject::MapIncr(const LocalEnv& env, std::string_view field, uint64_t pos, uint64_t neg, Delta* delta,
@@ -2181,68 +2232,40 @@ CrdtErr CrdtObject::MapIncr(const LocalEnv& env, std::string_view field, uint64_
 }
 
 CrdtErr CrdtObject::Clear(const LocalEnv& env, Delta* delta, LocalResult* res) {
-  auto has_unrecovered_prefold = [&](const CounterState& c) {
-    if (env.required_folded_gen <= folded_gen) return false;
-    if (c.folded.Live()) return true;
-    for (const auto& [w, s] : c.slots) {
-      if (tables.Writer(w).gen < env.required_folded_gen && c.SlotLive(w, s)) return true;
+  if (type == CrdtType::kNone) return CrdtErr::kWrongType;
+  const auto* counter = Counter();
+  const auto* map = Map();
+  bool reset = false;
+  if (counter) {
+    if (ResetNeedsRecovery(*this, env, *counter)) return CrdtErr::kStale;
+    reset = HasLiveSlot(*counter);
+  } else if (map) {
+    for (const auto& [name, field] : map->fields) {
+      if (field.counter.Empty()) continue;
+      if (ResetNeedsRecovery(*this, env, field.counter)) return CrdtErr::kStale;
+      if (!reset && HasLiveSlot(field.counter)) reset = true;
+      if (reset && env.required_folded_gen <= folded_gen) break;
     }
-    return false;
-  };
-  std::vector<Dot> live;
-  bool counter_reset = false;
-  int64_t count = 0;
-  switch (type) {
-    case CrdtType::kSet:
-      for (const auto& [d, m] : Set()->by_dot) live.push_back(d);
-      count = static_cast<int64_t>(Set()->members.size());
-      break;
-    case CrdtType::kLww:
-    case CrdtType::kMvReg:
-      for (const auto& en : Reg()->entries) live.push_back(en.dot);
-      count = static_cast<int64_t>(Reg()->entries.size());
-      break;
-    case CrdtType::kMap:
-      for (const auto& [f, fs] : Map()->fields) {
-        if (has_unrecovered_prefold(fs.counter)) return CrdtErr::kStale;
-      }
-      for (const auto& [d, f] : Map()->by_dot) live.push_back(d);
-      for (const auto& [f, fs] : Map()->fields) {
-        if (HasLiveSlot(fs.counter)) counter_reset = true;
-      }
-      count = static_cast<int64_t>(MapVisibleCount());
-      break;
-    case CrdtType::kCounter:
-      if (has_unrecovered_prefold(*Counter())) return CrdtErr::kStale;
-      counter_reset = HasLiveSlot(*Counter());
-      count = counter_reset ? 1 : 0;
-      break;
-    case CrdtType::kNone:
-      return CrdtErr::kWrongType;
   }
+
   res->count = 0;
-  if (live.empty() && !counter_reset) return CrdtErr::kOk;
-  EventBuilder eb(this, env, delta);
-  CrdtErr e = eb.Begin();
-  if (e != CrdtErr::kOk) return e;
-  Dot r;
-  if ((e = eb.Next(&r)) != CrdtErr::kOk) return e;
-  if (!live.empty()) delta->st.tombstones.emplace(r, eb.MapSorted(live));
-  if (type == CrdtType::kCounter) {
-    ResetLiveSlots(&eb, *Counter(), r, delta->st.Counter());
-  } else if (type == CrdtType::kMap) {
-    MapState* dm = delta->st.Map();
-    for (const auto& [f, fs] : Map()->fields) {
-      CounterState tmp;
-      ResetLiveSlots(&eb, fs.counter, r, &tmp);
-      if (tmp.Empty()) continue;
-      auto dfit = dm->fields.emplace(RmString(f.data(), f.size()), FieldState()).first;
-      dfit->second.counter = std::move(tmp);
-    }
+  const auto entries = EntriesCount();
+  if (!entries && !reset) return CrdtErr::kOk;
+  // The reply counts visible fields, members or register entries. A live
+  // standalone counter counts once regardless of the number of writers.
+  const int64_t count = counter ? 1 : static_cast<int64_t>(ValuesCount());
+  std::vector<Dot> live;
+  if (entries != 0) {
+    live.reserve(entries);
+    CollectStoreDots(&live);
   }
-  if ((e = eb.Commit(res)) != CrdtErr::kOk) return e;
-  res->count = count;
-  return CrdtErr::kOk;
+  EventBuilder eb(this, env, delta);
+  return eb.RemoveObserved(live, count, res, [&](const Dot& event) {
+    if (counter) ResetLiveSlots(&eb, *counter, event, delta->st.Counter());
+    if (map && reset) {
+      for (const auto& [name, field] : map->fields) AddMapReset(eb, *delta->st.Map(), name, field.counter, event);
+    }
+  });
 }
 
 std::string Int128ToString(Int128 v) {
