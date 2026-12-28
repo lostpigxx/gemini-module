@@ -554,6 +554,111 @@ TEST(ClusterCodecTest, YieldDistanceAllowsInfinityAndRejectsNaN) {
   EXPECT_FALSE(DecodeSearchPhase1Response(wire, decoded));
 }
 
+TEST(ClusterCodecTest, ShardRequestsKeepCompleteParamsAndSlotRanges) {
+  auto check = [](auto req, auto encode, auto decode) {
+    req.index_name = "idx";
+    req.params = {{"vec", std::string("x\0y", 3)}, {"vec", std::string(4097, 'z')}};
+    req.dialect = 100;
+    req.assigned_slots = {{16383, 16383}, {0, 3}};
+    std::string wire;
+    encode(req, wire);
+    // The last field is a count followed by little-endian pairs in the original order.
+    ASSERT_TRUE(wire.ends_with(std::string("\x02\xff\x3f\xff\x3f\x00\x00\x03\x00", 9)));
+    decltype(req) out;
+    ASSERT_TRUE(decode(wire, out));
+    EXPECT_EQ(out.params, req.params);
+    EXPECT_EQ(out.assigned_slots, req.assigned_slots);
+    EXPECT_EQ(out.dialect, 100);
+    EXPECT_FALSE(decode(wire + "x", out));
+    EXPECT_EQ(out.assigned_slots, req.assigned_slots);
+
+    // A reused output is reset. A truncated pair must not replace a complete one.
+    const auto value = wire.find(req.params.back().second);
+    ASSERT_NE(value, std::string::npos);
+    EXPECT_FALSE(decode(std::string_view(wire).substr(0, value + 1), out));
+    ASSERT_EQ(out.params.size(), 1u);
+    EXPECT_EQ(out.params.front(), req.params.front());
+    EXPECT_TRUE(out.assigned_slots.empty());
+    for (size_t missing = 1; missing <= 4; ++missing) {
+      EXPECT_FALSE(decode(std::string_view(wire).substr(0, wire.size() - missing), out));
+      ASSERT_EQ(out.assigned_slots.size(), 1u);
+      EXPECT_EQ(out.assigned_slots.front(), req.assigned_slots.front());
+    }
+    for (auto invalid : {std::pair<uint16_t, uint16_t>{3, 2}, {0, 16384}}) {
+      req.assigned_slots.back() = invalid;
+      encode(req, wire);
+      EXPECT_FALSE(decode(wire, out));
+      EXPECT_EQ(out.assigned_slots.size(), 1u);
+    }
+
+    req.assigned_slots.clear();
+    req.params.back().first.assign(4097, 'p');
+    encode(req, wire);
+    EXPECT_FALSE(decode(wire, out));
+    EXPECT_EQ(out.params.size(), 1u);
+    req.params.back().first.resize(4096);
+    req.assigned_slots.assign(16384, {0, 0});
+    req.params.resize(10000);
+    encode(req, wire);
+    ASSERT_TRUE(decode(wire, out));
+    req.params.emplace_back("extra", "");
+    encode(req, wire);
+    EXPECT_FALSE(decode(wire, out));
+    EXPECT_TRUE(out.params.empty());
+    req.params.clear();
+    req.assigned_slots.emplace_back(0, 0);
+    encode(req, wire);
+    EXPECT_FALSE(decode(wire, out));
+    EXPECT_TRUE(out.assigned_slots.empty());
+  };
+
+  check(RpcSearchPhase1Request{}, EncodeSearchPhase1Request, DecodeSearchPhase1Request);
+  RpcHybridPhase1Request hybrid;
+  hybrid.vec_field = "v";
+  hybrid.vec_param = "vec";
+  check(hybrid, EncodeHybridPhase1Request, DecodeHybridPhase1Request);
+  check(RpcAggMapRequest{}, EncodeAggMapRequest, DecodeAggMapRequest);
+}
+
+TEST(ClusterCodecTest, SearchRequestOptionAndFilterBoundaries) {
+  RpcSearchPhase1Request req, out;
+  req.index_name = "idx";
+  req.has_slop = true;
+  req.slop = 1000000;
+  req.dialect = 0;
+  const double inf = std::numeric_limits<double>::infinity();
+  req.numeric_filters = {{"price", -inf, inf, true, false}, {"rating", 0, 5, false, true}};
+  req.has_geofilter = true;
+  req.geofilter_field = "loc";
+  auto decode = [&] {
+    std::string wire;
+    EncodeSearchPhase1Request(req, wire);
+    return DecodeSearchPhase1Request(wire, out);
+  };
+  ASSERT_TRUE(decode());
+  EXPECT_EQ(out.slop, req.slop);
+  EXPECT_EQ(out.dialect, 0);
+  req.dialect = 101;
+  EXPECT_FALSE(decode());
+  // SLOP and DIALECT are assigned only after both values are valid.
+  EXPECT_TRUE(out.has_slop);
+  EXPECT_EQ(out.slop, 0);
+  EXPECT_EQ(out.dialect, 2);
+  req.dialect = 2;
+  req.slop = 1000001;
+  EXPECT_FALSE(decode());
+  req.slop = 0;
+  req.numeric_filters.back().max = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_FALSE(decode());
+  EXPECT_EQ(out.numeric_filters.size(), 1u);
+  EXPECT_FALSE(out.has_geofilter);
+  req.numeric_filters.back().max = 5;
+  req.geofilter_lat = inf;
+  EXPECT_FALSE(decode());
+  EXPECT_TRUE(out.has_geofilter);
+  EXPECT_EQ(out.geofilter_field, "loc");
+}
+
 TEST(ClusterCodecTest, SearchPhase1AndFetchDocsRoundTripAndFuzz) {
   RpcSearchPhase1Request p1_req;
   p1_req.index_name = "idx_prod";

@@ -913,6 +913,52 @@ static bool ReadFieldBm25StatsVec(BinaryReader& r, std::vector<RpcFieldBm25Stats
   return true;
 }
 
+namespace {
+using QueryParams = std::vector<std::pair<std::string, std::string>>;
+using AssignedSlots = std::vector<std::pair<uint16_t, uint16_t>>;
+
+bool ReadQueryText(BinaryReader& r, std::string& index_name, std::string& query) {
+  return r.ReadString(index_name, kMaxErrorMsgBytes) && !index_name.empty() && r.ReadString(query, kMaxRpcPayloadBytes);
+}
+
+bool ReadQueryDialect(BinaryReader& r, int32_t& dialect) {
+  int64_t value = 0;
+  if (!r.ReadVarInt(value) || value < 0 || value > 100) return false;
+  dialect = static_cast<int32_t>(value);
+  return true;
+}
+
+// Each request starts with an empty output. On failure keep only the complete pairs.
+bool ReadQueryParams(BinaryReader& r, QueryParams& params) {
+  uint64_t count = 0;
+  if (!r.ReadVarUint(count) || count > 10000 || count > r.Remaining()) return false;
+  if (count == 0) return true;
+  params.reserve(static_cast<size_t>(count));
+  for (uint64_t i = 0; i < count; ++i) {
+    auto& [name, value] = params.emplace_back();
+    if (!r.ReadString(name, kMaxErrorMsgBytes) || !r.ReadString(value, kMaxRpcPayloadBytes)) {
+      params.pop_back();
+      return false;
+    }
+  }
+  return true;
+}
+
+// The slot list ends each shard request. Preserve complete ranges even on a trailing-byte error.
+bool ReadFinalSlotRanges(BinaryReader& r, AssignedSlots& slots) {
+  constexpr uint64_t kSlotCount = 16384;
+  uint64_t count = 0;
+  if (!r.ReadVarUint(count) || count > kSlotCount || count > r.Remaining()) return false;
+  slots.reserve(static_cast<size_t>(count));
+  for (uint64_t i = 0; i < count; ++i) {
+    uint16_t lo = 0, hi = 0;
+    if (!r.ReadU16(lo) || !r.ReadU16(hi) || lo > hi || hi >= kSlotCount) return false;
+    slots.emplace_back(lo, hi);
+  }
+  return r.AtEnd();
+}
+}  // namespace
+
 void EncodeSearchPhase1Request(const RpcSearchPhase1Request& req, std::string& out) {
   BinaryWriter w(256);
   w.WriteString(req.index_name);
@@ -968,24 +1014,8 @@ void EncodeSearchPhase1Request(const RpcSearchPhase1Request& req, std::string& o
   out = w.TakeBuffer();
 }
 
-bool DecodeSearchPhase1Request(std::string_view data, RpcSearchPhase1Request& out) {
-  out = RpcSearchPhase1Request{};
-  BinaryReader r(data);
-  if (!r.ReadString(out.index_name, kMaxErrorMsgBytes) || out.index_name.empty()) return false;
-  if (!r.ReadString(out.query_str, kMaxRpcPayloadBytes)) return false;
-
-  uint64_t param_count = 0;
-  if (!r.ReadVarUint(param_count) || param_count > 10000 || param_count > r.Remaining()) {
-    return false;
-  }
-  out.params.reserve(static_cast<size_t>(param_count));
-  for (uint64_t i = 0; i < param_count; i++) {
-    std::string k, v;
-    if (!r.ReadString(k, kMaxErrorMsgBytes) || !r.ReadString(v, kMaxRpcPayloadBytes)) return false;
-    out.params.emplace_back(std::move(k), std::move(v));
-  }
-
-  int64_t slop = 0, dialect = 0;
+namespace {
+bool ReadSearchOptions(BinaryReader& r, RpcSearchPhase1Request& out) {
   if (!r.ReadI64(out.remaining_timeout_ms)) return false;
   if (!r.ReadVarUint(out.limit_k)) return false;
   if (!r.ReadBool(out.count_only) || !r.ReadBool(out.withscores) || !r.ReadBool(out.verbatim) ||
@@ -993,13 +1023,18 @@ bool DecodeSearchPhase1Request(std::string_view data, RpcSearchPhase1Request& ou
     return false;
   }
   if (!r.ReadBool(out.has_slop)) return false;
+  int64_t slop = 0;
   if (out.has_slop && (!r.ReadVarInt(slop) || slop < 0 || slop > 1000000)) return false;
-  if (!r.ReadVarInt(dialect) || dialect < 0 || dialect > 100) return false;
+  // Keep the default slop if the following dialect is invalid.
+  if (!ReadQueryDialect(r, out.dialect)) return false;
   out.slop = static_cast<int32_t>(slop);
-  out.dialect = static_cast<int32_t>(dialect);
   if (!r.ReadU8(out.scorer)) return false;
   if (!r.ReadBool(out.has_language)) return false;
   if (out.has_language && !r.ReadString(out.language, 128)) return false;
+  return true;
+}
+
+bool ReadSearchScopeAndSort(BinaryReader& r, RpcSearchPhase1Request& out) {
   if (!r.ReadStringVec(out.infields, 4096, kMaxErrorMsgBytes)) return false;
   if (!r.ReadBool(out.has_inkeys)) return false;
   if (out.has_inkeys && !r.ReadStringVec(out.inkeys, kMaxRpcVecItems, kMaxRpcPayloadBytes)) {
@@ -1011,6 +1046,10 @@ bool DecodeSearchPhase1Request(std::string_view data, RpcSearchPhase1Request& ou
       return false;
     }
   }
+  return true;
+}
+
+bool ReadSearchFilters(BinaryReader& r, RpcSearchPhase1Request& out) {
   uint64_t nf_count = 0;
   if (!r.ReadVarUint(nf_count) || nf_count > 1024 || nf_count > r.Remaining()) return false;
   out.numeric_filters.reserve(static_cast<size_t>(nf_count));
@@ -1031,16 +1070,20 @@ bool DecodeSearchPhase1Request(std::string_view data, RpcSearchPhase1Request& ou
       return false;
     }
   }
+  return true;
+}
+}  // namespace
+
+bool DecodeSearchPhase1Request(std::string_view data, RpcSearchPhase1Request& out) {
+  out = RpcSearchPhase1Request{};
+  BinaryReader r(data);
+  if (!ReadQueryText(r, out.index_name, out.query_str)) return false;
+  if (!ReadQueryParams(r, out.params)) return false;
+  if (!ReadSearchOptions(r, out)) return false;
+  if (!ReadSearchScopeAndSort(r, out)) return false;
+  if (!ReadSearchFilters(r, out)) return false;
   if (!ReadFieldBm25StatsVec(r, out.global_bm25_stats)) return false;
-  uint64_t scount = 0;
-  if (!r.ReadVarUint(scount) || scount > 16384 || scount > r.Remaining()) return false;
-  out.assigned_slots.reserve(static_cast<size_t>(scount));
-  for (uint64_t i = 0; i < scount; i++) {
-    uint16_t lo = 0, hi = 0;
-    if (!r.ReadU16(lo) || !r.ReadU16(hi) || lo > hi || hi >= 16384) return false;
-    out.assigned_slots.emplace_back(lo, hi);
-  }
-  return r.AtEnd();
+  return ReadFinalSlotRanges(r, out.assigned_slots);
 }
 
 void EncodeSearchPhase1Response(const RpcSearchPhase1Response& resp, std::string& out) {
@@ -1298,8 +1341,7 @@ void EncodeHybridPhase1Request(const RpcHybridPhase1Request& req, std::string& o
 bool DecodeHybridPhase1Request(std::string_view data, RpcHybridPhase1Request& out) {
   out = RpcHybridPhase1Request{};
   BinaryReader r(data);
-  if (!r.ReadString(out.index_name, kMaxErrorMsgBytes) || out.index_name.empty()) return false;
-  if (!r.ReadString(out.text_query, kMaxRpcPayloadBytes)) return false;
+  if (!ReadQueryText(r, out.index_name, out.text_query)) return false;
   if (!r.ReadU8(out.scorer)) return false;
   if (!r.ReadVarInt(out.text_limit) || out.text_limit < -1) return false;
   if (!r.ReadString(out.vec_field, kMaxErrorMsgBytes) || out.vec_field.empty()) return false;
@@ -1307,28 +1349,11 @@ bool DecodeHybridPhase1Request(std::string_view data, RpcHybridPhase1Request& ou
   if (!r.ReadVarUint(out.knn_k) || out.knn_k == 0 || out.knn_k > kMaxRpcVecItems) return false;
   if (!r.ReadVarUint(out.ef_runtime) || !r.ReadVarUint(out.oversample)) return false;
   if (!r.ReadString(out.vec_filter_query, kMaxRpcPayloadBytes)) return false;
-  uint64_t pcount = 0;
-  if (!r.ReadVarUint(pcount) || pcount > 10000 || pcount > r.Remaining()) return false;
-  out.params.reserve(static_cast<size_t>(pcount));
-  for (uint64_t i = 0; i < pcount; i++) {
-    std::string k, v;
-    if (!r.ReadString(k, kMaxErrorMsgBytes) || !r.ReadString(v, kMaxRpcPayloadBytes)) return false;
-    out.params.emplace_back(std::move(k), std::move(v));
-  }
-  int64_t dialect = 0;
-  if (!r.ReadVarInt(dialect) || dialect < 0 || dialect > 100) return false;
-  out.dialect = static_cast<int32_t>(dialect);
+  if (!ReadQueryParams(r, out.params)) return false;
+  if (!ReadQueryDialect(r, out.dialect)) return false;
   if (!r.ReadI64(out.remaining_timeout_ms)) return false;
   if (!ReadFieldBm25StatsVec(r, out.global_bm25_stats)) return false;
-  uint64_t scount = 0;
-  if (!r.ReadVarUint(scount) || scount > 16384 || scount > r.Remaining()) return false;
-  out.assigned_slots.reserve(static_cast<size_t>(scount));
-  for (uint64_t i = 0; i < scount; i++) {
-    uint16_t lo = 0, hi = 0;
-    if (!r.ReadU16(lo) || !r.ReadU16(hi) || lo > hi || hi >= 16384) return false;
-    out.assigned_slots.emplace_back(lo, hi);
-  }
-  return r.AtEnd();
+  return ReadFinalSlotRanges(r, out.assigned_slots);
 }
 
 void EncodeHybridPhase1Response(const RpcHybridPhase1Response& resp, std::string& out) {
@@ -1898,24 +1923,31 @@ void EncodeAggMapRequest(const RpcAggMapRequest& req, std::string& out) {
   out = w.TakeBuffer();
 }
 
+namespace {
+bool ReadAggMapLimits(BinaryReader& r, RpcAggMapRequest& out) {
+  if (!r.ReadVarUint(out.max_groups) || !r.ReadVarUint(out.raw_shard_limit)) return false;
+  if (!r.ReadBool(out.raw_has_sortby)) return false;
+  if (out.raw_has_sortby) {
+    uint64_t kc = 0;
+    if (!r.ReadVarUint(kc) || kc > 256 || kc > r.Remaining()) return false;
+    out.raw_sortby_keys.reserve(static_cast<size_t>(kc));
+    for (uint64_t i = 0; i < kc; i++) {
+      std::string f;
+      bool desc = false;
+      if (!r.ReadString(f, kMaxErrorMsgBytes) || !r.ReadBool(desc)) return false;
+      out.raw_sortby_keys.emplace_back(std::move(f), desc);
+    }
+  }
+  return r.ReadBool(out.raw_zero_limit);
+}
+}  // namespace
+
 bool DecodeAggMapRequest(std::string_view data, RpcAggMapRequest& out) {
   out = RpcAggMapRequest{};
   BinaryReader r(data);
-  if (!r.ReadString(out.index_name, kMaxErrorMsgBytes) || out.index_name.empty()) return false;
-  if (!r.ReadString(out.query_str, kMaxRpcPayloadBytes)) return false;
-
-  uint64_t pcount = 0;
-  if (!r.ReadVarUint(pcount) || pcount > 10000 || pcount > r.Remaining()) return false;
-  out.params.reserve(static_cast<size_t>(pcount));
-  for (uint64_t i = 0; i < pcount; i++) {
-    std::string k, v;
-    if (!r.ReadString(k, kMaxErrorMsgBytes) || !r.ReadString(v, kMaxRpcPayloadBytes)) return false;
-    out.params.emplace_back(std::move(k), std::move(v));
-  }
-
-  int64_t dialect = 2;
-  if (!r.ReadVarInt(dialect) || dialect < 0 || dialect > 100) return false;
-  out.dialect = static_cast<int32_t>(dialect);
+  if (!ReadQueryText(r, out.index_name, out.query_str)) return false;
+  if (!ReadQueryParams(r, out.params)) return false;
+  if (!ReadQueryDialect(r, out.dialect)) return false;
   if (!r.ReadI64(out.remaining_timeout_ms)) return false;
   if (!r.ReadU8(out.mode)) return false;
   out.verbatim = (out.mode & 0x80) != 0;
@@ -1938,29 +1970,8 @@ bool DecodeAggMapRequest(std::string_view data, RpcAggMapRequest& out) {
     }
   }
 
-  if (!r.ReadVarUint(out.max_groups) || !r.ReadVarUint(out.raw_shard_limit)) return false;
-  if (!r.ReadBool(out.raw_has_sortby)) return false;
-  if (out.raw_has_sortby) {
-    uint64_t kc = 0;
-    if (!r.ReadVarUint(kc) || kc > 256 || kc > r.Remaining()) return false;
-    out.raw_sortby_keys.reserve(static_cast<size_t>(kc));
-    for (uint64_t i = 0; i < kc; i++) {
-      std::string f;
-      bool desc = false;
-      if (!r.ReadString(f, kMaxErrorMsgBytes) || !r.ReadBool(desc)) return false;
-      out.raw_sortby_keys.emplace_back(std::move(f), desc);
-    }
-  }
-  if (!r.ReadBool(out.raw_zero_limit)) return false;
-  uint64_t slot_count = 0;
-  if (!r.ReadVarUint(slot_count) || slot_count > 16384 || slot_count > r.Remaining()) return false;
-  out.assigned_slots.reserve(static_cast<size_t>(slot_count));
-  for (uint64_t i = 0; i < slot_count; i++) {
-    uint16_t lo = 0, hi = 0;
-    if (!r.ReadU16(lo) || !r.ReadU16(hi) || lo > hi || hi >= 16384) return false;
-    out.assigned_slots.emplace_back(lo, hi);
-  }
-  return r.AtEnd();
+  if (!ReadAggMapLimits(r, out)) return false;
+  return ReadFinalSlotRanges(r, out.assigned_slots);
 }
 
 void EncodeAggMapResponse(const RpcAggMapResponse& resp, std::string& out) {
