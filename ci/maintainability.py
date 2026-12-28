@@ -22,8 +22,11 @@ LIMITS = {"nloc": 150, "cyclomatic_complexity": 25}
 BLOCK_LINES = 15
 MIN_TOKENS = 60
 SOURCES = re.compile(
-    r"(?:(?:modules|tools)/[^/]+/src/|include/(?!third_party/|mock_|.*fuzz)).+\.(?:cc|cpp|cxx|h|hpp|rs)$"
+    r"(?:(?:modules|tools)/[^/]+/src/"
+    r"|include/(?!third_party/|mock_valkeymodule_io\.h$|gemini_fuzz_env\.h$))"
+    r".+\.(?:cc|cpp|cxx|h|hpp|rs)$"
 )
+RUST_FN_QUALIFIERS = frozenset({"default", "const", "async", "unsafe"})
 INCLUDE = re.compile(r'^\s*#\s*include\s*[<"]([^">]+)[">]')
 
 
@@ -106,50 +109,105 @@ def _skip_rust_non_code(text, i):
     return i
 
 
-def _scan_rust_attr_end(text, i):
-    """Return the index after a balanced #[...] attribute starting at i, or -1 if unclosed."""
-    j, depth, n = i + 2, 1, len(text)
+def _skip_rust_ws_and_comments(text, i):
+    n = len(text)
+    while i < n:
+        if text[i].isspace():
+            i += 1
+            continue
+        nxt = _skip_rust_comment(text, i)
+        if nxt > i:
+            i = nxt
+            continue
+        break
+    return i
+
+
+def _read_rust_ident(text, i):
+    n = len(text)
+    if i >= n or not (text[i].isalpha() or text[i] == "_"):
+        return "", i
+    if text.startswith("r#", i):
+        return "", i
+    j = i + 1
+    while j < n and (text[j].isalnum() or text[j] == "_"):
+        j += 1
+    return text[i:j], j
+
+
+def _skip_rust_delimited(text, i, opener, closer):
+    """Return the index after a balanced opener..closer pair starting at i, or -1 if unclosed."""
+    j, depth, n = i + len(opener), 1, len(text)
     while j < n and depth > 0:
         nxt = _skip_rust_non_code(text, j)
         if nxt > j:
             j = nxt
             continue
-        depth += (text[j] == "[") - (text[j] == "]")
+        depth += (text[j] == opener[-1]) - (text[j] == closer)
         j += 1
     return j if depth == 0 else -1
 
 
-def _scan_rust_item_end(text, j):
-    """Return the index after the single Rust item starting at or after j."""
-    n = len(text)
-    depths = {"(": 0, "[": 0, "{": 0}
-    closers = {")": "(", "]": "[", "}": "{"}
-    seen_brace = False
-    while j < n:
-        nxt = _skip_rust_non_code(text, j)
-        if nxt > j:
-            j = nxt
+def _find_rust_fn_body_brace(text, i):
+    """Find the opening '{' of a fn item after 'fn', or return -1 if no body block is confirmed."""
+    name, i = _read_rust_ident(text, _skip_rust_ws_and_comments(text, i))
+    if not name:
+        return -1
+    n, paren, bracket = len(text), 0, 0
+    while i < n:
+        nxt = _skip_rust_non_code(text, i)
+        if nxt > i:
+            i = nxt
             continue
-        ch = text[j]
-        if ch in depths:
-            depths[ch] += 1
-            seen_brace = seen_brace or ch == "{"
-        elif ch in closers and depths[closers[ch]] > 0:
-            depths[closers[ch]] -= 1
-            if ch == "}" and seen_brace and not any(depths.values()):
-                j += 1
-                k = j
-                while k < n and text[k] in " \t":
-                    k += 1
-                return k + 1 if k < n and text[k] == ";" else j
-        elif ch == ";" and not any(depths.values()):
-            return j + 1
-        j += 1
-    return n
+        ch = text[i]
+        if ch == "(":
+            paren += 1
+        elif ch == ")" and paren > 0:
+            paren -= 1
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]" and bracket > 0:
+            bracket -= 1
+        elif paren == 0 and bracket == 0:
+            if ch == "{":
+                return i
+            if ch in ";}":
+                return -1
+        i += 1
+    return -1
+
+
+def _find_rust_test_body_brace(text, j):
+    """Return the '{' index for a #[cfg(test)] mod or fn block, or -1 to fail closed."""
+    while True:
+        j = _skip_rust_ws_and_comments(text, j)
+        if not text.startswith("#[", j):
+            break
+        j = _skip_rust_delimited(text, j, "#[", "]")
+        if j == -1:
+            return -1
+    word, j = _read_rust_ident(text, j)
+    if word == "pub":
+        j = _skip_rust_ws_and_comments(text, j)
+        if j < len(text) and text[j] == "(":
+            j = _skip_rust_delimited(text, j, "(", ")")
+            if j == -1:
+                return -1
+        word, j = _read_rust_ident(text, _skip_rust_ws_and_comments(text, j))
+    if word == "mod":
+        name, j = _read_rust_ident(text, _skip_rust_ws_and_comments(text, j))
+        j = _skip_rust_ws_and_comments(text, j)
+        return j if name and j < len(text) and text[j] == "{" else -1
+    while word in RUST_FN_QUALIFIERS or word == "extern":
+        j = _skip_rust_ws_and_comments(text, j)
+        if word == "extern" and j < len(text) and text[j] == '"':
+            j = _skip_rust_quoted(text, j)
+        word, j = _read_rust_ident(text, _skip_rust_ws_and_comments(text, j))
+    return _find_rust_fn_body_brace(text, j) if word == "fn" else -1
 
 
 def strip_rust_cfg_test(text):
-    """Replace pure #[cfg(test)] items with spaces while preserving line numbers."""
+    """Replace confirmed pure #[cfg(test)] mod/fn blocks with spaces, preserving line numbers."""
     n, spans, i = len(text), [], 0
     while i < n:
         nxt = _skip_rust_non_code(text, i)
@@ -159,15 +217,19 @@ def strip_rust_cfg_test(text):
         if not text.startswith("#[", i):
             i += 1
             continue
-        attr_end = _scan_rust_attr_end(text, i)
+        attr_end = _skip_rust_delimited(text, i, "#[", "]")
         if attr_end == -1:
             break
         if re.sub(r"\s+", "", text[i + 2:attr_end - 1]) != "cfg(test)":
             i = attr_end
             continue
-        item_end = _scan_rust_item_end(text, attr_end)
-        spans.append((i, item_end))
-        i = item_end
+        body_brace = _find_rust_test_body_brace(text, attr_end)
+        block_end = _skip_rust_delimited(text, body_brace, "{", "}") if body_brace != -1 else -1
+        if block_end == -1:
+            i = attr_end
+            continue
+        spans.append((i, block_end))
+        i = block_end
     if not spans:
         return text
     out, cursor = [], 0

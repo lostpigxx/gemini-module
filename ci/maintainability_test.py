@@ -28,7 +28,15 @@ def compare(old, new):
 
 class MaintainabilityTest(unittest.TestCase):
     def test_scope(self):
-        for name in [CPP, HEADER, RUST, "modules/new/src/sub/test.hpp"]:
+        for name in [
+            CPP,
+            HEADER,
+            RUST,
+            "modules/new/src/sub/test.hpp",
+            "include/search_match.hpp",
+            "include/fuzzy_match.hpp",
+            "include/fuzzy/match.h",
+        ]:
             self.assertTrue(gate.SOURCES.fullmatch(name))
         for name in [
             "include/third_party/vendor.h",
@@ -125,10 +133,9 @@ class MaintainabilityTest(unittest.TestCase):
 
     def test_rust_cfg_test_items_are_excluded_without_shifting_prod_lines(self):
         prod_before = b"fn before(x: i32) -> i32 { x + 1 }\n"
-        test_use = b"#[cfg(test)]\nuse std::collections::{HashMap, HashSet};\n"
         test_helper = (
             b"#[cfg(test)]\n"
-            b"fn test_array_helper(x: i32) -> [u8; 4] {\n"
+            b"pub fn test_array_helper(x: i32) -> [u8; 4] {\n"
             b'  let _s = "}";\n'
             b'  let _r = r#"}"#;\n'
             b"  let _c = '}';\n"
@@ -153,18 +160,86 @@ class MaintainabilityTest(unittest.TestCase):
         )
         prod_after = b"fn after(x: i32) {\n" + b"  if x > 1 { return; }\n" * 26 + b"}\n"
         base = {CPP: function(), RUST: prod_before}
-        # Only adding #[cfg(test)] items (even with high CCN or repeated test setup) must not fail or warn.
+        # Only adding #[cfg(test)] mod/fn blocks (even with high CCN or repeated test setup) must not fail or warn.
         self.assertEqual(
-            compare(base, {**base, RUST: prod_before + test_use + test_helper + test_mod}),
+            compare(base, {**base, RUST: prod_before + test_helper + test_mod}),
             gate.Findings(),
         )
         # Production function after #[cfg(test)] must still fail and report its exact line number.
-        combined = prod_before + test_use + test_helper + test_mod + prod_after
-        expected_line = (prod_before + test_use + test_helper + test_mod).count(b"\n") + 1
+        combined = prod_before + test_helper + test_mod + prod_after
+        expected_line = (prod_before + test_helper + test_mod).count(b"\n") + 1
         failures = compare(base, {**base, RUST: combined}).failures
         self.assertEqual(len(failures), 1)
         self.assertEqual(failures[0][:2], (RUST, expected_line))
         self.assertIn("after cyclomatic_complexity", failures[0][2])
+
+    def test_rust_cfg_test_unsupported_syntax_falls_back_to_preserving_source(self):
+        # Struct fields, enum variants (unit or struct-like), and non-mod/fn items must never swallow
+        # outer delimiters or hide a following production function.
+        price_body = "".join(f"  if x == {i} {{ return {i + 1}; }}\n" for i in range(26)).encode()
+        price_fn = b"pub fn price(x: i32) -> i32 {\n" + price_body + b"  x\n}\n"
+        cases = [
+            (
+                b"pub struct Config {\n"
+                b"  #[cfg(test)]\n"
+                b"  trace: bool,\n"
+                b"  pub limit: u32,\n"
+                b"}\n"
+            ),
+            (
+                b"pub struct PubField {\n"
+                b"  #[cfg(test)]\n"
+                b"  pub trace: bool,\n"
+                b"  pub limit: u32,\n"
+                b"}\n"
+            ),
+            (
+                b"pub enum Mode {\n"
+                b"  #[cfg(test)]\n"
+                b"  Debug,\n"
+                b"  Prod,\n"
+                b"}\n"
+            ),
+            (
+                b"pub enum RichMode {\n"
+                b"  #[cfg(test)]\n"
+                b"  Debug { verbose: bool },\n"
+                b"  Prod,\n"
+                b"}\n"
+            ),
+        ]
+        for prefix in cases:
+            source = prefix + price_fn
+            expected_line = prefix.count(b"\n") + 1
+            stripped = gate.strip_rust_cfg_test(source.decode())
+            self.assertEqual(stripped, source.decode())
+            failures = compare({CPP: function()}, {CPP: function(), RUST: source}).failures
+            self.assertEqual(len(failures), 1)
+            self.assertEqual(failures[0][:2], (RUST, expected_line))
+            self.assertIn("price cyclomatic_complexity", failures[0][2])
+
+        # A bodyless trait method declaration #[cfg(test)] fn on_test(&self); must also fail closed.
+        trait_case = b"pub trait Hook {\n  #[cfg(test)]\n  fn on_test(&self);\n}\n" + price_fn
+        self.assertEqual(gate.strip_rust_cfg_test(trait_case.decode()), trait_case.decode())
+        self.assertEqual(len(compare({CPP: function()}, {CPP: function(), RUST: trait_case}).failures), 1)
+
+        # Unsupported #[cfg(test)] field followed by a regular #[cfg(test)] mod tests still strips mod tests
+        # while keeping the struct field and trailing production function intact.
+        test_mod = (
+            b"#[cfg(test)]\nmod tests {\n  fn t(x: i32) {\n"
+            + b"    if x > 0 { return; }\n" * 26
+            + b"  }\n}\n"
+        )
+        mixed = cases[0] + test_mod + price_fn
+        expected_line = (cases[0] + test_mod).count(b"\n") + 1
+        failures = compare({CPP: function()}, {CPP: function(), RUST: mixed}).failures
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(failures[0][:2], (RUST, expected_line))
+        self.assertIn("price cyclomatic_complexity", failures[0][2])
+
+        # An unclosed #[cfg(test)] mod block fails closed and preserves the original text.
+        unclosed = "fn keep() {}\n#[cfg(test)]\nmod broken {\n  fn x() {}\n"
+        self.assertEqual(gate.strip_rust_cfg_test(unclosed), unclosed)
 
     def test_rust_non_pure_cfg_test_and_string_literals_are_not_stripped(self):
         # cfg(any(test, ...)) and cfg(not(test)) can compile into production builds and must stay gated.
@@ -293,6 +368,45 @@ class CheckoutTest(unittest.TestCase):
             result = run("HEAD")
             self.assertEqual(result.returncode, 0)
             self.assertIn("warning: Long nloc new", result.stderr)
+
+    def test_fuzzy_include_headers_are_gated_and_known_test_helpers_are_excluded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "ci" / "maintainability.py"
+            script.parent.mkdir()
+            shutil.copyfile(gate.__file__, script)
+            source = root / CPP
+            source.parent.mkdir(parents=True)
+            source.write_bytes(function())
+
+            def git(*args):
+                subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
+                               cwd=root, check=True, capture_output=True)
+
+            git("init", "-q")
+            git("add", CPP)
+            git("commit", "-qm", "baseline")
+
+            high_ccn = function("FuzzyMatch", branches=26)
+            for rel in ["include/search_match.hpp", "include/fuzzy_match.hpp", "include/fuzzy/match.h"]:
+                target = root / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(high_ccn)
+                result = subprocess.run([sys.executable, script, "--base", "HEAD"], cwd=root,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1, rel)
+                self.assertIn(f"{rel}:1: FuzzyMatch cyclomatic_complexity", result.stderr)
+                target.unlink()
+
+            for rel in ["include/mock_valkeymodule_io.h", "include/gemini_fuzz_env.h"]:
+                target = root / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(high_ccn)
+                result = subprocess.run([sys.executable, script, "--base", "HEAD"], cwd=root,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, rel)
+                self.assertIn("0 production files changed", result.stdout)
+                target.unlink()
 
 
 if __name__ == "__main__":

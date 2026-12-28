@@ -8,9 +8,9 @@ All notable changes to `gemini-module` are documented in this file.
 
 ### Maintainability gate and quality rules refinement
 
-- `ci/maintainability.py`: Exclude pure Rust `#[cfg(test)]` items/modules while preserving production line numbers, exclude test/fuzz helper headers under `include/` (`mock_*`, `*fuzz*`), and scope Lizard suppression checks (`GENERATED CODE` / `#lizard forgive`) strictly to comment tokens instead of raw substring matches.
+- `ci/maintainability.py`: Exclude confirmed pure Rust `#[cfg(test)]` `mod`/`fn` blocks while preserving production line numbers (failing closed to preserve source on unsupported or unclosed syntax), exclude `include/mock_valkeymodule_io.h` and `include/gemini_fuzz_env.h` without filtering unrelated `fuzzy*` headers, and scope Lizard suppression checks (`GENERATED CODE` / `#lizard forgive`) strictly to comment tokens instead of raw substring matches.
 - `.clang-tidy`: Extend `HeaderFilterRegex` to cover `.hpp` headers in addition to `.h` while continuing to exclude `include/third_party/`.
-- Docs (`AGENTS.md`, `CLAUDE.md`, `doc/maintainability.md`): Remove the conflicting unconditional `git push` after every commit in `CLAUDE.md`, clarify high-risk negative-control triggers, document incremental refactoring guidance for legacy high-CCN functions, and note host-side Python pre-check support for `maintainability.py`.
+- Docs (`AGENTS.md`, `CLAUDE.md`, `doc/maintainability.md`): Remove the conflicting unconditional `git push` after every commit in `CLAUDE.md`, clarify high-risk negative-control triggers, document incremental refactoring guidance for legacy high-CCN functions, and align host pre-check vs Linux formal verification wording.
 
 ### JSON read-path optimization
 
