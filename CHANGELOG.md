@@ -6,6 +6,10 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### JSON read-path optimization
+
+- `gemini-json`: Added interned key-ID caching (`ObjectGetByInternId`) across `PathSegment`, `FilterStep`, and `UnionMember`, templated read-only path evaluation (`EvaluateSimplePathReadOnly` / `EvaluatePathReadOnly`) that skips `PathMatch` construction and object-key copies, added O(1) root/MRU hits in `PathLruCache`, added buffer-reusing serializers (`JsonSerializeInto` / `JsonSerializeSingleArrayInto` / `JsonSerializeArrayInto`) with a clean-string fast path, and added a zero-`AutoMemory` single-path fast path in `JSON.GET` (plus cached path reuse in `JSON.MGET`).
+
 ### `gemini-bitmap` materialized `RB.OP AND` & dense memory optimization
 
 - Compacted `BitsetContainer` to an exact 8,192-byte (8 KiB) allocation by storing `bitset_card` in `Container`'s existing alignment padding (`sizeof(Container) == 16`), cutting 1M-bit dense bitmap memory by 20% (`160.37 KB` → `128.37 KB`, parity with native Valkey bitmaps).

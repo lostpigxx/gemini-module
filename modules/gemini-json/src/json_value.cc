@@ -1261,18 +1261,7 @@ bool JsonValue::ObjectGrow(uint32_t min_cap) {
   return ObjectRealloc(new_cap);
 }
 
-JsonValue* JsonValue::ObjectGet(std::string_view key) const {
-  if (IsCompactObject()) {
-    CompactObjData* cobj = gen_.payload.cobj;
-    if (!cobj || cobj->len == 0) return nullptr;
-    uint16_t kid = KeyInternPool().Find(key.data(), static_cast<uint32_t>(key.size()));
-    if (kid == kNoInternKey) return nullptr;
-    const uint16_t* kids = cobj->KeyIds();
-    for (uint32_t i = 0; i < cobj->len; i++) {
-      if (kids[i] == kid) return &cobj->Values()[i];
-    }
-    return nullptr;
-  }
+JsonValue* JsonValue::ObjectGetStandard(std::string_view key) const {
   ObjectData* od = gen_.payload.obj;
   if (!od || od->len == 0) return nullptr;
 
@@ -1292,6 +1281,41 @@ JsonValue* JsonValue::ObjectGet(std::string_view key) const {
     }
   }
   return nullptr;
+}
+
+JsonValue* JsonValue::ObjectGet(std::string_view key) const {
+  if (IsCompactObject()) {
+    CompactObjData* cobj = gen_.payload.cobj;
+    if (!cobj || cobj->len == 0) return nullptr;
+    uint16_t kid = KeyInternPool().Find(key.data(), static_cast<uint32_t>(key.size()));
+    if (kid == kNoInternKey) return nullptr;
+    const uint16_t* kids = cobj->KeyIds();
+    for (uint32_t i = 0; i < cobj->len; i++) {
+      if (kids[i] == kid) return &cobj->Values()[i];
+    }
+    return nullptr;
+  }
+  return ObjectGetStandard(key);
+}
+
+JsonValue* JsonValue::ObjectGetByInternId(std::string_view key, uint16_t& cached_id) const {
+  if (IsCompactObject()) {
+    CompactObjData* cobj = gen_.payload.cobj;
+    if (!cobj || cobj->len == 0) return nullptr;
+    uint16_t kid = cached_id;
+    if (kid == kNoInternKeyId) {
+      kid = KeyInternPool().Find(key.data(), static_cast<uint32_t>(key.size()));
+      if (kid == kNoInternKey) return nullptr;
+      cached_id = kid;
+    }
+    const uint16_t* kids = cobj->KeyIds();
+    const uint32_t n = cobj->len;
+    for (uint32_t i = 0; i < n; i++) {
+      if (kids[i] == kid) return &cobj->Values()[i];
+    }
+    return nullptr;
+  }
+  return ObjectGetStandard(key);
 }
 
 bool JsonValue::ObjectSet(const char* key, uint32_t key_len, JsonValue* child) {

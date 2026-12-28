@@ -27,6 +27,13 @@ struct NamedValue {
 
 std::string JsonSerialize(const JsonValue* value, const SerializeOptions& opts = {});
 
+// Buffer-reusing serialization variants (clears `out` without shrinking capacity).
+// Returns false if `opts.byte_limit` is exceeded (leaving `out` empty).
+bool JsonSerializeInto(const JsonValue* value, std::string& out, const SerializeOptions& opts = {});
+bool JsonSerializeSingleArrayInto(const JsonValue* value, std::string& out, const SerializeOptions& opts = {});
+bool JsonSerializeArrayInto(const JsonValue* const* items, size_t count, std::string& out,
+                            const SerializeOptions& opts = {});
+
 // Format a JSON floating-point number into buf (requires cap >= 64), appending
 // ".0" when the shortest representation has no decimal point or exponent so
 // floating-point type fidelity is preserved on round-trip. Returns bytes written.

@@ -57,6 +57,7 @@ struct FilterStep {
   bool is_wildcard = false;
   int32_t index = 0;
   std::string key;
+  mutable uint16_t intern_key_id = JsonValue::kNoInternKeyId;
 };
 
 enum class FilterFuncKind : uint8_t {
@@ -101,6 +102,7 @@ struct UnionMember {
   int32_t index = 0;
   std::string key;
   SliceParams slice;
+  mutable uint16_t intern_key_id = JsonValue::kNoInternKeyId;
 };
 
 struct UnionParams {
@@ -114,6 +116,7 @@ struct PathSegment {
   SliceParams slice;
   FilterCondition filter;
   UnionParams union_params;
+  mutable uint16_t intern_key_id = JsonValue::kNoInternKeyId;
 };
 
 struct JsonPath {
@@ -148,3 +151,12 @@ inline std::vector<PathMatch> EvaluatePath(const JsonPath& path, JsonValue* root
   EvalBudget budget;
   return EvaluatePath(path, root, budget);
 }
+
+// Zero-allocation read-only evaluation for deterministic simple paths (path.is_simple == true).
+// Returns matched JsonValue* or nullptr if missing / budget exhausted.
+const JsonValue* EvaluateSimplePathReadOnly(const JsonPath& path, JsonValue* root, EvalBudget& budget);
+
+// Lightweight read-only evaluation writing matched value pointers directly into `out`
+// without constructing PathMatch records or copying object key strings.
+void EvaluatePathReadOnly(const JsonPath& path, JsonValue* root, EvalBudget& budget,
+                          std::vector<const JsonValue*>& out);

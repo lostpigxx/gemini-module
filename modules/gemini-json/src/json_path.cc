@@ -1695,7 +1695,7 @@ static size_t CountPathMatches(EvalBudget& budget, const std::vector<FilterStep>
     return CountPathMatches(budget, steps, idx + 1, budget.Element(cur, static_cast<uint32_t>(r)), first_only);
   }
   if (!cur->IsObject()) return 0;
-  return CountPathMatches(budget, steps, idx + 1, cur->ObjectGet(step.key), first_only);
+  return CountPathMatches(budget, steps, idx + 1, cur->ObjectGetByInternId(step.key, step.intern_key_id), first_only);
 }
 
 static EvalValue ResolveOperand(EvalBudget& budget, const FilterOperand& op, JsonValue* elem, JsonValue* root) {
@@ -1765,7 +1765,7 @@ static EvalValue ResolveOperand(EvalBudget& budget, const FilterOperand& op, Jso
       cur = budget.Element(cur, static_cast<uint32_t>(r));
     } else {
       if (!cur->IsObject()) return out;
-      cur = cur->ObjectGet(step.key);
+      cur = cur->ObjectGetByInternId(step.key, step.intern_key_id);
     }
   }
   if (!budget.Charge() || !cur) return out;
@@ -1984,23 +1984,24 @@ static bool EvalFilterNode(EvalBudget& budget, const FilterCondition& cond, int3
 }
 
 using MatchVec = std::vector<PathMatch>;
+using ReadOnlyMatchVec = std::vector<const JsonValue*>;
 
+template <bool ReadOnly>
 struct EvalState {
+  using OutVec = std::conditional_t<ReadOnly, ReadOnlyMatchVec, MatchVec>;
   const JsonPath& path;
   JsonValue* root;
-  MatchVec& results;
+  OutVec& results;
   EvalBudget& budget;
 };
 
-static void Evaluate(EvalState& st, size_t seg_idx,
-                     JsonValue* current, JsonValue* parent,
-                     int32_t arr_idx, std::string_view obj_key,
-                     bool has_obj_key, int depth);
+template <bool ReadOnly>
+static void Evaluate(EvalState<ReadOnly>& st, size_t seg_idx, JsonValue* current, JsonValue* parent, int32_t arr_idx,
+                     std::string_view obj_key, bool has_obj_key, int depth);
 
-static void EvalRecursive(EvalState& st, size_t seg_idx,
-                          JsonValue* current, JsonValue* parent,
-                          int32_t arr_idx, std::string_view obj_key,
-                          bool has_obj_key, int depth) {
+template <bool ReadOnly>
+static void EvalRecursive(EvalState<ReadOnly>& st, size_t seg_idx, JsonValue* current, JsonValue* parent,
+                          int32_t arr_idx, std::string_view obj_key, bool has_obj_key, int depth) {
   if (depth > kMaxJsonDepth || !st.budget.Charge()) return;
 
   Evaluate(st, seg_idx, current, parent, arr_idx, obj_key, has_obj_key, depth);
@@ -2014,15 +2015,17 @@ static void EvalRecursive(EvalState& st, size_t seg_idx,
   } else if (current->IsObject()) {
     uint32_t n = current->ObjectLen();
     for (uint32_t i = 0; i < n && !st.budget.exhausted; i++) {
-      EvalRecursive(st, seg_idx, current->ObjectValueAt(i), current, -1,
-                    current->ObjectKeyAt(i), true,
-                    depth + 1);
+      if constexpr (ReadOnly) {
+        EvalRecursive(st, seg_idx, current->ObjectValueAt(i), nullptr, -1, {}, false, depth + 1);
+      } else {
+        EvalRecursive(st, seg_idx, current->ObjectValueAt(i), current, -1, current->ObjectKeyAt(i), true, depth + 1);
+      }
     }
   }
 }
 
-static void EvalSlice(EvalState& st, size_t next_seg, const SliceParams& sp,
-                      JsonValue* current, int depth) {
+template <bool ReadOnly>
+static void EvalSlice(EvalState<ReadOnly>& st, size_t next_seg, const SliceParams& sp, JsonValue* current, int depth) {
   if (!current->IsArray()) return;
   if (sp.step == 0) return;  // RFC 9535: step == 0 yields empty result
 
@@ -2048,16 +2051,89 @@ static void EvalSlice(EvalState& st, size_t next_seg, const SliceParams& sp,
   }
 }
 
-static void Evaluate(EvalState& st, size_t seg_idx,
-                     JsonValue* current, JsonValue* parent,
-                     int32_t arr_idx, std::string_view obj_key,
-                     bool has_obj_key, int depth) {
+template <bool ReadOnly>
+static void EvalFilterSeg(EvalState<ReadOnly>& st, size_t next_seg, const FilterCondition& cond, JsonValue* current,
+                          int depth) {
+  if (current->IsArray()) {
+    uint32_t n = current->ArrayLen();
+    for (uint32_t i = 0; i < n && !st.budget.exhausted; i++) {
+      JsonValue* elem = st.budget.Element(current, i);
+      if (EvalFilterNode(st.budget, cond, cond.root, elem, st.root)) {
+        Evaluate(st, next_seg, elem, current, static_cast<int32_t>(i), {}, false, depth + 1);
+      }
+    }
+  } else if (current->IsObject()) {
+    uint32_t n = current->ObjectLen();
+    for (uint32_t i = 0; i < n && !st.budget.exhausted; i++) {
+      JsonValue* child = current->ObjectValueAt(i);
+      if (EvalFilterNode(st.budget, cond, cond.root, child, st.root)) {
+        if constexpr (ReadOnly) {
+          Evaluate(st, next_seg, child, nullptr, -1, {}, false, depth + 1);
+        } else {
+          Evaluate(st, next_seg, child, current, -1, current->ObjectKeyAt(i), true, depth + 1);
+        }
+      }
+    }
+  }
+}
+
+template <bool ReadOnly>
+static void EvalUnionSeg(EvalState<ReadOnly>& st, size_t next_seg, const UnionParams& up, JsonValue* current,
+                         int depth) {
+  for (const auto& member : up.members) {
+    if (!st.budget.Charge()) return;
+    if (member.kind == UnionMember::Kind::kIndex) {
+      if (current->IsArray()) {
+        int64_t resolved = ResolveIndex64(member.index, current->ArrayLen());
+        if (resolved >= 0 && resolved < static_cast<int64_t>(current->ArrayLen())) {
+          Evaluate(st, next_seg, st.budget.Element(current, static_cast<uint32_t>(resolved)), current,
+                   static_cast<int32_t>(resolved), {}, false, depth + 1);
+        }
+      }
+    } else if (member.kind == UnionMember::Kind::kKey) {
+      if (current->IsObject()) {
+        auto* child = current->ObjectGetByInternId(member.key, member.intern_key_id);
+        if (child) {
+          Evaluate(st, next_seg, child, current, -1, member.key, true, depth + 1);
+        }
+      }
+    } else if (member.kind == UnionMember::Kind::kSlice) {
+      EvalSlice(st, next_seg, member.slice, current, depth);
+    }
+  }
+}
+
+template <bool ReadOnly>
+static void EvalWildcardSeg(EvalState<ReadOnly>& st, size_t next_seg, JsonValue* current, int depth) {
+  if (current->IsArray()) {
+    uint32_t n = current->ArrayLen();
+    for (uint32_t i = 0; i < n && !st.budget.exhausted; i++) {
+      Evaluate(st, next_seg, st.budget.Element(current, i), current, static_cast<int32_t>(i), {}, false, depth + 1);
+    }
+  } else if (current->IsObject()) {
+    uint32_t n = current->ObjectLen();
+    for (uint32_t i = 0; i < n && !st.budget.exhausted; i++) {
+      if constexpr (ReadOnly) {
+        Evaluate(st, next_seg, current->ObjectValueAt(i), nullptr, -1, {}, false, depth + 1);
+      } else {
+        Evaluate(st, next_seg, current->ObjectValueAt(i), current, -1, current->ObjectKeyAt(i), true, depth + 1);
+      }
+    }
+  }
+}
+
+template <bool ReadOnly>
+static void Evaluate(EvalState<ReadOnly>& st, size_t seg_idx, JsonValue* current, JsonValue* parent, int32_t arr_idx,
+                     std::string_view obj_key, bool has_obj_key, int depth) {
   if (depth > kMaxJsonDepth || !st.budget.Charge()) return;
   if (seg_idx >= st.path.segments.size()) {
     if (!st.budget.Match()) return;
-    st.results.push_back({current, parent, arr_idx,
-                          has_obj_key ? std::string(obj_key) : std::string(),
-                          has_obj_key, depth});
+    if constexpr (ReadOnly) {
+      st.results.push_back(current);
+    } else {
+      st.results.push_back(
+          {current, parent, arr_idx, has_obj_key ? std::string(obj_key) : std::string(), has_obj_key, depth});
+    }
     return;
   }
 
@@ -2070,7 +2146,7 @@ static void Evaluate(EvalState& st, size_t seg_idx,
 
     case PathSegType::kKey:
       if (current->IsObject()) {
-        auto* child = current->ObjectGet(seg.key);
+        auto* child = current->ObjectGetByInternId(seg.key, seg.intern_key_id);
         if (child) {
           Evaluate(st, seg_idx + 1, child, current, -1, seg.key, true, depth + 1);
         }
@@ -2092,71 +2168,19 @@ static void Evaluate(EvalState& st, size_t seg_idx,
       break;
 
     case PathSegType::kWildcard:
-      if (current->IsArray()) {
-        uint32_t n = current->ArrayLen();
-        for (uint32_t i = 0; i < n && !st.budget.exhausted; i++) {
-          Evaluate(st, seg_idx + 1, st.budget.Element(current, i),
-                   current, static_cast<int32_t>(i), {}, false, depth + 1);
-        }
-      } else if (current->IsObject()) {
-        uint32_t n = current->ObjectLen();
-        for (uint32_t i = 0; i < n && !st.budget.exhausted; i++) {
-          Evaluate(st, seg_idx + 1, current->ObjectValueAt(i), current, -1,
-                   current->ObjectKeyAt(i), true, depth + 1);
-        }
-      }
+      EvalWildcardSeg(st, seg_idx + 1, current, depth);
       break;
 
     case PathSegType::kRecursive:
       EvalRecursive(st, seg_idx + 1, current, parent, arr_idx, obj_key, has_obj_key, depth);
       break;
 
-    case PathSegType::kFilter: {
-      const auto& cond = seg.filter;
-      if (current->IsArray()) {
-        uint32_t n = current->ArrayLen();
-        for (uint32_t i = 0; i < n && !st.budget.exhausted; i++) {
-          JsonValue* elem = st.budget.Element(current, i);
-          if (EvalFilterNode(st.budget, cond, cond.root, elem, st.root)) {
-            Evaluate(st, seg_idx + 1, elem, current, static_cast<int32_t>(i), {}, false, depth + 1);
-          }
-        }
-      } else if (current->IsObject()) {
-        uint32_t n = current->ObjectLen();
-        for (uint32_t i = 0; i < n && !st.budget.exhausted; i++) {
-          JsonValue* child = current->ObjectValueAt(i);
-          if (EvalFilterNode(st.budget, cond, cond.root, child, st.root)) {
-            Evaluate(st, seg_idx + 1, child, current, -1,
-                     current->ObjectKeyAt(i), true, depth + 1);
-          }
-        }
-      }
+    case PathSegType::kFilter:
+      EvalFilterSeg(st, seg_idx + 1, seg.filter, current, depth);
       break;
-    }
 
     case PathSegType::kUnion:
-      for (const auto& member : seg.union_params.members) {
-        if (!st.budget.Charge()) return;
-        if (member.kind == UnionMember::Kind::kIndex) {
-          if (current->IsArray()) {
-            int64_t resolved = ResolveIndex64(member.index, current->ArrayLen());
-            if (resolved >= 0 && resolved < static_cast<int64_t>(current->ArrayLen())) {
-              Evaluate(st, seg_idx + 1,
-                       st.budget.Element(current, static_cast<uint32_t>(resolved)),
-                       current, static_cast<int32_t>(resolved), {}, false, depth + 1);
-            }
-          }
-        } else if (member.kind == UnionMember::Kind::kKey) {
-          if (current->IsObject()) {
-            auto* child = current->ObjectGet(member.key);
-            if (child) {
-              Evaluate(st, seg_idx + 1, child, current, -1, member.key, true, depth + 1);
-            }
-          }
-        } else if (member.kind == UnionMember::Kind::kSlice) {
-          EvalSlice(st, seg_idx + 1, member.slice, current, depth);
-        }
-      }
+      EvalUnionSeg(st, seg_idx + 1, seg.union_params, current, depth);
       break;
   }
 }
@@ -2189,6 +2213,22 @@ struct PathLruCache {
   std::unordered_map<std::string_view, std::list<Entry>::iterator> map;
 
   const JsonPath* GetOrParse(std::string_view input, const char** error) {
+    if (input.size() == 1) {
+      if (input[0] == '$') {
+        static const JsonPath kDollar = [] { return ParsePath("$").path; }();
+        if (error) *error = nullptr;
+        return &kDollar;
+      }
+      if (input[0] == '.') {
+        static const JsonPath kDot = [] { return ParsePath(".").path; }();
+        if (error) *error = nullptr;
+        return &kDot;
+      }
+    }
+    if (!lru.empty() && lru.front().raw == input) {
+      if (error) *error = nullptr;
+      return &lru.front().path;
+    }
     if (input.size() > kMaxCacheablePathLen) {
       // Oversized paths bypass LRU cache using a single reusable slot
       auto pr = ParsePath(input);
@@ -2202,7 +2242,7 @@ struct PathLruCache {
     }
     auto it = map.find(input);
     if (it != map.end()) {
-      lru.splice(lru.begin(), lru, it->second);
+      if (it->second != lru.begin()) lru.splice(lru.begin(), lru, it->second);
       if (error) *error = nullptr;
       return &it->second->path;
     }
@@ -2381,7 +2421,7 @@ std::vector<PathMatch> EvaluatePath(const JsonPath& path, JsonValue* root, EvalB
         depth = 0;
       } else if (seg.type == PathSegType::kKey) {
         if (!cur->IsObject()) return results;
-        JsonValue* child = cur->ObjectGet(seg.key);
+        JsonValue* child = cur->ObjectGetByInternId(seg.key, seg.intern_key_id);
         if (!child) return results;
         parent = cur;
         cur = child;
@@ -2407,8 +2447,43 @@ std::vector<PathMatch> EvaluatePath(const JsonPath& path, JsonValue* root, EvalB
     return results;
   }
 
-  EvalState st{path, root, results, budget};
+  EvalState<false> st{path, root, results, budget};
   Evaluate(st, 0, root, nullptr, -1, {}, false, 0);
   if (budget.exhausted) results.clear();
   return results;
+}
+
+const JsonValue* EvaluateSimplePathReadOnly(const JsonPath& path, JsonValue* root, EvalBudget& budget) {
+  if (!root || path.segments.empty()) return nullptr;
+  JsonValue* cur = root;
+  for (const auto& seg : path.segments) {
+    if (!budget.Charge()) return nullptr;
+    if (seg.type == PathSegType::kKey) {
+      if (!cur->IsObject()) return nullptr;
+      cur = cur->ObjectGetByInternId(seg.key, seg.intern_key_id);
+      if (!cur) return nullptr;
+    } else if (seg.type == PathSegType::kIndex) {
+      if (!cur->IsArray()) return nullptr;
+      int64_t r = ResolveIndex64(seg.index, cur->ArrayLen());
+      if (r < 0 || r >= static_cast<int64_t>(cur->ArrayLen())) return nullptr;
+      cur = budget.Element(cur, static_cast<uint32_t>(r));
+    }
+  }
+  if (!budget.Match()) return nullptr;
+  return cur;
+}
+
+void EvaluatePathReadOnly(const JsonPath& path, JsonValue* root, EvalBudget& budget,
+                          std::vector<const JsonValue*>& out) {
+  out.clear();
+  if (!root || path.segments.empty()) return;
+  if (path.is_simple) {
+    if (const JsonValue* v = EvaluateSimplePathReadOnly(path, root, budget)) {
+      out.push_back(v);
+    }
+    return;
+  }
+  EvalState<true> st{path, root, out, budget};
+  Evaluate(st, 0, root, nullptr, -1, {}, false, 0);
+  if (budget.exhausted) out.clear();
 }

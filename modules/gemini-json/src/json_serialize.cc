@@ -26,7 +26,7 @@ static constexpr char kHexChars[16] = {
 };
 
 struct Writer {
-  std::string out;
+  std::string& out;
   const SerializeOptions& opts;
   int depth = 0;
   size_t indent_len = 0;
@@ -38,19 +38,21 @@ struct Writer {
   bool overflow = false;
   const size_t byte_limit;
 
-  Writer(size_t reserve, const SerializeOptions& op)
-      : opts(op),
+  Writer(std::string& target, const SerializeOptions& op)
+      : out(target),
+        opts(op),
         indent_len(op.indent ? std::strlen(op.indent) : 0),
         newline_len(op.newline ? std::strlen(op.newline) : 0),
         space_len(op.space ? std::strlen(op.space) : 0),
         compact(indent_len == 0 && newline_len == 0 && space_len == 0),
-        byte_limit(op.byte_limit) {
-    out.reserve(std::min(reserve, byte_limit));
-  }
+        byte_limit(op.byte_limit) {}
 
-  std::string Finish() {
-    if (overflow) out.clear();
-    return std::move(out);
+  bool FinishInto() {
+    if (overflow) {
+      out.clear();
+      return false;
+    }
+    return true;
   }
 
   void Append(const char* data, size_t length) {
@@ -71,11 +73,24 @@ struct Writer {
   }
 
   void WriteString(const char* data, uint32_t len) {
+    const char* end = data + len;
+    const char* first_special = json_simd::FindNextEscapeInSerialize(data, end);
+    if (first_special >= end) {
+      // Fast path: clean string with no characters needing escape (common case).
+      const size_t total = static_cast<size_t>(len) + 2;
+      if (overflow || total > opts.byte_limit - out.size()) {
+        overflow = true;
+        return;
+      }
+      out.push_back('"');
+      if (len > 0) out.append(data, len);
+      out.push_back('"');
+      return;
+    }
     Push('"');
     const char* cur = data;
-    const char* end = data + len;
+    const char* special = first_special;
     while (cur < end && !overflow) {
-      const char* special = json_simd::FindNextEscapeInSerialize(cur, end);
       if (special > cur) {
         Append(cur, static_cast<size_t>(special - cur));
       }
@@ -91,6 +106,7 @@ struct Writer {
         Append(buf, 2);
       }
       cur = special + 1;
+      if (cur < end) special = json_simd::FindNextEscapeInSerialize(cur, end);
     }
     Push('"');
   }
@@ -264,38 +280,92 @@ size_t FormatJsonDouble(double d, char* buf, size_t cap) {
   return len;
 }
 
-std::string JsonSerialize(const JsonValue* value, const SerializeOptions& opts) {
-  Writer w{EstimateReserve(value), opts};
+static bool NeedsReserveEstimate(const JsonValue* v, size_t cur_cap) {
+  if (cur_cap < 512) return true;
+  if (!v) return false;
+  if (v->IsArray()) return v->ArrayLen() > 16;
+  if (v->IsObject()) return v->ObjectLen() > 16;
+  if (v->IsString()) return v->GetString().size() + 16 > cur_cap;
+  return false;
+}
+
+bool JsonSerializeInto(const JsonValue* value, std::string& out, const SerializeOptions& opts) {
+  out.clear();
+  if (NeedsReserveEstimate(value, out.capacity())) {
+    size_t want = std::min(EstimateReserve(value), opts.byte_limit);
+    if (want > out.capacity()) out.reserve(want);
+  }
+  Writer w{out, opts};
   w.WriteValue(value);
-  return w.Finish();
+  return w.FinishInto();
+}
+
+bool JsonSerializeSingleArrayInto(const JsonValue* value, std::string& out, const SerializeOptions& opts) {
+  out.clear();
+  if (NeedsReserveEstimate(value, out.capacity())) {
+    size_t want = std::min(EstimateReserve(value) + 2, opts.byte_limit);
+    if (want > out.capacity()) out.reserve(want);
+  }
+  Writer w{out, opts};
+  w.WriteContainer("[]", size_t{1}, [&](size_t) { w.WriteValue(value); });
+  return w.FinishInto();
+}
+
+bool JsonSerializeArrayInto(const JsonValue* const* items, size_t count, std::string& out,
+                            const SerializeOptions& opts) {
+  out.clear();
+  if (count == 0) {
+    if (opts.byte_limit < 2) return false;
+    out.assign("[]", 2);
+    return true;
+  }
+  if (out.capacity() < 512 || count > 16) {
+    size_t est = 2;
+    for (size_t i = 0; i < count && i < 16; i++) est += EstimateReserve(items[i]);
+    if (count > 16) est = (est / 16) * count;
+    size_t want = std::min(est, opts.byte_limit);
+    if (want > out.capacity()) out.reserve(want);
+  }
+  Writer w{out, opts};
+  w.WriteArraySlice(items, count);
+  return w.FinishInto();
+}
+
+std::string JsonSerialize(const JsonValue* value, const SerializeOptions& opts) {
+  std::string result;
+  JsonSerializeInto(value, result, opts);
+  return result;
 }
 
 std::string JsonSerializeArray(const JsonValue* const* items, size_t count,
                                const SerializeOptions& opts) {
-  size_t est = 2;
-  for (size_t i = 0; i < count && i < 16; i++) est += EstimateReserve(items[i]);
-  if (count > 16) est = (est / 16) * count;
-  Writer w{est, opts};
-  w.WriteArraySlice(items, count);
-  return w.Finish();
+  std::string result;
+  JsonSerializeArrayInto(items, count, result, opts);
+  return result;
 }
 
 std::string JsonSerializeObjectOfArrays(const NamedMatchList* lists, size_t count,
                                         const SerializeOptions& opts) {
-  Writer w{count * 64 + 16, opts};
+  std::string result;
+  result.reserve(std::min(count * 64 + 16, opts.byte_limit));
+  Writer w{result, opts};
   w.WriteContainer("{}", count, [&](size_t i) {
     w.WriteKey(lists[i].name);
     w.WriteArraySlice(lists[i].items, lists[i].count);
   });
-  return w.Finish();
+  w.FinishInto();
+  return result;
 }
 
 std::string JsonSerializeObjectOfValues(const NamedValue* items, size_t count,
                                         const SerializeOptions& opts) {
-  Writer w{count * 64 + 16, opts};
+  std::string result;
+  result.reserve(std::min(count * 64 + 16, opts.byte_limit));
+  Writer w{result, opts};
   w.WriteContainer("{}", count, [&](size_t i) {
     w.WriteKey(items[i].name);
     w.WriteValue(items[i].value);
   });
-  return w.Finish();
+  w.FinishInto();
+  return result;
 }
