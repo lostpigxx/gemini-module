@@ -153,25 +153,39 @@ def _find_rust_fn_body_brace(text, i):
     name, i = _read_rust_ident(text, _skip_rust_ws_and_comments(text, i))
     if not name:
         return -1
-    n, paren, bracket = len(text), 0, 0
+    n, depths, angle = len(text), {"(": 0, "[": 0}, 0
+    closers = {")": "(", "]": "["}
     while i < n:
         nxt = _skip_rust_non_code(text, i)
         if nxt > i:
             i = nxt
             continue
         ch = text[i]
-        if ch == "(":
-            paren += 1
-        elif ch == ")" and paren > 0:
-            paren -= 1
-        elif ch == "[":
-            bracket += 1
-        elif ch == "]" and bracket > 0:
-            bracket -= 1
-        elif paren == 0 and bracket == 0:
-            if ch == "{":
-                return i
-            if ch in ";}":
+        if ch in depths:
+            depths[ch] += 1
+        elif ch in closers:
+            opener = closers[ch]
+            if depths[opener] == 0:
+                return -1
+            depths[opener] -= 1
+        elif not any(depths.values()):
+            if text[i:i + 2] in ("->", "=>"):
+                i += 2
+                continue
+            if ch == "<":
+                angle += 1
+            elif ch == ">":
+                if angle == 0:
+                    return -1
+                angle -= 1
+            elif ch == "{":
+                if angle == 0:
+                    return i
+                i = _skip_rust_delimited(text, i, "{", "}")
+                if i == -1:
+                    return -1
+                continue
+            elif ch in ";}":
                 return -1
         i += 1
     return -1

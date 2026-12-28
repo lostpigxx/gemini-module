@@ -241,6 +241,45 @@ class MaintainabilityTest(unittest.TestCase):
         unclosed = "fn keep() {}\n#[cfg(test)]\nmod broken {\n  fn x() {}\n"
         self.assertEqual(gate.strip_rust_cfg_test(unclosed), unclosed)
 
+        # Unbalanced generics in a #[cfg(test)] fn signature fail closed instead of stripping half a signature.
+        unclosed_generic = (
+            "#[cfg(test)]\n"
+            "fn bad() -> Buffer<{9 + 9} {\n"
+            "  panic!()\n"
+            "}\n"
+            "pub fn keep(x: i32) -> i32 { x }\n"
+        )
+        self.assertEqual(gate.strip_rust_cfg_test(unclosed_generic), unclosed_generic)
+
+    def test_rust_cfg_test_const_generics_fn_matches_plain_generics_without_partial_strip(self):
+        dup_body = "".join(f"  a[{i}] = {i};\n" for i in range(18)).encode()
+        prod_after = b"pub fn after_const(x: i32) -> i32 {\n" + b"  if x > 0 { return x; }\n" * 26 + b"  x\n}\n"
+        base_header = b"pub struct Buffer<const N: usize>([u8; N]);\n"
+
+        def make_src(ret_type):
+            src = base_header
+            for name in ("one", "two"):
+                src += (
+                    b"#[cfg(test)]\n"
+                    + f"fn fixture_{name}() -> {ret_type} {{\n".encode()
+                    + b"  let mut a = [0u8; 18];\n"
+                    + dup_body
+                    + b"  Buffer(a)\n}\n"
+                )
+            return src
+
+        plain = make_src("Buffer<18>")
+        const_expr = make_src("Buffer<{9 + 9}>")
+        nested_cmp = make_src("Vec<Buffer<{ 1 < 2 }>>")
+        base = {CPP: function(), RUST: base_header}
+        for variant in (plain, const_expr, nested_cmp):
+            self.assertEqual(compare(base, {**base, RUST: variant}), gate.Findings())
+            expected_line = variant.count(b"\n") + 1
+            failures = compare(base, {**base, RUST: variant + prod_after}).failures
+            self.assertEqual(len(failures), 1)
+            self.assertEqual(failures[0][:2], (RUST, expected_line))
+            self.assertIn("after_const cyclomatic_complexity", failures[0][2])
+
     def test_rust_non_pure_cfg_test_and_string_literals_are_not_stripped(self):
         # cfg(any(test, ...)) and cfg(not(test)) can compile into production builds and must stay gated.
         for attr in [b'#[cfg(any(test, feature = "bench"))]\n', b"#[cfg(not(test))]\n"]:
