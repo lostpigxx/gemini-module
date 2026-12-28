@@ -64,7 +64,7 @@ Dockerfile 必须支持纯离线构建（面向无外网的内网环境）。所
 ### 4. Commit 规范
 
 - gemini-search 相关的 commit message 必须包含 phase 编号（例如 "Phase 1"、"Phase 2"）
-- 每次 commit 后立即 `git push` 到远端
+- 在本任务独立 worktree/分支上先完成验证与自检再提交，按任务需要或用户指令推送远端并创建 PR，不要在每次中间提交后无条件 `git push`
 
 ### 5. 目标服务端版本范围
 

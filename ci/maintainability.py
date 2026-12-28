@@ -21,7 +21,12 @@ import lizard
 LIMITS = {"nloc": 150, "cyclomatic_complexity": 25}
 BLOCK_LINES = 15
 MIN_TOKENS = 60
-SOURCES = re.compile(r"(?:(?:modules|tools)/[^/]+/src/|include/(?!third_party/)).+\.(?:cc|cpp|cxx|h|hpp|rs)$")
+SOURCES = re.compile(
+    r"(?:(?:modules|tools)/[^/]+/src/"
+    r"|include/(?!third_party/|mock_valkeymodule_io\.h$|gemini_fuzz_env\.h$))"
+    r".+\.(?:cc|cpp|cxx|h|hpp|rs)$"
+)
+RUST_FN_QUALIFIERS = frozenset({"default", "const", "async", "unsafe"})
 INCLUDE = re.compile(r'^\s*#\s*include\s*[<"]([^">]+)[">]')
 
 
@@ -30,13 +35,237 @@ def component(path):
     return "include" if root == "include" else name
 
 
+def _skip_rust_comment(text, i):
+    """Advance past a Rust line comment or nested block comment at index i."""
+    if text.startswith("//", i):
+        end = text.find("\n", i + 2)
+        return len(text) if end == -1 else end
+    if not text.startswith("/*", i):
+        return i
+    depth, j, n = 1, i + 2, len(text)
+    while j < n and depth > 0:
+        if text.startswith("/*", j):
+            depth += 1
+            j += 2
+        elif text.startswith("*/", j):
+            depth -= 1
+            j += 2
+        else:
+            j += 1
+    return j
+
+
+def _skip_rust_raw_string(text, i):
+    """Advance past a Rust raw string (r#\"...\"# / br#\"...\"#) at index i."""
+    if i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_"):
+        return i
+    r_pos = i + 1 if text.startswith("br", i) else (i if text[i] == "r" else -1)
+    if r_pos == -1:
+        return i
+    j, n = r_pos + 1, len(text)
+    while j < n and text[j] == "#":
+        j += 1
+    if j >= n or text[j] != '"':
+        return i
+    closing = '"' + "#" * (j - r_pos - 1)
+    end = text.find(closing, j + 1)
+    return n if end == -1 else end + len(closing)
+
+
+def _skip_rust_quoted(text, i):
+    """Advance past a Rust string/byte-string or char/byte-char literal at index i."""
+    n = len(text)
+    prev_ident = i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")
+    pos = i + 1 if (not prev_ident and text[i] == "b" and i + 1 < n and text[i + 1] in "\"'") else i
+    if text[pos] == '"':
+        j = pos + 1
+        while j < n:
+            if text[j] == "\\":
+                j += 2
+            elif text[j] == '"':
+                return j + 1
+            else:
+                j += 1
+        return n
+    if text[pos] != "'":
+        return i
+    # Distinguish char literals ('a', '\n', '\u{10FFFF}') from lifetimes ('a, 'static).
+    if pos + 1 < n and text[pos + 1] == "\\":
+        j = pos + 2
+        while j < min(n, pos + 14) and text[j] != "\n":
+            if text[j] == "'":
+                return j + 1
+            j += 1
+    elif pos + 2 < n and text[pos + 1] not in ("'", "\n", "\\") and text[pos + 2] == "'":
+        return pos + 3
+    return i
+
+
+def _skip_rust_non_code(text, i):
+    for skipper in (_skip_rust_comment, _skip_rust_raw_string, _skip_rust_quoted):
+        nxt = skipper(text, i)
+        if nxt > i:
+            return nxt
+    return i
+
+
+def _skip_rust_ws_and_comments(text, i):
+    n = len(text)
+    while i < n:
+        if text[i].isspace():
+            i += 1
+            continue
+        nxt = _skip_rust_comment(text, i)
+        if nxt > i:
+            i = nxt
+            continue
+        break
+    return i
+
+
+def _read_rust_ident(text, i):
+    n = len(text)
+    if i >= n or not (text[i].isalpha() or text[i] == "_"):
+        return "", i
+    if text.startswith("r#", i):
+        return "", i
+    j = i + 1
+    while j < n and (text[j].isalnum() or text[j] == "_"):
+        j += 1
+    return text[i:j], j
+
+
+def _skip_rust_delimited(text, i, opener, closer):
+    """Return the index after a balanced opener..closer pair starting at i, or -1 if unclosed."""
+    j, depth, n = i + len(opener), 1, len(text)
+    while j < n and depth > 0:
+        nxt = _skip_rust_non_code(text, j)
+        if nxt > j:
+            j = nxt
+            continue
+        depth += (text[j] == opener[-1]) - (text[j] == closer)
+        j += 1
+    return j if depth == 0 else -1
+
+
+def _find_rust_fn_body_brace(text, i):
+    """Find the opening '{' of a fn item after 'fn', or return -1 if no body block is confirmed."""
+    name, i = _read_rust_ident(text, _skip_rust_ws_and_comments(text, i))
+    if not name:
+        return -1
+    n, depths, angle = len(text), {"(": 0, "[": 0}, 0
+    closers = {")": "(", "]": "["}
+    while i < n:
+        nxt = _skip_rust_non_code(text, i)
+        if nxt > i:
+            i = nxt
+            continue
+        ch = text[i]
+        if ch in depths:
+            depths[ch] += 1
+        elif ch in closers:
+            opener = closers[ch]
+            if depths[opener] == 0:
+                return -1
+            depths[opener] -= 1
+        elif not any(depths.values()):
+            if text[i:i + 2] in ("->", "=>"):
+                i += 2
+                continue
+            if ch == "<":
+                angle += 1
+            elif ch == ">":
+                if angle == 0:
+                    return -1
+                angle -= 1
+            elif ch == "{":
+                if angle == 0:
+                    return i
+                i = _skip_rust_delimited(text, i, "{", "}")
+                if i == -1:
+                    return -1
+                continue
+            elif ch in ";}":
+                return -1
+        i += 1
+    return -1
+
+
+def _find_rust_test_body_brace(text, j):
+    """Return the '{' index for a #[cfg(test)] mod or fn block, or -1 to fail closed."""
+    while True:
+        j = _skip_rust_ws_and_comments(text, j)
+        if not text.startswith("#[", j):
+            break
+        j = _skip_rust_delimited(text, j, "#[", "]")
+        if j == -1:
+            return -1
+    word, j = _read_rust_ident(text, j)
+    if word == "pub":
+        j = _skip_rust_ws_and_comments(text, j)
+        if j < len(text) and text[j] == "(":
+            j = _skip_rust_delimited(text, j, "(", ")")
+            if j == -1:
+                return -1
+        word, j = _read_rust_ident(text, _skip_rust_ws_and_comments(text, j))
+    if word == "mod":
+        name, j = _read_rust_ident(text, _skip_rust_ws_and_comments(text, j))
+        j = _skip_rust_ws_and_comments(text, j)
+        return j if name and j < len(text) and text[j] == "{" else -1
+    while word in RUST_FN_QUALIFIERS or word == "extern":
+        j = _skip_rust_ws_and_comments(text, j)
+        if word == "extern" and j < len(text) and text[j] == '"':
+            j = _skip_rust_quoted(text, j)
+        word, j = _read_rust_ident(text, _skip_rust_ws_and_comments(text, j))
+    return _find_rust_fn_body_brace(text, j) if word == "fn" else -1
+
+
+def strip_rust_cfg_test(text):
+    """Replace confirmed pure #[cfg(test)] mod/fn blocks with spaces, preserving line numbers."""
+    n, spans, i = len(text), [], 0
+    while i < n:
+        nxt = _skip_rust_non_code(text, i)
+        if nxt > i:
+            i = nxt
+            continue
+        if not text.startswith("#[", i):
+            i += 1
+            continue
+        attr_end = _skip_rust_delimited(text, i, "#[", "]")
+        if attr_end == -1:
+            break
+        if re.sub(r"\s+", "", text[i + 2:attr_end - 1]) != "cfg(test)":
+            i = attr_end
+            continue
+        body_brace = _find_rust_test_body_brace(text, attr_end)
+        block_end = _skip_rust_delimited(text, body_brace, "{", "}") if body_brace != -1 else -1
+        if block_end == -1:
+            i = attr_end
+            continue
+        spans.append((i, block_end))
+        i = block_end
+    if not spans:
+        return text
+    out, cursor = [], 0
+    for start, end in spans:
+        out.append(text[cursor:start])
+        out.append("".join("\n" if ch == "\n" else " " for ch in text[start:end]))
+        cursor = end
+    out.append(text[cursor:])
+    return "".join(out)
+
+
 def code_lines(path, text):
     """Retain tokens (including literals) and source coordinates, ignoring layout and comments."""
     reader = lizard.get_reader_for(path)
     number = 1
     line = []
     for token in reader.generate_tokens(text):
-        if not token.isspace() and reader.get_comment_from_token(token) is None:
+        comment = reader.get_comment_from_token(token)
+        if comment is not None:
+            if "GENERATED CODE" in comment or "#lizard forgive" in comment:
+                raise ValueError(f"{path}: remove Lizard suppression markers")
+        elif not token.isspace():
             line.append(token)
         if "\n" in token:
             if line:
@@ -79,9 +308,9 @@ class Scan:
     lines: dict = field(default_factory=dict)
 
     def add(self, path, text):
-        if "GENERATED CODE" in text or "#lizard forgive" in text:
-            raise ValueError(f"{path}: remove Lizard suppression markers")
-        info = lizard.analyze_file.analyze_source_code(path, text)
+        source = strip_rust_cfg_test(text) if path.endswith(".rs") else text
+        lines = list(code_lines(path, source))
+        info = lizard.analyze_file.analyze_source_code(path, source)
         occurrences = Counter()
         for fn in info.function_list:
             occurrences[fn.long_name] += 1
@@ -89,7 +318,6 @@ class Scan:
             key = (path, signature_without_names(fn))
             self.unique_signatures[key] = None if key in self.unique_signatures else fn
 
-        lines = list(code_lines(path, text))
         self.lines[path] = lines
         for i in range(len(lines) - BLOCK_LINES + 1):
             block = tuple(tokens for _, tokens in lines[i:i + BLOCK_LINES])

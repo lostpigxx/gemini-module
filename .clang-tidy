@@ -14,7 +14,10 @@ Checks: >-
   -bugprone-implicit-widening-of-multiplication-result,
   -clang-analyzer-deadcode.DeadStores
 
-HeaderFilterRegex: '(^|/)(include/[^/]+\.h|modules/.+\.h)$'
+# Match top-level headers under include/ (excluding include/third_party/) and module headers (.h/.hpp).
+# Note: clang-tidy uses POSIX ERE (no negative lookahead); if non-third_party subdirectories are added
+# under include/, pair a broader pattern with ExcludeHeaderFilterRegex.
+HeaderFilterRegex: '(^|/)(include/[^/]+\.h(pp)?|modules/.+\.h(pp)?)$'
 WarningsAsErrors: ''
 
 CheckOptions:
