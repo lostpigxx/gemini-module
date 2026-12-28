@@ -521,6 +521,70 @@ TEST(PathEvalTest, FilterExistencePartial) {
   JsonValue::Destroy(doc);
 }
 
+TEST(PathParseTest, NumberKindsMatchDocumentsEvenWithPaddedFilterLiterals) {
+  using Kind = FilterValue::Kind;
+  struct Literal {
+    const char* digits;
+    Kind kind;
+  };
+  const Literal cases[] = {
+      {"-0", Kind::kInteger},
+      {"-9223372036854775808", Kind::kInteger},
+      {"9223372036854775807", Kind::kInteger},
+      {"9223372036854775808", Kind::kUnsigned},
+      {"18446744073709551615", Kind::kUnsigned},
+      {"18446744073709551616", Kind::kNumber},
+      {"-9223372036854775809", Kind::kNumber},
+      {"1.25E-2", Kind::kNumber},
+  };
+  for (const auto& test : cases) {
+    SCOPED_TRACE(test.digits);
+    const std::string input = test.digits;
+    auto* value = Parse(test.digits);
+    ASSERT_NE(value, nullptr);
+    const auto array = JsonParse("[" + input + "," + input + "]");
+    ASSERT_NE(array.value, nullptr);
+    EXPECT_EQ(array.value->IsIntArray(), test.kind == Kind::kInteger);
+    EXPECT_EQ(array.value->IsDoubleArray(), test.kind == Kind::kNumber);
+    std::string padded = input;
+    padded.insert(input.front() == '-' ? 1 : 0, 80, '0');
+    const auto rejected = JsonParse(padded);
+    EXPECT_STREQ(rejected.error, "leading zeros not allowed");
+    JsonValue::Destroy(rejected.value);
+    for (const auto& text : {input, padded}) {
+      auto result = ParsePath("$[?(@ == " + text + ")]");
+      ASSERT_EQ(result.error, nullptr);
+      const auto& filter = result.path.segments.back().filter;
+      const auto& literal = filter.nodes.at(filter.root).rhs.literal;
+      EXPECT_EQ(literal.kind, test.kind);
+      if (test.kind == Kind::kInteger) {
+        EXPECT_TRUE(value->IsInteger() && !value->IsUnsigned());
+        EXPECT_EQ(literal.int_val, value->GetInteger());
+      } else if (test.kind == Kind::kUnsigned) {
+        EXPECT_TRUE(value->IsUnsigned());
+        EXPECT_EQ(literal.uint_val, value->GetUnsigned());
+      } else {
+        EXPECT_EQ(value->Type(), JsonType::kNumber);
+        EXPECT_EQ(literal.num_val, value->GetNumber());
+      }
+    }
+    JsonValue::Destroy(array.value);
+    JsonValue::Destroy(value);
+  }
+}
+
+TEST(PathParseTest, FilterNumbersRejectMissingDigitsAndRangeErrors) {
+  for (const std::string input : {"-", "12.", "1.2e+", "1e9999", "1e-310"}) {
+    SCOPED_TRACE(input);
+    EXPECT_STREQ(ParsePath("$[?(@ == " + input + ")]").error, "invalid number in filter");
+  }
+  // Documents accept a representable subnormal. Filters still reject strtod's ERANGE.
+  auto* tiny = Parse("1e-310");
+  ASSERT_NE(tiny, nullptr);
+  EXPECT_GT(tiny->GetNumber(), 0);
+  JsonValue::Destroy(tiny);
+}
+
 TEST(PathParseTest, FilterNumberNonNullTerminatedBuffer) {
   // Buffer has trailing digits outside string_view; ParseDouble must not read past end.
   std::string raw = "$[?(@.x == 12)]99999999";

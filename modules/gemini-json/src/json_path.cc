@@ -1,4 +1,5 @@
 #include "json_path.h"
+#include "json_number.h"
 
 #include <algorithm>
 #include <array>
@@ -305,6 +306,30 @@ constexpr size_t kMaxUnionMembers = 1024;
 constexpr size_t kMaxFilterNodes = 1024;
 constexpr size_t kMaxCacheablePathLen = 4096;
 
+// Filter literals use a bounded, NUL-terminated copy and reject ERANGE,
+// including subnormal inputs that document parsing may accept.
+static bool ParseFilterDouble(const char* start, const char* end, double& value) {
+  size_t len = static_cast<size_t>(end - start);
+  char stack_buf[64];
+  std::string heap_buf;
+  const char* cstr = stack_buf;
+  if (len < sizeof(stack_buf)) {
+    std::memcpy(stack_buf, start, len);
+    stack_buf[len] = '\0';
+  } else {
+    heap_buf.assign(start, len);
+    cstr = heap_buf.c_str();
+  }
+
+  char* endptr = nullptr;
+  errno = 0;
+  value = std::strtod(cstr, &endptr);
+  if (errno == ERANGE || endptr != cstr + len || !std::isfinite(value)) {
+    return false;
+  }
+  return true;
+}
+
 struct PathParser {
   const char* pos;
   const char* end;
@@ -341,91 +366,20 @@ struct PathParser {
   }
 
   bool ParseNumberLiteral(FilterValue& out) {
-    if (!HasMore()) return false;
-    const char* start = pos;
-    const char* p = pos;
-    bool neg = false;
-    if (p < end && *p == '-') { neg = true; p++; }
-    if (p >= end || *p < '0' || *p > '9') return false;
-    const char* digits_start = p;
-    while (p < end && *p >= '0' && *p <= '9') p++;
-    const char* digits_end = p;
-
-    bool is_float = false;
-    if (p < end && *p == '.') {
-      is_float = true;
-      p++;
-      if (p >= end || *p < '0' || *p > '9') return false;
-      while (p < end && *p >= '0' && *p <= '9') p++;
-    }
-    if (p < end && (*p == 'e' || *p == 'E')) {
-      is_float = true;
-      p++;
-      if (p < end && (*p == '+' || *p == '-')) p++;
-      if (p >= end || *p < '0' || *p > '9') return false;
-      while (p < end && *p >= '0' && *p <= '9') p++;
-    }
-
-    if (!is_float) {
-      uint64_t acc = 0;
-      bool overflow = false;
-      for (const char* d = digits_start; d < digits_end; d++) {
-        uint64_t digit = static_cast<uint64_t>(*d - '0');
-        if (acc > (UINT64_MAX - digit) / 10) {
-          overflow = true;
-          break;
-        }
-        acc = acc * 10 + digit;
-      }
-      if (!overflow) {
-        if (neg) {
-          if (acc <= static_cast<uint64_t>(INT64_MAX)) {
-            out.kind = FilterValue::Kind::kInteger;
-            out.int_val = -static_cast<int64_t>(acc);
-            pos = p;
-            return true;
-          }
-          if (acc == static_cast<uint64_t>(INT64_MAX) + 1ULL) {
-            out.kind = FilterValue::Kind::kInteger;
-            out.int_val = INT64_MIN;
-            pos = p;
-            return true;
-          }
-        } else {
-          if (acc <= static_cast<uint64_t>(INT64_MAX)) {
-            out.kind = FilterValue::Kind::kInteger;
-            out.int_val = static_cast<int64_t>(acc);
-          } else {
-            out.kind = FilterValue::Kind::kUnsigned;
-            out.uint_val = acc;
-          }
-          pos = p;
-          return true;
-        }
-      }
-    }
-
-    size_t len = static_cast<size_t>(p - start);
-    char stack_buf[64];
-    std::string heap_buf;
-    const char* cstr = stack_buf;
-    if (len < sizeof(stack_buf)) {
-      std::memcpy(stack_buf, start, len);
-      stack_buf[len] = '\0';
+    auto* next = pos;
+    json_number::Number number;
+    if (json_number::Parse<json_number::Syntax::kFilter, ParseFilterDouble>(next, end, number)) return false;
+    if (number.kind == json_number::Kind::kSigned) {
+      out.kind = FilterValue::Kind::kInteger;
+      out.int_val = number.integer;
+    } else if (number.kind == json_number::Kind::kUnsigned) {
+      out.kind = FilterValue::Kind::kUnsigned;
+      out.uint_val = number.unsigned_integer;
     } else {
-      heap_buf.assign(start, len);
-      cstr = heap_buf.c_str();
+      out.kind = FilterValue::Kind::kNumber;
+      out.num_val = number.floating;
     }
-
-    char* endptr = nullptr;
-    errno = 0;
-    double val = std::strtod(cstr, &endptr);
-    if (errno == ERANGE || endptr != cstr + len || !std::isfinite(val)) {
-      return false;
-    }
-    out.kind = FilterValue::Kind::kNumber;
-    out.num_val = val;
-    pos = p;
+    pos = next;
     return true;
   }
 };

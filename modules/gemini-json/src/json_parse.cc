@@ -1,4 +1,5 @@
 #include "json_parse.h"
+#include "json_number.h"
 #include "json_simd.h"
 #include "gemini_alloc.h"
 
@@ -359,125 +360,18 @@ static bool ParseDoubleFast(const char* first, const char* last, T& out) {
   }
 }
 
-enum class ParsedNumKind : uint8_t { kSigned, kUnsigned, kDouble };
-
-static bool ParseNumberRaw(Parser& p, ParsedNumKind& kind, int64_t& int_out,
-                           uint64_t& uint_out, double& dbl_out) {
-  const char* num_start = p.pos;
-  bool neg = false;
-  bool is_float = false;
-
-  if (p.HasMore() && *p.pos == '-') { neg = true; p.pos++; }
-
-  if (!p.HasMore() || *p.pos < '0' || *p.pos > '9') {
-    p.SetError("invalid number");
-    p.pos = num_start;
-    return false;
-  }
-
-  const char* digits_start = p.pos;
-  if (*p.pos == '0') {
-    p.pos++;
-    if (p.HasMore() && *p.pos >= '0' && *p.pos <= '9') {
-      p.SetError("leading zeros not allowed");
-      p.pos = num_start;
-      return false;
-    }
-  } else {
-    while (p.HasMore() && *p.pos >= '0' && *p.pos <= '9') p.pos++;
-  }
-  const char* digits_end = p.pos;
-
-  if (p.HasMore() && *p.pos == '.') {
-    is_float = true;
-    p.pos++;
-    if (!p.HasMore() || *p.pos < '0' || *p.pos > '9') {
-      p.SetError("expected digit after decimal point");
-      p.pos = num_start;
-      return false;
-    }
-    while (p.HasMore() && *p.pos >= '0' && *p.pos <= '9') p.pos++;
-  }
-
-  if (p.HasMore() && (*p.pos == 'e' || *p.pos == 'E')) {
-    is_float = true;
-    p.pos++;
-    if (p.HasMore() && (*p.pos == '+' || *p.pos == '-')) p.pos++;
-    if (!p.HasMore() || *p.pos < '0' || *p.pos > '9') {
-      p.SetError("expected digit in exponent");
-      p.pos = num_start;
-      return false;
-    }
-    while (p.HasMore() && *p.pos >= '0' && *p.pos <= '9') p.pos++;
-  }
-
-  if (!is_float) {
-    size_t digit_count = static_cast<size_t>(digits_end - digits_start);
-    if (digit_count <= 18) {
-      uint64_t acc = 0;
-      for (const char* d = digits_start; d < digits_end; d++) {
-        acc = acc * 10 + static_cast<uint64_t>(*d - '0');
-      }
-      int_out = neg ? -static_cast<int64_t>(acc) : static_cast<int64_t>(acc);
-      kind = ParsedNumKind::kSigned;
-      return true;
-    }
-    if (digit_count == 19) {
-      uint64_t acc = 0;
-      for (const char* d = digits_start; d < digits_end; d++) {
-        acc = acc * 10 + static_cast<uint64_t>(*d - '0');
-      }
-      if (!neg) {
-        if (acc <= static_cast<uint64_t>(INT64_MAX)) {
-          int_out = static_cast<int64_t>(acc);
-          kind = ParsedNumKind::kSigned;
-        } else {
-          uint_out = acc;
-          kind = ParsedNumKind::kUnsigned;
-        }
-        return true;
-      }
-      if (acc <= static_cast<uint64_t>(INT64_MAX) + 1ULL) {
-        int_out = (acc == static_cast<uint64_t>(INT64_MAX) + 1ULL)
-                      ? INT64_MIN
-                      : -static_cast<int64_t>(acc);
-        kind = ParsedNumKind::kSigned;
-        return true;
-      }
-    }
-    if (digit_count == 20 && !neg) {
-      uint64_t acc = 0;
-      for (size_t i = 0; i < 19; i++) {
-        acc = acc * 10 + static_cast<uint64_t>(digits_start[i] - '0');
-      }
-      uint64_t last = static_cast<uint64_t>(digits_start[19] - '0');
-      constexpr uint64_t kMaxDiv10 = UINT64_MAX / 10;
-      constexpr uint64_t kMaxMod10 = UINT64_MAX % 10;
-      if (acc < kMaxDiv10 || (acc == kMaxDiv10 && last <= kMaxMod10)) {
-        uint_out = acc * 10 + last;
-        kind = ParsedNumKind::kUnsigned;
-        return true;
-      }
-    }
-  }
-
-  if (!ParseDoubleFast(num_start, p.pos, dbl_out)) {
-    p.SetError("invalid number");
-    return false;
-  }
-  kind = ParsedNumKind::kDouble;
-  return true;
+static bool ParseNumberRaw(Parser& p, json_number::Number& number) {
+  const char* error = json_number::Parse<json_number::Syntax::kDocument, ParseDoubleFast<double>>(p.pos, p.end, number);
+  if (error) p.SetError(error);
+  return !error;
 }
 
 static JsonValue* ParseNumber(Parser& p) {
-  ParsedNumKind kind = ParsedNumKind::kDouble;
-  int64_t iv = 0;
-  uint64_t uv = 0;
-  double dv = 0.0;
-  if (!ParseNumberRaw(p, kind, iv, uv, dv)) return nullptr;
-  if (kind == ParsedNumKind::kSigned) return JsonValue::CreateInteger(iv);
-  if (kind == ParsedNumKind::kUnsigned) return JsonValue::CreateUnsigned(uv);
-  return JsonValue::CreateNumber(dv);
+  json_number::Number number;
+  if (!ParseNumberRaw(p, number)) return nullptr;
+  if (number.kind == json_number::Kind::kSigned) return JsonValue::CreateInteger(number.integer);
+  if (number.kind == json_number::Kind::kUnsigned) return JsonValue::CreateUnsigned(number.unsigned_integer);
+  return JsonValue::CreateNumber(number.floating);
 }
 
 static JsonValue* ParseArray(Parser& p) {
@@ -502,24 +396,21 @@ static JsonValue* ParseArray(Parser& p) {
     char c = p.HasMore() ? p.Peek() : '\0';
     if ((c == '-' || (c >= '0' && c <= '9')) &&
         (arr->ArrayLen() == 0 || arr->IsTypedArray())) {
-      ParsedNumKind kind = ParsedNumKind::kDouble;
-      int64_t iv = 0;
-      uint64_t uv = 0;
-      double dv = 0.0;
-      if (!ParseNumberRaw(p, kind, iv, uv, dv)) {
+      json_number::Number number;
+      if (!ParseNumberRaw(p, number)) {
         JsonValue::Destroy(arr);
         p.depth--;
         return nullptr;
       }
       bool ok = false;
-      if (kind == ParsedNumKind::kSigned) {
-        ok = arr->ArrayAppendInt(iv);
-      } else if (kind == ParsedNumKind::kUnsigned) {
-        auto* elem = JsonValue::CreateUnsigned(uv);
+      if (number.kind == json_number::Kind::kSigned) {
+        ok = arr->ArrayAppendInt(number.integer);
+      } else if (number.kind == json_number::Kind::kUnsigned) {
+        auto* elem = JsonValue::CreateUnsigned(number.unsigned_integer);
         ok = elem && arr->ArrayAppend(elem);
         if (!ok) JsonValue::Destroy(elem);
       } else {
-        ok = arr->ArrayAppendDouble(dv);
+        ok = arr->ArrayAppendDouble(number.floating);
       }
       if (!ok) {
         JsonValue::Destroy(arr);

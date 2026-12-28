@@ -386,6 +386,33 @@ TEST(JsonParseTest, MaxDepthAllowedAndRejected) {
   EXPECT_NE(bad2.error, nullptr);
 }
 
+TEST(JsonParseTest, NumberErrorsKeepTheirOffsetsInScalarsAndArrays) {
+  struct Invalid {
+    const char* number;
+    const char* error;
+    size_t offset;
+  };
+  const Invalid cases[] = {
+      {"-", "invalid number", 0},
+      {"-01", "leading zeros not allowed", 0},
+      {"12.", "expected digit after decimal point", 0},
+      {"1.2e+", "expected digit in exponent", 0},
+      {"1e9999", "invalid number", 6},
+  };
+  for (const auto& test : cases) {
+    // Syntax errors point to the start, conversion errors to the end.
+    for (const std::string prefix : {" ", "[0,", "[null,"}) {
+      const auto input = prefix + test.number + (prefix.front() == '[' ? "]" : "");
+      SCOPED_TRACE(input);
+      auto result = JsonParse(input);
+      EXPECT_EQ(result.value, nullptr);
+      EXPECT_STREQ(result.error, test.error);
+      EXPECT_EQ(result.error_offset, prefix.size() + test.offset);
+      JsonValue::Destroy(result.value);
+    }
+  }
+}
+
 TEST(JsonParseTest, FloatOverflowRejected) {
   auto r = JsonParse("1e9999");
   EXPECT_EQ(r.value, nullptr);
