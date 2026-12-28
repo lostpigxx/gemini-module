@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Bloom sketch reads
+
+- Share read-only key checks and INFO reply framing across CMS, Top-K and T-Digest. Return one
+  integer per binary item in argument order for CMS.QUERY, TOPK.QUERY and TOPK.COUNT.
+
 ### Search aggregate shard replies (Phase 105)
 
 - Decode raw rows and partial groups in place for distributed `FT.AGGREGATE` and `FT.PROFILE`.

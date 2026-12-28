@@ -1623,6 +1623,58 @@ test_assert "SCANDUMP uses layer-index cursor protocol" {
 
 puts "\n=== Command flags (IMPL-09, TEST-08) ==="
 
+test_assert "Sketch reads preserve typed replies, binary item order and error priority" {
+  global port
+  set fd [redis_connect localhost $port]
+  set failed [catch {
+    r DEL sr_cms sr_top sr_td sr_absent
+    r CMS.INITBYDIM sr_cms 1024 5
+    r TOPK.RESERVE sr_top 8 1024 5 0.9
+    r TDIGEST.CREATE sr_td
+    set item "a\x00b"
+    r CMS.INCRBY sr_cms $item 9 a 3
+    r TOPK.INCRBY sr_top $item 7 a 2
+    foreach protocol {2 3} {
+      if {$protocol == 3} { raw_command_reply $fd HELLO 3 }
+      foreach {cmd key wrong counts} {
+        CMS.QUERY  sr_cms sr_top {9 0 3 9}
+        TOPK.QUERY sr_top sr_cms {1 0 1 1}
+        TOPK.COUNT sr_top sr_cms {7 0 2 7}
+      } {
+        set expected {}
+        foreach n $counts { lappend expected [list : $n] }
+        set reply [raw_command_reply $fd $cmd $key $item missing a $item]
+        if {$reply ne [list * $expected]} { error "RESP$protocol $cmd batch: $reply" }
+        set reply [raw_command_reply $fd $cmd $key $item]
+        if {$reply ne [list * [lrange $expected 0 0]]} { error "RESP$protocol $cmd single: $reply" }
+        lassign [raw_command_reply $fd $cmd $wrong] tag message
+        if {$tag ne "-" || ![string match "ERR wrong number*" $message]} { error "$cmd arity: $message" }
+        lassign [raw_command_reply $fd $cmd $wrong x] tag message
+        if {$tag ne "-" || ![string match "WRONGTYPE*" $message]} { error "$cmd type: $message" }
+      }
+      foreach {cmd args} {
+        CMS.QUERY {x} TOPK.QUERY {x} TOPK.COUNT {x} TOPK.LIST {WITHCOUNT}
+        CMS.INFO {} TOPK.INFO {} TDIGEST.INFO {} TDIGEST.QUANTILE {bad}
+      } {
+        set reply [raw_command_reply $fd $cmd sr_absent {*}$args]
+        if {$reply ne [list - "ERR key does not exist"]} { error "$cmd missing: $reply" }
+      }
+      set reply [raw_command_reply $fd TOPK.LIST sr_absent BAD]
+      if {$reply ne [list - "ERR unrecognized option"]} { error "TOPK.LIST option: $reply" }
+      foreach {key command fields} {sr_cms CMS.INFO 3 sr_top TOPK.INFO 4 sr_td TDIGEST.INFO 9} {
+        lassign [raw_command_reply $fd $command $key] tag values
+        if {$tag ne [expr {$protocol == 3 ? "%" : "*"}] || [llength $values] != 2*$fields} {
+          error "RESP$protocol $command field count or type changed: $tag $values"
+        }
+      }
+    }
+    if {[r EXISTS sr_absent]} { error "read created a sketch" }
+  } message options]
+  close $fd
+  r DEL sr_cms sr_top sr_td sr_absent
+  if {$failed} { return -options $options $message }
+}
+
 test_assert "Sketch MERGE commands declare destination and counted source keys consistently" {
   foreach {command option args} {
     CMS.MERGE     WEIGHTS  {WEIGHTS 1 2 3}

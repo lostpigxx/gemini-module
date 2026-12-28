@@ -4,6 +4,7 @@
 #include "cms_sketch.h"
 #include "bloom_filter.h"
 #include "sketch_install.h"
+#include "sketch_read.h"
 #include "sketch_merge.h"
 
 #include <algorithm>
@@ -138,26 +139,7 @@ static int CmdIncrby(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) 
 
 // --- CMS.QUERY ---
 static int CmdQuery(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  if (argc < 3) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  auto* key = static_cast<ValkeyModuleKey*>(
-    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ));
-
-  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
-  }
-  auto* sketch = GetSketch(key);
-  if (!sketch) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-
-  int count = argc - 2;
-  ValkeyModule_ReplyWithArray(ctx, count);
-  for (int i = 0; i < count; i++) {
-    size_t len;
-    const char* item = ValkeyModule_StringPtrLen(argv[2 + i], &len);
-    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(sketch->Query(AsBytes(item, len))));
-  }
-  return VALKEYMODULE_OK;
+  return gemini_bloom::ReplySketchItems<&CmsSketch::Query>(ctx, argv, argc, GetSketch);
 }
 
 // --- CMS.MERGE ---
@@ -226,29 +208,16 @@ static int CmdMerge(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 // --- CMS.INFO ---
 static int CmdInfo(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc != 2) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  auto* key = static_cast<ValkeyModuleKey*>(
-    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ));
-
-  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
-  }
-  auto* sketch = GetSketch(key);
-  if (!sketch) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-
-  if (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_RESP3) {
-    ValkeyModule_ReplyWithMap(ctx, 3);
-  } else {
-    ValkeyModule_ReplyWithArray(ctx, 6);
-  }
-  ValkeyModule_ReplyWithSimpleString(ctx, "width");
-  ValkeyModule_ReplyWithLongLong(ctx, sketch->Width());
-  ValkeyModule_ReplyWithSimpleString(ctx, "depth");
-  ValkeyModule_ReplyWithLongLong(ctx, sketch->Depth());
-  ValkeyModule_ReplyWithSimpleString(ctx, "count");
-  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(sketch->TotalCount()));
-  return VALKEYMODULE_OK;
+  return gemini_bloom::WithReadSketch(ctx, argv[1], GetSketch, [ctx](const CmsSketch* sketch) {
+    gemini_bloom::ReplySketchInfoHeader(ctx, 3);
+    ValkeyModule_ReplyWithSimpleString(ctx, "width");
+    ValkeyModule_ReplyWithLongLong(ctx, sketch->Width());
+    ValkeyModule_ReplyWithSimpleString(ctx, "depth");
+    ValkeyModule_ReplyWithLongLong(ctx, sketch->Depth());
+    ValkeyModule_ReplyWithSimpleString(ctx, "count");
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(sketch->TotalCount()));
+    return VALKEYMODULE_OK;
+  });
 }
 
 // --- CMS.LOADCHUNK (private, AOF-only) ---
