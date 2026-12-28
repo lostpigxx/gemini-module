@@ -2,6 +2,7 @@
 #include "tdigest_rdb.h"
 #include "tdigest_sketch.h"
 #include "sketch_install.h"
+#include "sketch_read.h"
 #include "sketch_merge.h"
 #include "bloom_mem_guard.h"
 
@@ -105,20 +106,6 @@ static bool PrepareReadView(ValkeyModuleCtx* ctx, TdigestSketch*& sketch, std::o
   return true;
 }
 
-// AutoMemory keeps the borrowed sketch alive until the command returns.
-// Check arity first, then the key, then the query arguments.
-template <class Reply>
-static int WithReadSketch(ValkeyModuleCtx* ctx, ValkeyModuleString* name, Reply reply) {
-  ValkeyModule_AutoMemory(ctx);
-  auto* key = ValkeyModule_OpenKey(ctx, name, VALKEYMODULE_READ);
-  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
-  }
-  auto* sketch = GetSketch(key);
-  if (!sketch) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-  return reply(sketch);
-}
-
 static const char* ParseQuantile(ValkeyModuleString* arg, double& value) {
   if (ValkeyModule_StringToDouble(arg, &value) != VALKEYMODULE_OK) return "ERR invalid quantile";
   if (!(value >= 0 && value <= 1)) return "ERR T-Digest: quantile should be in [0,1]";
@@ -148,7 +135,7 @@ static void ReplyQueryValue(ValkeyModuleCtx* ctx, int64_t rank) {
 template <class Input, const char* (*Parse)(ValkeyModuleString*, Input&), auto Query>
 static int CmdQuery(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc < 3) return ValkeyModule_WrongArity(ctx);
-  return WithReadSketch(ctx, argv[1], [=](TdigestSketch* sketch) {
+  return gemini_bloom::WithReadSketch(ctx, argv[1], GetSketch, [=](TdigestSketch* sketch) {
     const size_t count = static_cast<size_t>(argc - 2);
     SmallBuf<Input> values;
     if (!values.Init(count)) return ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
@@ -171,7 +158,7 @@ static int CmdQuery(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 // --- TDIGEST.TRIMMED_MEAN ---
 static int CmdTrimmedMean(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc != 4) return ValkeyModule_WrongArity(ctx);
-  return WithReadSketch(ctx, argv[1], [=](TdigestSketch* sketch) {
+  return gemini_bloom::WithReadSketch(ctx, argv[1], GetSketch, [=](TdigestSketch* sketch) {
     double lowQ, highQ;
     if (ValkeyModule_StringToDouble(argv[2], &lowQ) != VALKEYMODULE_OK) {
       return ValkeyModule_ReplyWithError(ctx, "ERR invalid low cut quantile");
@@ -193,7 +180,7 @@ static int CmdTrimmedMean(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int a
 template <auto Bound>
 static int CmdBound(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc != 2) return ValkeyModule_WrongArity(ctx);
-  return WithReadSketch(ctx, argv[1], [ctx](const TdigestSketch* sketch) {
+  return gemini_bloom::WithReadSketch(ctx, argv[1], GetSketch, [ctx](const TdigestSketch* sketch) {
     return ValkeyModule_ReplyWithDouble(ctx, (sketch->*Bound)());
   });
 }
@@ -322,40 +309,28 @@ static int CmdMerge(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 // --- TDIGEST.INFO ---
 static int CmdInfo(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc != 2) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  auto* key = static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ));
-
-  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
-  }
-  auto* sketch = GetSketch(key);
-  if (!sketch) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-
-  if (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_RESP3) {
-    ValkeyModule_ReplyWithMap(ctx, 9);
-  } else {
-    ValkeyModule_ReplyWithArray(ctx, 18);
-  }
-  ValkeyModule_ReplyWithSimpleString(ctx, "Compression");
-  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(sketch->Compression()));
-  ValkeyModule_ReplyWithSimpleString(ctx, "Capacity");
-  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(sketch->CentroidCapacity()));
-  ValkeyModule_ReplyWithSimpleString(ctx, "Merged nodes");
-  ValkeyModule_ReplyWithLongLong(ctx, sketch->NumCentroids());
-  ValkeyModule_ReplyWithSimpleString(ctx, "Unmerged nodes");
-  ValkeyModule_ReplyWithLongLong(ctx, sketch->NumBuffered());
-  ValkeyModule_ReplyWithSimpleString(ctx, "Merged weight");
-  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(sketch->MergedWeight()));
-  ValkeyModule_ReplyWithSimpleString(ctx, "Unmerged weight");
-  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(sketch->UnmergedWeight()));
-  ValkeyModule_ReplyWithSimpleString(ctx, "Observations");
-  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(sketch->TotalWeight()));
-  ValkeyModule_ReplyWithSimpleString(ctx, "Total compressions");
-  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(sketch->NumCompressions()));
-  ValkeyModule_ReplyWithSimpleString(ctx, "Memory usage");
-  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(TdigestMemUsage(sketch)));
-  return VALKEYMODULE_OK;
+  return gemini_bloom::WithReadSketch(ctx, argv[1], GetSketch, [ctx](const TdigestSketch* sketch) {
+    gemini_bloom::ReplySketchInfoHeader(ctx, 9);
+    ValkeyModule_ReplyWithSimpleString(ctx, "Compression");
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(sketch->Compression()));
+    ValkeyModule_ReplyWithSimpleString(ctx, "Capacity");
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(sketch->CentroidCapacity()));
+    ValkeyModule_ReplyWithSimpleString(ctx, "Merged nodes");
+    ValkeyModule_ReplyWithLongLong(ctx, sketch->NumCentroids());
+    ValkeyModule_ReplyWithSimpleString(ctx, "Unmerged nodes");
+    ValkeyModule_ReplyWithLongLong(ctx, sketch->NumBuffered());
+    ValkeyModule_ReplyWithSimpleString(ctx, "Merged weight");
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(sketch->MergedWeight()));
+    ValkeyModule_ReplyWithSimpleString(ctx, "Unmerged weight");
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(sketch->UnmergedWeight()));
+    ValkeyModule_ReplyWithSimpleString(ctx, "Observations");
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(sketch->TotalWeight()));
+    ValkeyModule_ReplyWithSimpleString(ctx, "Total compressions");
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(sketch->NumCompressions()));
+    ValkeyModule_ReplyWithSimpleString(ctx, "Memory usage");
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(TdigestMemUsage(sketch)));
+    return VALKEYMODULE_OK;
+  });
 }
 
 // --- TDIGEST.LOADCHUNK (private, AOF-only) ---

@@ -5,6 +5,7 @@
 #include "bloom_filter.h"
 #include "gemini_alloc.h"
 #include "sketch_install.h"
+#include "sketch_read.h"
 
 #include <climits>
 #include <cmath>
@@ -178,56 +179,17 @@ static int CmdIncrby(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) 
 
 // --- TOPK.QUERY ---
 static int CmdQuery(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  if (argc < 3) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  auto* key = static_cast<ValkeyModuleKey*>(
-    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ));
-
-  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
-  }
-  auto* sketch = GetSketch(key);
-  if (!sketch) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-
-  int count = argc - 2;
-  ValkeyModule_ReplyWithArray(ctx, count);
-  for (int i = 0; i < count; i++) {
-    size_t len;
-    const char* item = ValkeyModule_StringPtrLen(argv[2 + i], &len);
-    ValkeyModule_ReplyWithLongLong(ctx, sketch->Query(AsBytes(item, len)) ? 1 : 0);
-  }
-  return VALKEYMODULE_OK;
+  return gemini_bloom::ReplySketchItems<&TopkSketch::Query>(ctx, argv, argc, GetSketch);
 }
 
 // --- TOPK.COUNT ---
 static int CmdCount(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  if (argc < 3) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  auto* key = static_cast<ValkeyModuleKey*>(
-    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ));
-
-  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
-  }
-  auto* sketch = GetSketch(key);
-  if (!sketch) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-
-  int count = argc - 2;
-  ValkeyModule_ReplyWithArray(ctx, count);
-  for (int i = 0; i < count; i++) {
-    size_t len;
-    const char* item = ValkeyModule_StringPtrLen(argv[2 + i], &len);
-    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(sketch->Count(AsBytes(item, len))));
-  }
-  return VALKEYMODULE_OK;
+  return gemini_bloom::ReplySketchItems<&TopkSketch::Count>(ctx, argv, argc, GetSketch);
 }
 
 // --- TOPK.LIST ---
 static int CmdList(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc != 2 && argc != 3) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
 
   bool withCount = false;
   if (argc == 3) {
@@ -239,53 +201,33 @@ static int CmdList(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     withCount = true;
   }
 
-  auto* key = static_cast<ValkeyModuleKey*>(
-    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ));
-
-  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
-  }
-  auto* sketch = GetSketch(key);
-  if (!sketch) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-
-  uint32_t n = sketch->NumActive();
-  const auto* entries = sketch->GetEntries();
-  ValkeyModule_ReplyWithArray(ctx, withCount ? static_cast<long>(n) * 2 : static_cast<long>(n));
-  for (uint32_t i = 0; i < n; i++) {
-    ValkeyModule_ReplyWithStringBuffer(ctx, entries[i].name, entries[i].nameLen);
-    if (withCount) ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(entries[i].count));
-  }
-  return VALKEYMODULE_OK;
+  return gemini_bloom::WithReadSketch(ctx, argv[1], GetSketch, [ctx, withCount](const TopkSketch* sketch) {
+    uint32_t n = sketch->NumActive();
+    const auto* entries = sketch->GetEntries();
+    ValkeyModule_ReplyWithArray(ctx, withCount ? static_cast<long>(n) * 2 : static_cast<long>(n));
+    for (uint32_t i = 0; i < n; i++) {
+      ValkeyModule_ReplyWithStringBuffer(ctx, entries[i].name, entries[i].nameLen);
+      if (withCount) ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(entries[i].count));
+    }
+    return VALKEYMODULE_OK;
+  });
 }
 
 // --- TOPK.INFO ---
 static int CmdInfo(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc != 2) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  auto* key = static_cast<ValkeyModuleKey*>(
-    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ));
-
-  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
-  }
-  auto* sketch = GetSketch(key);
-  if (!sketch) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-
-  if (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_RESP3) {
-    ValkeyModule_ReplyWithMap(ctx, 4);
-  } else {
-    ValkeyModule_ReplyWithArray(ctx, 8);
-  }
-  ValkeyModule_ReplyWithSimpleString(ctx, "k");
-  ValkeyModule_ReplyWithLongLong(ctx, sketch->K());
-  ValkeyModule_ReplyWithSimpleString(ctx, "width");
-  ValkeyModule_ReplyWithLongLong(ctx, sketch->Width());
-  ValkeyModule_ReplyWithSimpleString(ctx, "depth");
-  ValkeyModule_ReplyWithLongLong(ctx, sketch->Depth());
-  ValkeyModule_ReplyWithSimpleString(ctx, "decay");
-  ValkeyModule_ReplyWithDouble(ctx, sketch->Decay());
-  return VALKEYMODULE_OK;
+  return gemini_bloom::WithReadSketch(ctx, argv[1], GetSketch, [ctx](const TopkSketch* sketch) {
+    gemini_bloom::ReplySketchInfoHeader(ctx, 4);
+    ValkeyModule_ReplyWithSimpleString(ctx, "k");
+    ValkeyModule_ReplyWithLongLong(ctx, sketch->K());
+    ValkeyModule_ReplyWithSimpleString(ctx, "width");
+    ValkeyModule_ReplyWithLongLong(ctx, sketch->Width());
+    ValkeyModule_ReplyWithSimpleString(ctx, "depth");
+    ValkeyModule_ReplyWithLongLong(ctx, sketch->Depth());
+    ValkeyModule_ReplyWithSimpleString(ctx, "decay");
+    ValkeyModule_ReplyWithDouble(ctx, sketch->Decay());
+    return VALKEYMODULE_OK;
+  });
 }
 
 // --- TOPK.LOADCHUNK (private, AOF-only) ---
