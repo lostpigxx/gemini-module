@@ -1078,8 +1078,17 @@ TEST(ClusterCodecTest, AggregateReplyOptionalNumbersAndReducerLimits) {
   EXPECT_FALSE(decode());
   EXPECT_EQ(out.partial_groups.size(), 1u);
   reducers.resize(1);
-  reducers.front().func = static_cast<ReduceFunc>(255);
-  EXPECT_FALSE(decode());
+  reducers.front().func = ReduceFunc::kCount;
+  reducers.front().count = 0;
+  std::string wire;
+  EncodeAggMapResponse(in, wire);
+  ASSERT_TRUE(DecodeAggMapResponse(wire, out));
+  // The final three bytes are the reducer tag, the zero count and the slot-moved flag.
+  ASSERT_GE(wire.size(), 3u);
+  ASSERT_EQ(wire[wire.size() - 3], static_cast<char>(ReduceFunc::kCount));
+  wire[wire.size() - 3] = '\xff';
+  EXPECT_FALSE(DecodeAggMapResponse(wire, out));
+  EXPECT_EQ(out.partial_groups.size(), 1u);
 }
 
 TEST(ClusterCodecTest, AggregateReplySketchWireBoundaries) {
