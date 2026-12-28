@@ -1175,3 +1175,39 @@ TEST(RateLimitEngineTest, HighLeaseConcurrencyRejectAndPartialExpiryFastPath) {
   EXPECT_FALSE(acq.allowed);
   EXPECT_EQ(acq.retry_after_ms, 500);  // Need 1 more slot -> ready at 12000 (500 ms away)
 }
+
+TEST(RateLimitEngineTest, IdleSlidingWindowRejectedWithCostOverLimitReportsZeroResetAfter) {
+  QuotaLimiter lim;
+  RuleConfig sw;
+  sw.name = "sw";
+  sw.type = RuleType::kSlidingWindow;
+  sw.limit = 10;
+  sw.period_ms = 60000;
+  ASSERT_EQ(lim.SetRule(sw), RlErr::kOk);
+
+  LimiterLimits limits;
+  AcquireResult acq;
+
+  // Idle sliding window rejected with cost > limit must match cost=0 inspection (reset_after_ms == 0).
+  ASSERT_EQ(lim.Acquire({{"sw", 11}}, "", 0, 15000, false, limits, &acq), RlErr::kOk);
+  EXPECT_FALSE(acq.allowed);
+  EXPECT_EQ(acq.blocking_rule, "sw");
+  EXPECT_EQ(acq.rules[0].remaining, 10);
+  EXPECT_EQ(acq.rules[0].reset_after_ms, 0);
+  EXPECT_EQ(acq.reset_after_ms, 0);
+
+  // Same for dry_run (RL.PEEK).
+  ASSERT_EQ(lim.Acquire({{"sw", 11}}, "", 0, 15000, true, limits, &acq), RlErr::kOk);
+  EXPECT_FALSE(acq.allowed);
+  EXPECT_EQ(acq.rules[0].reset_after_ms, 0);
+  EXPECT_EQ(acq.reset_after_ms, 0);
+
+  // Once non-empty, rejection reports period_ms - elapsed (60000 - 15000 = 45000).
+  ASSERT_EQ(lim.Acquire({{"sw", 3}}, "", 0, 15000, false, limits, &acq), RlErr::kOk);
+  ASSERT_TRUE(acq.allowed);
+  ASSERT_EQ(lim.Acquire({{"sw", 8}}, "", 0, 15000, false, limits, &acq), RlErr::kOk);
+  EXPECT_FALSE(acq.allowed);
+  EXPECT_EQ(acq.rules[0].remaining, 7);
+  EXPECT_EQ(acq.rules[0].reset_after_ms, 45000);
+  EXPECT_EQ(acq.reset_after_ms, 45000);
+}

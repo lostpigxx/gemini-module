@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <new>
 #include <string>
@@ -68,14 +69,16 @@ class CompactRmString {
   void assign(std::string_view sv) { assign(sv.data(), sv.size()); }
   void assign(const char* p, size_t n) {
     if (n <= kSsoMax) {
+      uint8_t tmp[kSsoMax];
+      if (n > 0) std::memcpy(tmp, p, n);
       ResetHeap();
-      if (n > 0) std::memcpy(raw_, p, n);
+      if (n > 0) std::memcpy(raw_, tmp, n);
       raw_[15] = static_cast<uint8_t>(n);
       return;
     }
     if (n > std::numeric_limits<uint32_t>::max()) std::abort();
     if (IsHeap() && HeapLen() == n) {
-      std::memcpy(HeapPtr(), p, n);
+      if (HeapPtr() != p) std::memmove(HeapPtr(), p, n);
       return;
     }
     char* buf = static_cast<char*>(RMAlloc(n));
@@ -136,6 +139,7 @@ class CompactRmString {
 
   alignas(char*) uint8_t raw_[16];
 };
+static_assert(sizeof(char*) == 8, "CompactRmString requires 64-bit pointers");
 static_assert(sizeof(CompactRmString) == 16, "CompactRmString must stay 16 bytes");
 
 struct SlotRef {

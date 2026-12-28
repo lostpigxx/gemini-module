@@ -1926,5 +1926,40 @@ TEST(QueueEngineTest, InlineWorkerIdAvoidsJobExtraOnDequeueAndCompactStringIsExa
   EXPECT_EQ(q.FreeSlotRetainedHeapBytes(), 0u);
 }
 
+TEST(QueueEngineTest, CompactRmStringSelfAliasingAndSubstrings) {
+  // 1) SSO self-assign and SSO -> SSO substring
+  CompactRmString sso("hello_world");
+  sso.assign(sso.View());
+  EXPECT_EQ(sso.View(), "hello_world");
+  sso.assign(sso.View().substr(2, 5));
+  EXPECT_EQ(sso.View(), "llo_w");
+  sso.assign(sso.View().substr(0, 0));
+  EXPECT_TRUE(sso.empty());
+
+  // 2) Heap self-assign (same length)
+  const std::string long_val = "0123456789abcdef_heap_payload_xyz";
+  CompactRmString heap(long_val);
+  EXPECT_GT(heap.HeapBytes(), 0u);
+  heap.assign(heap.View());
+  EXPECT_EQ(heap.View(), long_val);
+
+  // 3) Heap -> shorter heap substring
+  heap.assign(heap.View().substr(4, 20));
+  EXPECT_EQ(heap.View(), long_val.substr(4, 20));
+  EXPECT_GT(heap.HeapBytes(), 0u);
+
+  // 4) Heap -> SSO substring (must read slice before freeing heap buffer)
+  heap.assign(heap.View().substr(2, 7));
+  EXPECT_EQ(heap.View(), long_val.substr(6, 7));
+  EXPECT_EQ(heap.HeapBytes(), 0u);
+
+  // 5) Heap -> empty substring
+  heap.assign(long_val);
+  EXPECT_GT(heap.HeapBytes(), 0u);
+  heap.assign(heap.View().substr(5, 0));
+  EXPECT_TRUE(heap.empty());
+  EXPECT_EQ(heap.HeapBytes(), 0u);
+}
+
 }  // namespace
 }  // namespace gemini_queue

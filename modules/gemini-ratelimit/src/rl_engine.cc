@@ -745,7 +745,7 @@ static RlErr EvaluateSlidingWindow(const Rule& rule, int64_t cost, int64_t now_m
     } else {
       eval_out->retry_after_ms = std::max<int64_t>(1, cfg.period_ms - elapsed);
     }
-    eval_out->reset_after_ms = cfg.period_ms - elapsed;
+    eval_out->reset_after_ms = (curr_cnt > 0 || prev_cnt > 0) ? (cfg.period_ms - elapsed) : 0;
   }
   return RlErr::kOk;
 }
