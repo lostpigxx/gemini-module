@@ -592,3 +592,109 @@ TEST(GraphStoreTest, EdgeRecordLazyPropsLifecycleAndSize) {
   ASSERT_EQ(g.SetEdge(e_empty, clr, &mod), GraphErr::kOk);
   EXPECT_FALSE(mod);
 }
+
+TEST(GraphAlgoTest, PprWarmCacheShortHorizonGateAndParity) {
+  // Exact boundary of the cached Pull-CSR gate (kDirectDenseMaxNodes = 16384, min iters = 4).
+  EXPECT_TRUE(ShouldUseCachedPullPpr(16384, 1));
+  EXPECT_TRUE(ShouldUseCachedPullPpr(16384, 3));
+  EXPECT_TRUE(ShouldUseCachedPullPpr(16384, 4));
+  EXPECT_FALSE(ShouldUseCachedPullPpr(16385, 1));
+  EXPECT_FALSE(ShouldUseCachedPullPpr(16385, 2));
+  EXPECT_FALSE(ShouldUseCachedPullPpr(16385, 3));
+  EXPECT_TRUE(ShouldUseCachedPullPpr(16385, 4));
+
+  auto verify_short_horizon = [](int num_nodes, bool weighted) {
+    Graph g;
+    for (int i = 0; i < num_nodes; ++i) {
+      ASSERT_EQ(g.SetNode("v" + std::to_string(i), {}), GraphErr::kOk);
+    }
+    const int active_span = num_nodes - 2;  // Reserve last two nodes: optional super-hub + isolated node.
+    const int dangling_node = active_span - 1;
+    EdgeAddOptions o;
+    for (int i = 0; i < active_span; ++i) {
+      if (i == dangling_node) continue;  // Reachable dangling node.
+      for (int step = 1; step <= 4; ++step) {
+        int dst = (i * 7 + step * 13) % active_span;
+        o.weight = weighted ? (0.5 + static_cast<double>((i + step) % 5) * 0.35) : 1.0;
+        ASSERT_EQ(g.AddEdge("v" + std::to_string(i), "v" + std::to_string(dst), "REL", o), GraphErr::kOk);
+      }
+    }
+
+    const bool large_graph = num_nodes > 16384;
+    const int hub_node = num_nodes - 2;
+    if (large_graph) {
+      o.weight = weighted ? 1.5 : 1.0;
+      const int hub_fanout = num_nodes / 4 + 100;
+      for (int dst = 0; dst < hub_fanout; ++dst) {
+        ASSERT_EQ(g.AddEdge("v" + std::to_string(hub_node), "v" + std::to_string(dst), "REL", o), GraphErr::kOk);
+      }
+    }
+
+    auto make_query = [&](uint32_t iters) {
+      PprQuery q;
+      q.seeds = {{g.FindNodeId("v0"), 0.75}, {g.FindNodeId("v3"), 0.25}};
+      q.dir = Direction::kOut;
+      q.alpha = 0.85;
+      q.iterations = iters;
+      q.top_k = 25;
+      q.exclude_seeds = (iters == 2);
+      return q;
+    };
+
+    const uint32_t max_iters = large_graph ? 4u : 3u;
+    std::vector<std::vector<PprResultItem>> baselines;
+    for (uint32_t iters = 1; iters <= max_iters; ++iters) {
+      baselines.push_back(ComputePPR(g, make_query(iters)));
+      ASSERT_FALSE(baselines.back().empty());
+      EXPECT_EQ(g.GetPprCache(), nullptr);
+    }
+
+    // Warm ppr_cache_ via a deep PPR query.
+    PprQuery warm_q = make_query(15);
+    warm_q.exclude_seeds = false;
+    ASSERT_FALSE(ComputePPR(g, warm_q).empty());
+    const PprPullCsr* warm_cache = g.GetPprCache();
+    ASSERT_NE(warm_cache, nullptr);
+
+    // Small graphs (n <= 16384) enter RunCachedPullPpr; large graphs (n > 16384) stay in
+    // PprWalk Sparse Push for iterations 1..3 and enter RunCachedPullPpr at iterations == 4.
+    for (uint32_t iters = 1; iters <= max_iters; ++iters) {
+      auto actual = ComputePPR(g, make_query(iters));
+      EXPECT_EQ(g.GetPprCache(), warm_cache);
+      const auto& expected = baselines[iters - 1];
+      ASSERT_EQ(actual.size(), expected.size());
+      for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(actual[i].node_id, expected[i].node_id);
+        EXPECT_NEAR(actual[i].score, expected[i].score, 1e-13);
+      }
+    }
+
+    if (large_graph) {
+      // A super-hub seed with iterations == 3 starts in Sparse Push, promotes to dense after
+      // step 0, and reuses the existing warm_cache instead of rebuilding it.
+      PprQuery hub_q;
+      hub_q.seeds = {{g.FindNodeId("v" + std::to_string(hub_node)), 1.0}};
+      hub_q.dir = Direction::kOut;
+      hub_q.alpha = 0.85;
+      hub_q.iterations = 3;
+      hub_q.top_k = 25;
+      auto warm_hub = ComputePPR(g, hub_q);
+      ASSERT_FALSE(warm_hub.empty());
+      EXPECT_EQ(g.GetPprCache(), warm_cache);
+
+      g.InvalidatePprCache();
+      ASSERT_EQ(g.GetPprCache(), nullptr);
+      auto cold_hub = ComputePPR(g, hub_q);
+      ASSERT_EQ(warm_hub.size(), cold_hub.size());
+      for (size_t i = 0; i < cold_hub.size(); ++i) {
+        EXPECT_EQ(warm_hub[i].node_id, cold_hub[i].node_id);
+        EXPECT_NEAR(warm_hub[i].score, cold_hub[i].score, 1e-13);
+      }
+    }
+  };
+
+  verify_short_horizon(160, false);
+  verify_short_horizon(160, true);
+  verify_short_horizon(16500, false);
+  verify_short_horizon(16500, true);
+}

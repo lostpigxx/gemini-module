@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -26,6 +27,10 @@ struct PprResultItem {
   NodeId node_id = kInvalidNodeId;
   double score = 0.0;
 };
+
+// Returns true when a warm PprPullCsr cache should be used directly instead of
+// starting in PprWalk's Sparse Push frontier.
+bool ShouldUseCachedPullPpr(size_t num_nodes, uint32_t iterations) noexcept;
 
 std::vector<PprResultItem> ComputePPR(const Graph& g, const PprQuery& q);
 

@@ -18,6 +18,7 @@ constexpr uint32_t kEmptySlot = std::numeric_limits<uint32_t>::max();
 constexpr size_t kDirectDenseMaxNodes = 16384;
 constexpr size_t kPromoteDenseMaxNodes = 2000000;
 constexpr size_t kFullDenseMinNodes = 64;
+constexpr uint32_t kCachedPullMinIterations = 4;
 constexpr double kConvergeL1Eps = 1e-6;
 
 inline uint32_t HashNodeId(uint32_t x) noexcept {
@@ -419,7 +420,30 @@ class PprWalk {
     for (const auto& [id, weight] : seeds) add(id, teleport * weight);
   }
 
-  void BuildAndCachePullCsr() {
+  void PreparePullState() {
+    scaled_src.resize(n, 0.0);
+    is_seed.resize(n, 0);
+    for (const auto& [sid, weight] : seeds) {
+      (void)weight;
+      is_seed[sid] = 1;
+    }
+    // Free forward CSR vectors now that transposed pull CSR is cached on Graph.
+    RmVector<NodeId>().swap(edges.destinations);
+    RmVector<double>().swap(edges.weights);
+  }
+
+  void AttachOrBuildPullCsr() {
+    auto sorted_types = CanonicalTypeFilter(q.type_filter);
+    const PprPullCsr* existing = g.GetPprCache();
+    if (existing && existing->Matches(q.dir, q.time_filter, sorted_types, edges.unit, n)) {
+      PreparePullState();
+      pull_csr = existing;
+      return;
+    }
+    BuildAndCachePullCsr(sorted_types);
+  }
+
+  void BuildAndCachePullCsr(const std::vector<SymId>& sorted_types) {
     // Populate any uncached nodes using the exact same Transitions::Populate filter/weight rules.
     for (size_t u = 0; u < n; ++u) {
       if (!(st.cache_meta[u] & kPprBitCached)) {
@@ -434,7 +458,6 @@ class PprWalk {
     auto* csr = new (raw) PprPullCsr();
     csr->dir = q.dir;
     csr->time_filter = q.time_filter;
-    auto sorted_types = CanonicalTypeFilter(q.type_filter);
     csr->type_filter.reserve(sorted_types.size());
     for (SymId sid : sorted_types) csr->type_filter.push_back(sid);
     csr->unit = edges.unit;
@@ -486,15 +509,7 @@ class PprWalk {
       }
     }
 
-    scaled_src.resize(n, 0.0);
-    is_seed.resize(n, 0);
-    for (const auto& [sid, weight] : seeds) {
-      (void)weight;
-      is_seed[sid] = 1;
-    }
-    // Free forward CSR vectors now that transposed pull CSR is cached on Graph.
-    RmVector<NodeId>().swap(edges.destinations);
-    RmVector<double>().swap(edges.weights);
+    PreparePullState();
     g.InstallPprCache(csr);
     pull_csr = csr;
   }
@@ -533,7 +548,7 @@ class PprWalk {
       full_dense = true;
       edges.Reserve(524288);
       if (remaining_steps >= 2) {
-        BuildAndCachePullCsr();
+        AttachOrBuildPullCsr();
       }
     }
   }
@@ -577,6 +592,10 @@ class PprWalk {
 };
 }  // namespace
 
+bool ShouldUseCachedPullPpr(size_t num_nodes, uint32_t iterations) noexcept {
+  return num_nodes <= kDirectDenseMaxNodes || iterations >= kCachedPullMinIterations;
+}
+
 std::vector<PprResultItem> ComputePPR(const Graph& g, const PprQuery& q) {
   std::vector<PprResultItem> out;
   const size_t n = g.Nodes().size();
@@ -584,13 +603,9 @@ std::vector<PprResultItem> ComputePPR(const Graph& g, const PprQuery& q) {
   if (q.alpha <= 0.0 || q.alpha >= 1.0) return out;
 
   const PprPullCsr* cached = g.GetPprCache();
-  if (cached) {
-    auto sorted_types = CanonicalTypeFilter(q.type_filter);
-    if (cached->Matches(q.dir, q.time_filter, sorted_types, g.AllUnitWeight(), n)) {
-      out = RunCachedPullPpr(g, q, *cached);
-    } else {
-      out = PprWalk(g, q).Run();
-    }
+  if (cached && ShouldUseCachedPullPpr(n, q.iterations) &&
+      cached->Matches(q.dir, q.time_filter, CanonicalTypeFilter(q.type_filter), g.AllUnitWeight(), n)) {
+    out = RunCachedPullPpr(g, q, *cached);
   } else {
     out = PprWalk(g, q).Run();
   }
