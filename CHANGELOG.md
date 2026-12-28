@@ -30,9 +30,6 @@ All notable changes to `gemini-module` are documented in this file.
 - Added chunk-summary pre-sizing (`ReserveRawRangeOutput`, capped for `COUNT`, `FILTER_BY_TS`, and `FILTER_BY_VALUE`) and an interior-chunk fast path in `ExecuteRangeQuery`, eliminating geometric vector reallocations during raw `TS.RANGE`/`TS.REVRANGE`/`TS.MRANGE` scans without over-reserving on selective filters.
 - Optimized RESP2 sample replies (`ReplyWithSampleValue`) with `std::to_chars` + exact-length `ValkeyModule_ReplyWithStringBuffer` (preserving RESP2 Bulk String `$` wire compatibility, RESP3 native doubles, and `nan`/`inf`/`-inf`/`-0` edge cases).
 
-- Added chunk-summary pre-sizing (`out->reserve(est)`) and an interior-chunk fast path in `ExecuteRangeQuery`, eliminating geometric vector reallocations during raw `TS.RANGE`/`TS.REVRANGE`/`TS.MRANGE` scans.
-- Switched RESP2 sample replies (`ReplyWithSampleValue`) to `std::to_chars` + Simple Strings (matching RedisTimeSeries wire format while preserving RESP3 native doubles and `nan`/`inf`/`-inf`/`-0` edge cases), cutting 1k-sample wire payload ~13% and improving raw `TS.RANGE` throughput (`1,288 → ~1,390 QPS`, wall latency `776 → 716 us`).
-
 ### Bloom sketch reads
 
 - Share read-only key checks and INFO reply framing across CMS, Top-K and T-Digest. Return one
