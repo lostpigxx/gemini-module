@@ -570,8 +570,7 @@ static const char* ReadSinglePath(JsonValue* root, std::string_view arg,
       out.assign("[]", 2);
       return nullptr;
     }
-    bool ok = path->is_legacy ? JsonSerializeInto(val, out, opts)
-                              : JsonSerializeSingleArrayInto(val, out, opts);
+    bool ok = path->is_legacy ? JsonSerializeInto(val, out, opts) : JsonSerializeSingleArrayInto(val, out, opts);
     return ok ? nullptr : kReplyLimit;
   }
   auto& ptrs = BorrowTlsMatchPtrs();
@@ -598,8 +597,8 @@ static int ReadLocalPath(ValkeyModuleCtx* ctx, ValkeyModuleKey* key, const char*
   return VALKEYMODULE_OK;
 }
 
-static int CmdGetFastSingle(ValkeyModuleCtx* ctx, ValkeyModuleString* key_arg,
-                            std::string_view path_arg, bool has_path) {
+static int CmdGetFastSingle(ValkeyModuleCtx* ctx, ValkeyModuleString* key_arg, std::string_view path_arg,
+                            bool has_path) {
   ValkeyModuleKey* key = nullptr;
   auto* root = OpenReadOnly(ctx, key_arg, &key);
   if (!root) {
@@ -621,8 +620,7 @@ static int CmdGetFastSingle(ValkeyModuleCtx* ctx, ValkeyModuleString* key_arg,
   return ValkeyModule_ReplyWithStringBuffer(ctx, json.data(), json.size());
 }
 
-static int CmdGetMultiPath(ValkeyModuleCtx* ctx, JsonValue* root,
-                           const std::vector<std::string_view>& path_args,
+static int CmdGetMultiPath(ValkeyModuleCtx* ctx, JsonValue* root, const std::vector<std::string_view>& path_args,
                            const SerializeOptions& opts) {
   // Deduplicate repeated path arguments (preserving first-seen order) so the
   // resulting JSON object never emits duplicate keys (e.g. JSON.GET k .a .a).
@@ -1825,8 +1823,7 @@ static int CmdMGet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
       const JsonValue* val = EvaluateSimplePathReadOnly(*path, root, budget);
       if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
       if (!val) continue;
-      bool ok = path->is_legacy ? JsonSerializeInto(val, reply, opts)
-                                : JsonSerializeSingleArrayInto(val, reply, opts);
+      bool ok = path->is_legacy ? JsonSerializeInto(val, reply, opts) : JsonSerializeSingleArrayInto(val, reply, opts);
       if (!ok) return ValkeyModule_ReplyWithError(ctx, kReplyLimit);
     } else {
       EvaluatePathReadOnly(*path, root, budget, ptrs);

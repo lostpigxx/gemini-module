@@ -1996,16 +1996,12 @@ struct EvalState {
 };
 
 template <bool ReadOnly>
-static void Evaluate(EvalState<ReadOnly>& st, size_t seg_idx,
-                     JsonValue* current, JsonValue* parent,
-                     int32_t arr_idx, std::string_view obj_key,
-                     bool has_obj_key, int depth);
+static void Evaluate(EvalState<ReadOnly>& st, size_t seg_idx, JsonValue* current, JsonValue* parent, int32_t arr_idx,
+                     std::string_view obj_key, bool has_obj_key, int depth);
 
 template <bool ReadOnly>
-static void EvalRecursive(EvalState<ReadOnly>& st, size_t seg_idx,
-                          JsonValue* current, JsonValue* parent,
-                          int32_t arr_idx, std::string_view obj_key,
-                          bool has_obj_key, int depth) {
+static void EvalRecursive(EvalState<ReadOnly>& st, size_t seg_idx, JsonValue* current, JsonValue* parent,
+                          int32_t arr_idx, std::string_view obj_key, bool has_obj_key, int depth) {
   if (depth > kMaxJsonDepth || !st.budget.Charge()) return;
 
   Evaluate(st, seg_idx, current, parent, arr_idx, obj_key, has_obj_key, depth);
@@ -2022,16 +2018,14 @@ static void EvalRecursive(EvalState<ReadOnly>& st, size_t seg_idx,
       if constexpr (ReadOnly) {
         EvalRecursive(st, seg_idx, current->ObjectValueAt(i), nullptr, -1, {}, false, depth + 1);
       } else {
-        EvalRecursive(st, seg_idx, current->ObjectValueAt(i), current, -1,
-                      current->ObjectKeyAt(i), true, depth + 1);
+        EvalRecursive(st, seg_idx, current->ObjectValueAt(i), current, -1, current->ObjectKeyAt(i), true, depth + 1);
       }
     }
   }
 }
 
 template <bool ReadOnly>
-static void EvalSlice(EvalState<ReadOnly>& st, size_t next_seg, const SliceParams& sp,
-                      JsonValue* current, int depth) {
+static void EvalSlice(EvalState<ReadOnly>& st, size_t next_seg, const SliceParams& sp, JsonValue* current, int depth) {
   if (!current->IsArray()) return;
   if (sp.step == 0) return;  // RFC 9535: step == 0 yields empty result
 
@@ -2058,8 +2052,8 @@ static void EvalSlice(EvalState<ReadOnly>& st, size_t next_seg, const SliceParam
 }
 
 template <bool ReadOnly>
-static void EvalFilterSeg(EvalState<ReadOnly>& st, size_t next_seg, const FilterCondition& cond,
-                          JsonValue* current, int depth) {
+static void EvalFilterSeg(EvalState<ReadOnly>& st, size_t next_seg, const FilterCondition& cond, JsonValue* current,
+                          int depth) {
   if (current->IsArray()) {
     uint32_t n = current->ArrayLen();
     for (uint32_t i = 0; i < n && !st.budget.exhausted; i++) {
@@ -2084,16 +2078,16 @@ static void EvalFilterSeg(EvalState<ReadOnly>& st, size_t next_seg, const Filter
 }
 
 template <bool ReadOnly>
-static void EvalUnionSeg(EvalState<ReadOnly>& st, size_t next_seg, const UnionParams& up,
-                         JsonValue* current, int depth) {
+static void EvalUnionSeg(EvalState<ReadOnly>& st, size_t next_seg, const UnionParams& up, JsonValue* current,
+                         int depth) {
   for (const auto& member : up.members) {
     if (!st.budget.Charge()) return;
     if (member.kind == UnionMember::Kind::kIndex) {
       if (current->IsArray()) {
         int64_t resolved = ResolveIndex64(member.index, current->ArrayLen());
         if (resolved >= 0 && resolved < static_cast<int64_t>(current->ArrayLen())) {
-          Evaluate(st, next_seg, st.budget.Element(current, static_cast<uint32_t>(resolved)),
-                   current, static_cast<int32_t>(resolved), {}, false, depth + 1);
+          Evaluate(st, next_seg, st.budget.Element(current, static_cast<uint32_t>(resolved)), current,
+                   static_cast<int32_t>(resolved), {}, false, depth + 1);
         }
       }
     } else if (member.kind == UnionMember::Kind::kKey) {
@@ -2129,19 +2123,16 @@ static void EvalWildcardSeg(EvalState<ReadOnly>& st, size_t next_seg, JsonValue*
 }
 
 template <bool ReadOnly>
-static void Evaluate(EvalState<ReadOnly>& st, size_t seg_idx,
-                     JsonValue* current, JsonValue* parent,
-                     int32_t arr_idx, std::string_view obj_key,
-                     bool has_obj_key, int depth) {
+static void Evaluate(EvalState<ReadOnly>& st, size_t seg_idx, JsonValue* current, JsonValue* parent, int32_t arr_idx,
+                     std::string_view obj_key, bool has_obj_key, int depth) {
   if (depth > kMaxJsonDepth || !st.budget.Charge()) return;
   if (seg_idx >= st.path.segments.size()) {
     if (!st.budget.Match()) return;
     if constexpr (ReadOnly) {
       st.results.push_back(current);
     } else {
-      st.results.push_back({current, parent, arr_idx,
-                            has_obj_key ? std::string(obj_key) : std::string(),
-                            has_obj_key, depth});
+      st.results.push_back(
+          {current, parent, arr_idx, has_obj_key ? std::string(obj_key) : std::string(), has_obj_key, depth});
     }
     return;
   }
