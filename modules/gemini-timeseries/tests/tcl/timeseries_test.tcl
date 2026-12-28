@@ -1136,6 +1136,101 @@ test "Review follow-ups: LOADCHUNK MetaAppend reload, WATCH MIN/MAX/IGNORE/RULES
   close $fd3
 }
 
+proc redis_read_reply_deep_typed {fd} {
+  gets $fd line
+  set type [string index $line 0]
+  set data [string trimright [string range $line 1 end] "\r"]
+
+  switch $type {
+    "+" - ":" - "," - "_" { return [list $type $data] }
+    "-" { error $data }
+    "$" {
+      set len $data
+      if {$len == -1} { return [list "$" "(nil)"] }
+      set payload [read $fd [expr {$len + 2}]]
+      return [list "$" [string range $payload 0 end-2]]
+    }
+    "*" {
+      set count $data
+      if {$count == -1} { return [list "*" "(nil)"] }
+      set result {}
+      for {set i 0} {$i < $count} {incr i} {
+        lappend result [redis_read_reply_deep_typed $fd]
+      }
+      return [list "*" $result]
+    }
+    "%" {
+      set count [expr {$data * 2}]
+      set result {}
+      for {set i 0} {$i < $count} {incr i} {
+        lappend result [redis_read_reply_deep_typed $fd]
+      }
+      return [list "%" $result]
+    }
+    default {
+      error "Unknown reply type: $type ($line)"
+    }
+  }
+}
+
+proc redis_command_deep_typed {fd args} {
+  set cmd "*[llength $args]\r\n"
+  foreach arg $args {
+    append cmd "\$[string length $arg]\r\n$arg\r\n"
+  }
+  puts -nonewline $fd $cmd
+  flush $fd
+  return [redis_read_reply_deep_typed $fd]
+}
+
+test "RESP2 sample values stay Bulk Strings ($) while RESP3 returns Doubles (,) across edge floats" {
+  redis_command $fd FLUSHALL
+  redis_command $fd TS.CREATE wire:f RETENTION 0 ENCODING uncompressed DUPLICATE_POLICY last IGNORE 0 0 LABELS grp wire
+  redis_command $fd TS.MADD wire:f 1 0 wire:f 2 -0 wire:f 3 22.523 wire:f 4 inf wire:f 5 -inf
+  redis_command $fd TS.CREATE wire:nan RETENTION 0 IGNORE 0 0 LABELS grp wirenan
+  redis_command $fd TS.MADD wire:nan 0 1 wire:nan 20 2
+
+  # RESP2: TS.RANGE, TS.REVRANGE, TS.GET, TS.MRANGE, and EMPTY avg NaN must all use Bulk String ($)
+  set r2 [redis_command_deep_typed $fd TS.RANGE wire:f - +]
+  assert_eq [lindex $r2 0] "*" "RESP2 TS.RANGE outer array"
+  set items2 [lindex $r2 1]
+  assert_eq [llength $items2] 5
+  set expected_vals {0 -0 22.523 inf -inf}
+  for {set i 0} {$i < 5} {incr i} {
+    set pair [lindex [lindex $items2 $i] 1]
+    assert_eq [lindex [lindex $pair 0] 0] ":" "RESP2 timestamp must be integer"
+    assert_eq [lindex [lindex $pair 1] 0] "$" "RESP2 value #$i must be Bulk String (\$)"
+    assert_eq [lindex [lindex $pair 1] 1] [lindex $expected_vals $i] "RESP2 value #$i text"
+  }
+
+  set rev2 [redis_command_deep_typed $fd TS.REVRANGE wire:f - + COUNT 2]
+  assert_eq [lindex [lindex [lindex [lindex $rev2 1] 0] 1] 1] [list "$" "-inf"] "RESP2 REVRANGE #0 Bulk String"
+  assert_eq [lindex [lindex [lindex [lindex $rev2 1] 1] 1] 1] [list "$" "inf"] "RESP2 REVRANGE #1 Bulk String"
+
+  set get2 [redis_command_deep_typed $fd TS.GET wire:f]
+  assert_eq [lindex [lindex $get2 1] 1] [list "$" "-inf"] "RESP2 TS.GET Bulk String"
+
+  set nan2 [redis_command_deep_typed $fd TS.RANGE wire:nan - + AGGREGATION avg 10 EMPTY]
+  assert_eq [lindex [lindex [lindex [lindex $nan2 1] 1] 1] 1] [list "$" "nan"] "RESP2 NaN must be Bulk String"
+
+  set mr2 [redis_command_deep_typed $fd TS.MRANGE - + FILTER grp=wire]
+  set mr2_samples [lindex [lindex [lindex [lindex [lindex $mr2 1] 0] 1] 2] 1]
+  assert_eq [lindex [lindex [lindex $mr2_samples 2] 1] 1] [list "$" "22.523"] "RESP2 TS.MRANGE Bulk String"
+
+  # RESP3: TS.RANGE and EMPTY avg NaN must use RESP3 Double (,)
+  set fd3 [redis_connect 127.0.0.1 $port]
+  redis_command $fd3 HELLO 3
+  set r3 [redis_command_deep_typed $fd3 TS.RANGE wire:f - +]
+  set items3 [lindex $r3 1]
+  for {set i 0} {$i < 5} {incr i} {
+    set pair [lindex [lindex $items3 $i] 1]
+    assert_eq [lindex [lindex $pair 1] 0] "," "RESP3 value #$i must be Double (,)"
+  }
+  set nan3 [redis_command_deep_typed $fd3 TS.RANGE wire:nan - + AGGREGATION avg 10 EMPTY]
+  assert_eq [lindex [lindex [lindex [lindex $nan3 1] 1] 1] 1] [list "," "nan"] "RESP3 NaN must be Double"
+  close $fd3
+}
+
 close $fd
 stop_server $server_pid
 file delete -force $tmpdir

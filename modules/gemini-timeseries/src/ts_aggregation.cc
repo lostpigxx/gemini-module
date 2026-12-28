@@ -938,13 +938,20 @@ namespace {
 
 void ReserveRawRangeOutput(const TimeSeries& ts, size_t start_idx, int64_t eff_from, const RangeQueryOptions& opts,
                            bool has_latest, std::vector<Sample>* out, std::vector<uint8_t>* out_is_missing) {
+  constexpr size_t kFilteredValueReserveCap = 1024;
+  size_t cap = std::numeric_limits<size_t>::max();
+  if (opts.has_count_limit && opts.count_limit < cap) cap = static_cast<size_t>(opts.count_limit);
+  if (opts.has_filter_by_ts) cap = std::min(cap, opts.filter_ts.size());
+  if (opts.has_filter_by_value) cap = std::min(cap, kFilteredValueReserveCap);
+  if (cap == 0) return;
+
   size_t est = has_latest ? 1 : 0;
-  for (size_t i = start_idx; i < ts.ChunkCount(); i++) {
+  for (size_t i = start_idx; i < ts.ChunkCount() && est < cap; i++) {
     const TsChunk* c = ts.ChunkAt(i);
     if (c->FirstTs() > opts.to_ts) break;
     if (c->LastTs() >= eff_from) est += c->Count();
   }
-  if (opts.has_count_limit && est > opts.count_limit) est = static_cast<size_t>(opts.count_limit);
+  if (est > cap) est = cap;
   if (est == 0) return;
   out->reserve(est);
   if (out_is_missing) out_is_missing->reserve(est);

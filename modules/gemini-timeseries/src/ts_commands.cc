@@ -253,22 +253,29 @@ void ReplyWithSampleValue(ValkeyModuleCtx* ctx, double val, bool is_resp3) {
     return;
   }
   if (std::isnan(val)) {
-    ValkeyModule_ReplyWithSimpleString(ctx, "nan");
+    ValkeyModule_ReplyWithStringBuffer(ctx, "nan", 3);
     return;
   }
   if (std::isinf(val)) {
-    ValkeyModule_ReplyWithSimpleString(ctx, std::signbit(val) ? "-inf" : "inf");
+    if (std::signbit(val)) {
+      ValkeyModule_ReplyWithStringBuffer(ctx, "-inf", 4);
+    } else {
+      ValkeyModule_ReplyWithStringBuffer(ctx, "inf", 3);
+    }
     return;
   }
   if (val == 0.0) {
-    ValkeyModule_ReplyWithSimpleString(ctx, std::signbit(val) ? "-0" : "0");
+    if (std::signbit(val)) {
+      ValkeyModule_ReplyWithStringBuffer(ctx, "-0", 2);
+    } else {
+      ValkeyModule_ReplyWithStringBuffer(ctx, "0", 1);
+    }
     return;
   }
   char buf[32];
-  auto res = std::to_chars(buf, buf + sizeof(buf) - 1, val);
+  auto res = std::to_chars(buf, buf + sizeof(buf), val);
   if (res.ec == std::errc{}) {
-    *res.ptr = '\0';
-    ValkeyModule_ReplyWithSimpleString(ctx, buf);
+    ValkeyModule_ReplyWithStringBuffer(ctx, buf, static_cast<size_t>(res.ptr - buf));
   } else {
     ValkeyModule_ReplyWithDouble(ctx, val);
   }

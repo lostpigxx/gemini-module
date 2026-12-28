@@ -643,3 +643,78 @@ TEST(TsAggregationTest, UnequalDurationsKeepConstantTwaFiniteAtDoubleLimit) {
     EXPECT_EQ(bucket.Finalize(AggType::kTwa), v);
   }
 }
+
+TEST(TsAggregationTest, SelectiveFiltersDoNotOverReserveRawRangeOutput) {
+  TimeSeriesOptions ts_opts;
+  ts_opts.encoding = ChunkEncoding::kCompressed;
+  ts_opts.chunk_size_bytes = 4096;
+  TimeSeries* ts = TimeSeries::Create(ts_opts);
+  ASSERT_NE(ts, nullptr);
+
+  constexpr int64_t kCount = 60000;
+  constexpr int64_t kBaseTs = 1700000000000LL;
+  for (int64_t i = 0; i < kCount; ++i) {
+    ASSERT_EQ(ts->AddSample(kBaseTs + i * 1000, static_cast<double>(i), DuplicatePolicy::kLast), AddStatus::kOk);
+  }
+
+  for (bool reverse : {false, true}) {
+    // Selective FILTER_BY_VALUE must cap pre-reservation rather than reserving kCount.
+    {
+      RangeQueryOptions q;
+      q.from_ts = std::numeric_limits<int64_t>::min();
+      q.to_ts = std::numeric_limits<int64_t>::max();
+      q.reverse = reverse;
+      q.has_filter_by_value = true;
+      q.filter_min_val = 59995.0;
+      q.filter_max_val = 59999.0;
+
+      std::vector<Sample> out;
+      std::vector<uint8_t> missing;
+      ExecuteRangeQuery(*ts, q, nullptr, &out, &missing);
+      ASSERT_EQ(out.size(), 5U);
+      ASSERT_EQ(missing.size(), 5U);
+      EXPECT_LE(out.capacity(), 2048U);
+      EXPECT_LE(missing.capacity(), 2048U);
+      EXPECT_EQ(out.front().ts, reverse ? (kBaseTs + 59999 * 1000) : (kBaseTs + 59995 * 1000));
+      EXPECT_EQ(out.back().ts, reverse ? (kBaseTs + 59995 * 1000) : (kBaseTs + 59999 * 1000));
+    }
+
+    // Selective FILTER_BY_TS must cap pre-reservation by filter_ts.size().
+    {
+      RangeQueryOptions q;
+      q.from_ts = std::numeric_limits<int64_t>::min();
+      q.to_ts = std::numeric_limits<int64_t>::max();
+      q.reverse = reverse;
+      q.has_filter_by_ts = true;
+      q.filter_ts = {kBaseTs + 10 * 1000, kBaseTs + 30000 * 1000, kBaseTs + 59999 * 1000};
+
+      std::vector<Sample> out;
+      std::vector<uint8_t> missing;
+      ExecuteRangeQuery(*ts, q, nullptr, &out, &missing);
+      ASSERT_EQ(out.size(), 3U);
+      ASSERT_EQ(missing.size(), 3U);
+      EXPECT_LE(out.capacity(), 16U);
+      EXPECT_LE(missing.capacity(), 16U);
+      EXPECT_EQ(out.front().ts, reverse ? (kBaseTs + 59999 * 1000) : (kBaseTs + 10 * 1000));
+      EXPECT_EQ(out.back().ts, reverse ? (kBaseTs + 10 * 1000) : (kBaseTs + 59999 * 1000));
+    }
+
+    // FILTER_BY_VALUE matching more than the reserve cap still grows cleanly and returns all matches.
+    {
+      RangeQueryOptions q;
+      q.from_ts = std::numeric_limits<int64_t>::min();
+      q.to_ts = std::numeric_limits<int64_t>::max();
+      q.reverse = reverse;
+      q.has_filter_by_value = true;
+      q.filter_min_val = 58000.0;
+      q.filter_max_val = 59999.0;
+
+      std::vector<Sample> out;
+      ExecuteRangeQuery(*ts, q, nullptr, &out);
+      ASSERT_EQ(out.size(), 2000U);
+      EXPECT_LT(out.capacity(), 16384U);
+    }
+  }
+
+  TimeSeries::Destroy(ts);
+}
