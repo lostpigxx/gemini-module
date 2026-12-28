@@ -524,28 +524,64 @@ static int CmdSet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
 
+constexpr size_t kTlsScratchMaxCap = 65536;
+
+static std::string& BorrowTlsJsonBuf() {
+  thread_local std::string buf;
+  if (buf.capacity() > kTlsScratchMaxCap) {
+    std::string().swap(buf);
+  }
+  return buf;
+}
+
+static std::vector<const JsonValue*>& BorrowTlsMatchPtrs() {
+  thread_local std::vector<const JsonValue*> ptrs;
+  if (ptrs.capacity() > 4096) {
+    std::vector<const JsonValue*>().swap(ptrs);
+  }
+  return ptrs;
+}
+
 // --- JSON.GET ---
 // Both JSON.GET and the local indexer must apply the same path and reply
 // budgets. Empty output on success represents a missing legacy path.
 static const char* ReadSinglePath(JsonValue* root, std::string_view arg,
                                   const SerializeOptions& opts, std::string& out) {
+  out.clear();
+  if (arg.size() == 1) {
+    if (arg[0] == '$') {
+      return JsonSerializeSingleArrayInto(root, out, opts) ? nullptr : kReplyLimit;
+    }
+    if (arg[0] == '.') {
+      return JsonSerializeInto(root, out, opts) ? nullptr : kReplyLimit;
+    }
+  }
   const char* err = nullptr;
   const JsonPath* path = ParsePathCached(arg, &err);
   if (!path) return err ? err : "invalid path";
   EvalBudget budget;
   budget.read_only = true;
-  auto matches = EvaluatePath(*path, root, budget);
+  if (path->is_simple) {
+    const JsonValue* val = EvaluateSimplePathReadOnly(*path, root, budget);
+    if (budget.exhausted) return kPathLimit;
+    if (!val) {
+      if (path->is_legacy) return nullptr;
+      if (opts.byte_limit < 2) return kReplyLimit;
+      out.assign("[]", 2);
+      return nullptr;
+    }
+    bool ok = path->is_legacy ? JsonSerializeInto(val, out, opts)
+                              : JsonSerializeSingleArrayInto(val, out, opts);
+    return ok ? nullptr : kReplyLimit;
+  }
+  auto& ptrs = BorrowTlsMatchPtrs();
+  EvaluatePathReadOnly(*path, root, budget, ptrs);
   if (budget.exhausted) return kPathLimit;
   if (path->is_legacy) {
-    if (matches.empty()) return nullptr;
-    out = JsonSerialize(matches[0].value, opts);
-  } else {
-    std::vector<const JsonValue*> ptrs;
-    ptrs.reserve(matches.size());
-    for (const auto& m : matches) ptrs.push_back(m.value);
-    out = JsonSerializeArray(ptrs.data(), ptrs.size(), opts);
+    if (ptrs.empty()) return nullptr;
+    return JsonSerializeInto(ptrs[0], out, opts) ? nullptr : kReplyLimit;
   }
-  return out.empty() ? kReplyLimit : nullptr;
+  return JsonSerializeArrayInto(ptrs.data(), ptrs.size(), out, opts) ? nullptr : kReplyLimit;
 }
 
 static int ReadLocalPath(ValkeyModuleCtx* ctx, ValkeyModuleKey* key, const char* arg,
@@ -556,14 +592,92 @@ static int ReadLocalPath(ValkeyModuleCtx* ctx, ValkeyModuleKey* key, const char*
   if (!root) return VALKEYMODULE_ERR;
   SerializeOptions opts;
   opts.byte_limit = static_cast<size_t>(JsonReplyLimit);
-  std::string json;
+  auto& json = BorrowTlsJsonBuf();
   if (ReadSinglePath(root, {arg, len}, opts, json)) return VALKEYMODULE_ERR;
   if (!json.empty()) *result = ValkeyModule_CreateString(ctx, json.data(), json.size());
   return VALKEYMODULE_OK;
 }
 
+static int CmdGetFastSingle(ValkeyModuleCtx* ctx, ValkeyModuleString* key_arg,
+                            std::string_view path_arg, bool has_path) {
+  ValkeyModuleKey* key = nullptr;
+  auto* root = OpenReadOnly(ctx, key_arg, &key);
+  if (!root) {
+    if (key) ValkeyModule_CloseKey(key);
+    return VALKEYMODULE_OK;
+  }
+  SerializeOptions opts{};
+  opts.byte_limit = static_cast<size_t>(JsonReplyLimit);
+  auto& json = BorrowTlsJsonBuf();
+  const char* err = nullptr;
+  if (!has_path) {
+    if (!JsonSerializeInto(root, json, opts)) err = kReplyLimit;
+  } else {
+    err = ReadSinglePath(root, path_arg, opts, json);
+  }
+  ValkeyModule_CloseKey(key);
+  if (err) return ReplyPathError(ctx, err);
+  if (json.empty()) return ValkeyModule_ReplyWithNull(ctx);
+  return ValkeyModule_ReplyWithStringBuffer(ctx, json.data(), json.size());
+}
+
+static int CmdGetMultiPath(ValkeyModuleCtx* ctx, JsonValue* root,
+                           const std::vector<std::string_view>& path_args,
+                           const SerializeOptions& opts) {
+  // Deduplicate repeated path arguments (preserving first-seen order) so the
+  // resulting JSON object never emits duplicate keys (e.g. JSON.GET k .a .a).
+  // - All legacy paths: { path: value, ... } (or error if a requested path is missing)
+  // - All JSONPath or mixed: { path: [matches...], ... }
+  EvalBudget budget;
+  budget.read_only = true;
+  std::vector<std::string_view> unique_paths;
+  unique_paths.reserve(path_args.size());
+  std::unordered_set<std::string_view> seen_paths;
+  seen_paths.reserve(path_args.size());
+  for (std::string_view p : path_args) {
+    if (seen_paths.insert(p).second) unique_paths.push_back(p);
+  }
+  std::vector<std::vector<const JsonValue*>> all_ptrs(unique_paths.size());
+  std::vector<NamedMatchList> lists(unique_paths.size());
+  bool all_legacy = true;
+  for (size_t idx = 0; idx < unique_paths.size(); idx++) {
+    const char* err = nullptr;
+    const JsonPath* path = ParsePathCached(unique_paths[idx], &err);
+    if (!path) {
+      return ReplyPathError(ctx, err);
+    }
+    if (!path->is_legacy) all_legacy = false;
+    EvaluatePathReadOnly(*path, root, budget, all_ptrs[idx]);
+    if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
+    lists[idx] = {unique_paths[idx], all_ptrs[idx].data(), all_ptrs[idx].size()};
+  }
+  std::string json;
+  if (all_legacy) {
+    std::vector<NamedValue> values;
+    values.reserve(unique_paths.size());
+    for (size_t idx = 0; idx < unique_paths.size(); idx++) {
+      if (all_ptrs[idx].empty()) {
+        std::string msg = "ERR Path '" + std::string(unique_paths[idx]) + "' does not exist";
+        return ValkeyModule_ReplyWithError(ctx, msg.c_str());
+      }
+      values.push_back({unique_paths[idx], all_ptrs[idx][0]});
+    }
+    json = JsonSerializeObjectOfValues(values.data(), values.size(), opts);
+  } else {
+    json = JsonSerializeObjectOfArrays(lists.data(), lists.size(), opts);
+  }
+  if (json.empty()) return ValkeyModule_ReplyWithError(ctx, kReplyLimit);
+  ValkeyModule_ReplyWithStringBuffer(ctx, json.data(), json.size());
+  return VALKEYMODULE_OK;
+}
+
 static int CmdGet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc < 2) return ValkeyModule_WrongArity(ctx);
+  if (argc == 2) return CmdGetFastSingle(ctx, argv[1], {}, false);
+  if (argc == 3) {
+    auto arg = ArgView(argv[2]);
+    if (!MatchArg(arg, "NOESCAPE")) return CmdGetFastSingle(ctx, argv[1], arg, true);
+  }
   ValkeyModule_AutoMemory(ctx);
 
   auto* root = OpenReadOnly(ctx, argv[1], nullptr);
@@ -593,65 +707,19 @@ static int CmdGet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   }
 
   if (path_args.empty()) {
-    ReplyWithJsonValue(ctx, root, opts);
-    return VALKEYMODULE_OK;
+    auto& json = BorrowTlsJsonBuf();
+    if (!JsonSerializeInto(root, json, opts)) return ValkeyModule_ReplyWithError(ctx, kReplyLimit);
+    return ValkeyModule_ReplyWithStringBuffer(ctx, json.data(), json.size());
   }
 
   if (path_args.size() == 1) {
-    std::string json;
+    auto& json = BorrowTlsJsonBuf();
     if (const char* err = ReadSinglePath(root, path_args[0], opts, json)) return ReplyPathError(ctx, err);
     if (json.empty()) return ValkeyModule_ReplyWithNull(ctx);
     return ValkeyModule_ReplyWithStringBuffer(ctx, json.data(), json.size());
   }
 
-  // Multiple paths:
-  // Deduplicate repeated path arguments (preserving first-seen order) so the
-  // resulting JSON object never emits duplicate keys (e.g. JSON.GET k .a .a).
-  // - All legacy paths: { path: value, ... } (or error if a requested path is missing)
-  // - All JSONPath or mixed: { path: [matches...], ... }
-  EvalBudget budget;
-  budget.read_only = true;
-  std::vector<std::string_view> unique_paths;
-  unique_paths.reserve(path_args.size());
-  std::unordered_set<std::string_view> seen_paths;
-  seen_paths.reserve(path_args.size());
-  for (std::string_view p : path_args) {
-    if (seen_paths.insert(p).second) unique_paths.push_back(p);
-  }
-  std::vector<std::vector<const JsonValue*>> all_ptrs(unique_paths.size());
-  std::vector<NamedMatchList> lists(unique_paths.size());
-  bool all_legacy = true;
-  for (size_t idx = 0; idx < unique_paths.size(); idx++) {
-    const char* err = nullptr;
-    const JsonPath* path = ParsePathCached(unique_paths[idx], &err);
-    if (!path) {
-      return ReplyPathError(ctx, err);
-    }
-    if (!path->is_legacy) all_legacy = false;
-    auto matches = EvaluatePath(*path, root, budget);
-    if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
-    all_ptrs[idx].reserve(matches.size());
-    for (const auto& m : matches) all_ptrs[idx].push_back(m.value);
-    lists[idx] = {unique_paths[idx], all_ptrs[idx].data(), all_ptrs[idx].size()};
-  }
-  std::string json;
-  if (all_legacy) {
-    std::vector<NamedValue> values;
-    values.reserve(unique_paths.size());
-    for (size_t idx = 0; idx < unique_paths.size(); idx++) {
-      if (all_ptrs[idx].empty()) {
-        std::string msg = "ERR Path '" + std::string(unique_paths[idx]) + "' does not exist";
-        return ValkeyModule_ReplyWithError(ctx, msg.c_str());
-      }
-      values.push_back({unique_paths[idx], all_ptrs[idx][0]});
-    }
-    json = JsonSerializeObjectOfValues(values.data(), values.size(), opts);
-  } else {
-    json = JsonSerializeObjectOfArrays(lists.data(), lists.size(), opts);
-  }
-  if (json.empty()) return ValkeyModule_ReplyWithError(ctx, kReplyLimit);
-  ValkeyModule_ReplyWithStringBuffer(ctx, json.data(), json.size());
-  return VALKEYMODULE_OK;
+  return CmdGetMultiPath(ctx, root, path_args, opts);
 }
 
 // --- JSON.DEL / JSON.FORGET ---
@@ -1737,8 +1805,8 @@ static int CmdMGet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc < 3) return ValkeyModule_WrongArity(ctx);
   ValkeyModule_AutoMemory(ctx);
 
-  JsonPath path;
-  if (!ParsePathFromArg(ctx, argv[argc - 1], path)) return VALKEYMODULE_OK;
+  const JsonPath* path = ParsePathFromArgCached(ctx, argv[argc - 1]);
+  if (!path) return VALKEYMODULE_OK;
 
   int num_keys = argc - 2;
   EvalBudget budget;
@@ -1746,24 +1814,28 @@ static int CmdMGet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   SerializeOptions opts{};
   opts.byte_limit = static_cast<size_t>(JsonReplyLimit);
   std::vector<std::string> replies(num_keys);
+  auto& ptrs = BorrowTlsMatchPtrs();
   for (int i = 1; i <= num_keys; i++) {
     auto* key = static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, argv[i], VALKEYMODULE_READ));
     if (ValkeyModule_KeyType(key) != VALKEYMODULE_KEYTYPE_MODULE) continue;
     auto* root = GetJsonValue(key);
     if (!root) continue;
-    auto matches = EvaluatePath(path, root, budget);
-    if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
-    if (matches.empty()) continue;
     auto& reply = replies[i - 1];
-    if (path.is_legacy) {
-      reply = JsonSerialize(matches[0].value, opts);
+    if (path->is_simple) {
+      const JsonValue* val = EvaluateSimplePathReadOnly(*path, root, budget);
+      if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
+      if (!val) continue;
+      bool ok = path->is_legacy ? JsonSerializeInto(val, reply, opts)
+                                : JsonSerializeSingleArrayInto(val, reply, opts);
+      if (!ok) return ValkeyModule_ReplyWithError(ctx, kReplyLimit);
     } else {
-      std::vector<const JsonValue*> ptrs;
-      ptrs.reserve(matches.size());
-      for (const auto& m : matches) ptrs.push_back(m.value);
-      reply = JsonSerializeArray(ptrs.data(), ptrs.size(), opts);
+      EvaluatePathReadOnly(*path, root, budget, ptrs);
+      if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
+      if (ptrs.empty()) continue;
+      bool ok = path->is_legacy ? JsonSerializeInto(ptrs[0], reply, opts)
+                                : JsonSerializeArrayInto(ptrs.data(), ptrs.size(), reply, opts);
+      if (!ok) return ValkeyModule_ReplyWithError(ctx, kReplyLimit);
     }
-    if (reply.empty()) return ValkeyModule_ReplyWithError(ctx, kReplyLimit);
     opts.byte_limit -= reply.size();
   }
   ValkeyModule_ReplyWithArray(ctx, num_keys);

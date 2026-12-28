@@ -97,6 +97,7 @@ public:
   };
 
   static constexpr uint32_t kInlineStrMaxLen = 13;  // 13 bytes + '\0' inside 16B node
+  static constexpr uint16_t kNoInternKeyId = 0xFFFFu;
 
   static JsonValue* CreateNull();
   static JsonValue* CreateBool(bool v);
@@ -210,6 +211,7 @@ public:
   bool ObjectReserve(uint32_t new_cap);
   void ObjectShrinkToFit();
   JsonValue* ObjectGet(std::string_view key) const;
+  JsonValue* ObjectGetByInternId(std::string_view key, uint16_t& cached_id) const;
   bool ObjectSet(const char* key, uint32_t key_len, JsonValue* child);
   bool ObjectDelete(std::string_view key);
   ObjEntry* ObjectEntries() const;
@@ -250,6 +252,7 @@ private:
   void ObjHashRebuild(uint32_t target_cap) const;
   void ObjHashClear() const;
   int32_t ObjHashProbe(const char* key, uint32_t key_len, uint32_t hash) const;
+  JsonValue* ObjectGetStandard(std::string_view key) const;
   void ObjHashInsertSlot(uint32_t slot, uint32_t hash) const;
   void ObjHashRemoveSlot(uint32_t slot, uint32_t hash) const;
 

@@ -1148,3 +1148,56 @@ TEST(PathEvalTest, StandardFunctionsFollowIRegexpWhileTildeKeepsAnchors) {
 
   JsonValue::Destroy(dots);
 }
+
+TEST(PathEvalTest, ReadOnlyEvalMatchesFullEvalAndUsesInternedKeyCache) {
+  auto* doc = Parse(
+      R"({"metrics":{"views":123,"likes":45},"records":[{"id":1,"name":"a","price":20},{"id":2,"name":"b","price":80},{"id":3,"name":"c","price":60}]})");
+  ASSERT_NE(doc, nullptr);
+
+  const char* paths[] = {
+      "$",
+      ".",
+      "$.metrics.views",
+      ".metrics.views",
+      "$.records[1].name",
+      "$.records[-1].price",
+      "$.records[?(@.price > 50)].name",
+      "$.records[*].price",
+      "$..price",
+      "$.records[0,2].name",
+      "$.missing.key",
+      ".missing.key",
+  };
+
+  for (const char* pstr : paths) {
+    const char* err = nullptr;
+    const JsonPath* cached = ParsePathCached(pstr, &err);
+    ASSERT_NE(cached, nullptr) << pstr;
+    ASSERT_EQ(err, nullptr);
+
+    EvalBudget b_full;
+    b_full.read_only = true;
+    auto full = EvaluatePath(*cached, doc, b_full);
+
+    EvalBudget b_ro;
+    b_ro.read_only = true;
+    std::vector<const JsonValue*> ro;
+    EvaluatePathReadOnly(*cached, doc, b_ro, ro);
+    EXPECT_EQ(b_ro.exhausted, b_full.exhausted) << pstr;
+    ASSERT_EQ(ro.size(), full.size()) << pstr;
+    for (size_t i = 0; i < ro.size(); ++i) {
+      EXPECT_EQ(ro[i], full[i].value) << pstr << " idx=" << i;
+    }
+
+    // Second pass exercises cached intern_key_id and MRU path cache hit.
+    EvalBudget b_ro2;
+    b_ro2.read_only = true;
+    EvaluatePathReadOnly(*cached, doc, b_ro2, ro);
+    ASSERT_EQ(ro.size(), full.size()) << pstr;
+    for (size_t i = 0; i < ro.size(); ++i) {
+      EXPECT_EQ(ro[i], full[i].value) << pstr << " pass2 idx=" << i;
+    }
+  }
+
+  JsonValue::Destroy(doc);
+}
