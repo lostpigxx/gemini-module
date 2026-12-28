@@ -1005,15 +1005,14 @@ bool ScanCompressedRawChunk(const TsChunk* c, int64_t eff_from, int64_t to_ts, c
   return !hit_limit;
 }
 
-bool CanFastScanInteriorCompressed(const TsChunk* c, int64_t eff_from, const RangeQueryOptions& opts,
-                                   bool has_filters, bool latest_consumed) {
+bool CanFastScanInteriorCompressed(const TsChunk* c, int64_t eff_from, const RangeQueryOptions& opts, bool has_filters,
+                                   bool latest_consumed) {
   return !has_filters && latest_consumed && !opts.has_count_limit && c->FirstTs() >= eff_from &&
          c->LastTs() <= opts.to_ts;
 }
 
 void ExecuteRawRangeQuery(const TimeSeries& ts, const RangeQueryOptions& opts, int64_t eff_from,
-                          const Sample* latest_sample, std::vector<Sample>* out,
-                          std::vector<uint8_t>* out_is_missing) {
+                          const Sample* latest_sample, std::vector<Sample>* out, std::vector<uint8_t>* out_is_missing) {
   const bool has_latest =
       opts.latest && latest_sample && latest_sample->ts >= eff_from && latest_sample->ts <= opts.to_ts;
   bool latest_consumed = !has_latest;
