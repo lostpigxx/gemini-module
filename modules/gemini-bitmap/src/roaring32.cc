@@ -660,9 +660,59 @@ struct BitsetRecyclePool {
   }
 };
 
+void AppendIntersectedContainer(Roaring32* out, BitsetRecyclePool* pool, uint16_t key,
+                                const Container& ca, const Container& cb) {
+  BitsetContainer* slot =
+      (ca.type == ContainerType::kBitset && cb.type == ContainerType::kBitset) ? pool->Pop() : nullptr;
+  Container c = ContainerAndReuse(ca, cb, &slot);
+  if (slot) pool->Push(slot);
+  if (!c.Empty()) out->AppendContainer(key, std::move(c));
+}
+
+template <class Fn>
+void ForEachCommonContainer(const Roaring32& a, const Roaring32& b, Fn&& on_match) {
+  const uint32_t na = a.NumContainers();
+  const uint32_t nb = b.NumContainers();
+  if (na > nb * 16U || nb > na * 16U) {
+    const Roaring32& small = (na <= nb) ? a : b;
+    const Roaring32& big = (na <= nb) ? b : a;
+    uint32_t j = 0;
+    for (uint32_t i = 0; i < small.NumContainers() && j < big.NumContainers(); i++) {
+      uint16_t ks = small.KeyAt(i);
+      j = GallopLowerBoundIndex(j, big.NumContainers(), ks, [&](uint32_t idx) { return big.KeyAt(idx); });
+      if (j < big.NumContainers() && big.KeyAt(j) == ks) {
+        on_match(ks, small.ContainerAt(i), big.ContainerAt(j));
+        j++;
+      }
+    }
+    return;
+  }
+  uint32_t i = 0;
+  uint32_t j = 0;
+  while (i < na && j < nb) {
+    uint16_t ka = a.KeyAt(i);
+    uint16_t kb = b.KeyAt(j);
+    if (ka < kb) {
+      i++;
+    } else if (ka > kb) {
+      j++;
+    } else {
+      on_match(ka, a.ContainerAt(i), b.ContainerAt(j));
+      i++;
+      j++;
+    }
+  }
+}
+
 }  // namespace
 
 void Roaring32::AssignAnd(const Roaring32& a, const Roaring32& b) {
+  if (this == &a || this == &b) {
+    Roaring32 tmp;
+    tmp.AssignAnd(a, b);
+    *this = std::move(tmp);
+    return;
+  }
   if (a.Empty() || b.Empty()) {
     Clear();
     return;
@@ -677,49 +727,12 @@ void Roaring32::AssignAnd(const Roaring32& a, const Roaring32& b) {
   size_ = 0;
   card_ = 0;
 
-  const uint32_t na = a.NumContainers();
-  const uint32_t nb = b.NumContainers();
-  const uint32_t min_n = std::min(na, nb);
+  const uint32_t min_n = std::min(a.NumContainers(), b.NumContainers());
   if (min_n > capacity_ && min_n <= 64) EnsureCap(min_n);
 
-  auto intersect_pair = [&](uint16_t key, const Container& ca, const Container& cb) {
-    BitsetContainer* slot = (ca.type == ContainerType::kBitset && cb.type == ContainerType::kBitset)
-                                ? pool.Pop()
-                                : nullptr;
-    Container c = ContainerAndReuse(ca, cb, &slot);
-    if (slot) pool.Push(slot);
-    if (!c.Empty()) AppendContainer(key, std::move(c));
-  };
-
-  if (na > nb * 16U || nb > na * 16U) {
-    const Roaring32& small = (na <= nb) ? a : b;
-    const Roaring32& big = (na <= nb) ? b : a;
-    uint32_t j = 0;
-    for (uint32_t i = 0; i < small.NumContainers() && j < big.NumContainers(); i++) {
-      uint16_t ks = small.KeyAt(i);
-      j = GallopLowerBoundIndex(j, big.NumContainers(), ks, [&](uint32_t idx) { return big.KeyAt(idx); });
-      if (j < big.NumContainers() && big.KeyAt(j) == ks) {
-        intersect_pair(ks, small.ContainerAt(i), big.ContainerAt(j));
-        j++;
-      }
-    }
-  } else {
-    uint32_t i = 0;
-    uint32_t j = 0;
-    while (i < na && j < nb) {
-      uint16_t ka = a.KeyAt(i);
-      uint16_t kb = b.KeyAt(j);
-      if (ka < kb) {
-        i++;
-      } else if (ka > kb) {
-        j++;
-      } else {
-        intersect_pair(ka, a.ContainerAt(i), b.ContainerAt(j));
-        i++;
-        j++;
-      }
-    }
-  }
+  ForEachCommonContainer(a, b, [&](uint16_t key, const Container& ca, const Container& cb) {
+    AppendIntersectedContainer(this, &pool, key, ca, cb);
+  });
   if (size_ == 0) Clear();
 }
 

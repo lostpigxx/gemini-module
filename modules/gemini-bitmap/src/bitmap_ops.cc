@@ -28,6 +28,12 @@ void DestroyBitmap(RoaringBitmap* bm) {
 
 void BitmapAndInto(RoaringBitmap* dst, const RoaringBitmap& a, const RoaringBitmap& b) {
   if (!dst) return;
+  if (dst == &a || dst == &b) {
+    RoaringBitmap tmp;
+    BitmapAndInto(&tmp, a, b);
+    *dst = std::move(tmp);
+    return;
+  }
   if (a.Empty() || b.Empty()) {
     dst->Clear();
     return;

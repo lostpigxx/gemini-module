@@ -1013,16 +1013,12 @@ bool TryInPlaceAndOp(ValkeyModuleCtx* ctx, ValkeyModuleString* dest_name, Bitmap
   const uint64_t card = dest_bm->Cardinality();
   if (card == 0) {
     ValkeyModule_DeleteKey(dest_key);
-    ValkeyModule_CloseKey(dest_key);
-    NotifyKeyDel(ctx, dest_name);
-    SignalModified(ctx, dest_name);
-  } else {
-    if (ValkeyModule_GetExpire(dest_key) != VALKEYMODULE_NO_EXPIRE) {
-      ValkeyModule_SetExpire(dest_key, VALKEYMODULE_NO_EXPIRE);
-    }
-    ValkeyModule_CloseKey(dest_key);
-    SignalModified(ctx, dest_name);
+  } else if (ValkeyModule_GetExpire(dest_key) != VALKEYMODULE_NO_EXPIRE) {
+    ValkeyModule_SetExpire(dest_key, VALKEYMODULE_NO_EXPIRE);
   }
+  ValkeyModule_CloseKey(dest_key);
+  NotifyKeyDel(ctx, dest_name);
+  SignalModified(ctx, dest_name);
   ValkeyModule_ReplicateVerbatim(ctx);
   GetBitmapMetrics().ops_executed.fetch_add(1, std::memory_order_relaxed);
   *out_card = card;
