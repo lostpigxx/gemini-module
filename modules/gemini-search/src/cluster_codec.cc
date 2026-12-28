@@ -1795,8 +1795,59 @@ void WritePartialReducerState(BinaryWriter& w, const PartialReducerState& st) {
   }
 }
 
+bool ReadOptionalAggNumber(BinaryReader& r, bool& present, double& value) {
+  return r.ReadBool(present) && (!present || r.ReadDouble(value));
+}
+
+bool ReadHllState(BinaryReader& r, HllSketch& hll) {
+  uint64_t count = 0;
+  if (!r.ReadBool(hll.is_dense) || !r.ReadVarUint(count)) return false;
+  if (hll.is_dense) {
+    if (count != HllSketch::kNumRegs || count > r.Remaining()) return false;
+    hll.dense.resize(HllSketch::kNumRegs);
+    return r.ReadRawBytes(hll.dense.data(), hll.dense.size());
+  }
+
+  constexpr uint8_t kMaxRho = static_cast<uint8_t>(64 - HllSketch::kPrecision + 1);
+  if (count > HllSketch::kNumRegs || count * 3 > r.Remaining()) return false;
+  hll.sparse.resize(static_cast<size_t>(count));
+  for (auto& [idx, rho] : hll.sparse) {
+    if (!r.ReadU16(idx) || !r.ReadU8(rho) || idx >= HllSketch::kNumRegs || rho == 0 || rho > kMaxRho) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ReadQuantileState(BinaryReader& r, QuantileSketch& quantile) {
+  uint64_t count = 0;
+  if (!r.ReadBool(quantile.is_compressed) || !r.ReadVarUint(count)) return false;
+
+  // The wire limit is independent of the local compressor's target size.
+  constexpr uint64_t kMaxWireCentroids = 4096;
+  const uint64_t limit = quantile.is_compressed ? kMaxWireCentroids : QuantileSketch::kExactLimit;
+  const size_t stride = quantile.is_compressed ? 16 : 8;
+  std::string_view samples;
+  if (count > limit || !r.ReadRawView(static_cast<size_t>(count) * stride, samples)) return false;
+
+  // Limit the nested reader to this sketch. Each value still requires a finite double.
+  BinaryReader values(samples);
+  if (!quantile.is_compressed) {
+    quantile.exact_vals.resize(static_cast<size_t>(count));
+    for (double& value : quantile.exact_vals) {
+      if (!values.ReadDouble(value)) return false;
+    }
+  } else {
+    quantile.centroids.resize(static_cast<size_t>(count));
+    for (auto& [mean, weight] : quantile.centroids) {
+      if (!values.ReadDouble(mean) || !values.ReadDouble(weight) || weight < 0.0) return false;
+    }
+  }
+  return true;
+}
+
+// The caller supplies a fresh state and discards the entire group on failure.
 bool ReadPartialReducerState(BinaryReader& r, PartialReducerState& out) {
-  out = PartialReducerState{};
   uint8_t raw_fn = 0;
   if (!r.ReadU8(raw_fn) || raw_fn > static_cast<uint8_t>(ReduceFunc::kCountDistinctish)) {
     return false;
@@ -1806,81 +1857,28 @@ bool ReadPartialReducerState(BinaryReader& r, PartialReducerState& out) {
     case ReduceFunc::kCount:
       return r.ReadVarUint(out.count);
     case ReduceFunc::kSum:
-      if (!r.ReadBool(out.has_val)) return false;
-      return !out.has_val || r.ReadDouble(out.sum);
+      return ReadOptionalAggNumber(r, out.has_val, out.sum);
     case ReduceFunc::kAvg:
       return r.ReadVarUint(out.count) && r.ReadDouble(out.sum);
     case ReduceFunc::kMin:
-      if (!r.ReadBool(out.has_val)) return false;
-      return !out.has_val || r.ReadDouble(out.min_val);
+      return ReadOptionalAggNumber(r, out.has_val, out.min_val);
     case ReduceFunc::kMax:
-      if (!r.ReadBool(out.has_val)) return false;
-      return !out.has_val || r.ReadDouble(out.max_val);
+      return ReadOptionalAggNumber(r, out.has_val, out.max_val);
     case ReduceFunc::kStddev:
-      return r.ReadVarUint(out.count) && r.ReadDouble(out.mean) && r.ReadDouble(out.m2) &&
-             out.m2 >= 0.0;
+      return r.ReadVarUint(out.count) && r.ReadDouble(out.mean) && r.ReadDouble(out.m2) && out.m2 >= 0.0;
+    case ReduceFunc::kRandomSample:
+      if (!r.ReadVarUint(out.count)) return false;
+      [[fallthrough]];
     case ReduceFunc::kCountDistinct:
     case ReduceFunc::kTolist:
       return r.ReadStringVec(out.str_vals, kMaxRpcVecItems, kMaxRpcPayloadBytes);
-    case ReduceFunc::kRandomSample:
-      return r.ReadVarUint(out.count) &&
-             r.ReadStringVec(out.str_vals, kMaxRpcVecItems, kMaxRpcPayloadBytes);
     case ReduceFunc::kFirstValue:
       if (!r.ReadBool(out.has_val)) return false;
-      if (out.has_val) {
-        if (!r.ReadString(out.first_val, kMaxRpcPayloadBytes) || !r.ReadDouble(out.first_sort_val)) {
-          return false;
-        }
-      }
-      return true;
-    case ReduceFunc::kCountDistinctish: {
-      if (!r.ReadBool(out.hll.is_dense)) return false;
-      if (out.hll.is_dense) {
-        uint64_t n = 0;
-        if (!r.ReadVarUint(n) || n != HllSketch::kNumRegs || n > r.Remaining()) return false;
-        out.hll.dense.resize(static_cast<size_t>(n));
-        return r.ReadRawBytes(out.hll.dense.data(), static_cast<size_t>(n));
-      }
-      uint64_t n = 0;
-      if (!r.ReadVarUint(n) || n > HllSketch::kNumRegs || n * 3 > r.Remaining()) return false;
-      out.hll.sparse.reserve(static_cast<size_t>(n));
-      for (uint64_t i = 0; i < n; i++) {
-        uint16_t idx = 0;
-        uint8_t rho = 0;
-        constexpr uint8_t kMaxRho = static_cast<uint8_t>(64 - HllSketch::kPrecision + 1);
-        if (!r.ReadU16(idx) || !r.ReadU8(rho) || idx >= HllSketch::kNumRegs || rho == 0 ||
-            rho > kMaxRho) {
-          return false;
-        }
-        out.hll.sparse.emplace_back(idx, rho);
-      }
-      return true;
-    }
-    case ReduceFunc::kQuantile: {
-      if (!r.ReadBool(out.quantile.is_compressed)) return false;
-      if (!out.quantile.is_compressed) {
-        uint64_t n = 0;
-        if (!r.ReadVarUint(n) || n > QuantileSketch::kExactLimit || n * 8 > r.Remaining()) {
-          return false;
-        }
-        out.quantile.exact_vals.reserve(static_cast<size_t>(n));
-        for (uint64_t i = 0; i < n; i++) {
-          double v = 0.0;
-          if (!r.ReadDouble(v)) return false;
-          out.quantile.exact_vals.push_back(v);
-        }
-        return true;
-      }
-      uint64_t n = 0;
-      if (!r.ReadVarUint(n) || n > 4096 || n * 16 > r.Remaining()) return false;
-      out.quantile.centroids.reserve(static_cast<size_t>(n));
-      for (uint64_t i = 0; i < n; i++) {
-        double m = 0.0, wt = 0.0;
-        if (!r.ReadDouble(m) || !r.ReadDouble(wt) || wt < 0.0) return false;
-        out.quantile.centroids.emplace_back(m, wt);
-      }
-      return true;
-    }
+      return !out.has_val || (r.ReadString(out.first_val, kMaxRpcPayloadBytes) && r.ReadDouble(out.first_sort_val));
+    case ReduceFunc::kCountDistinctish:
+      return ReadHllState(r, out.hll);
+    case ReduceFunc::kQuantile:
+      return ReadQuantileState(r, out.quantile);
   }
   return false;
 }
@@ -2008,64 +2006,63 @@ void EncodeAggMapResponse(const RpcAggMapResponse& resp, std::string& out) {
   out = w.TakeBuffer();
 }
 
+namespace {
+bool ReadAggCount(BinaryReader& r, uint64_t limit, uint64_t& count) {
+  return r.ReadVarUint(count) && count <= limit && count <= r.Remaining();
+}
+
+bool ReadAggFields(BinaryReader& r, std::vector<std::pair<std::string, std::string>>& fields, uint64_t limit) {
+  uint64_t count = 0;
+  if (!ReadAggCount(r, limit, count)) return false;
+  fields.reserve(static_cast<size_t>(count));
+  for (uint64_t i = 0; i < count; ++i) {
+    auto& [name, value] = fields.emplace_back();
+    if (!r.ReadString(name, kMaxErrorMsgBytes) || !r.ReadString(value, kMaxRpcPayloadBytes)) return false;
+  }
+  return true;
+}
+
+bool ReadAggEntry(BinaryReader& r, RpcAggRawRow& row) {
+  return r.ReadString(row.doc_id, kMaxRpcPayloadBytes) && ReadOptionalAggNumber(r, row.has_knn_dist, row.knn_dist) &&
+         ReadAggFields(r, row.fields, 65536);
+}
+
+bool ReadAggEntry(BinaryReader& r, PartialGroup& group) {
+  if (!r.ReadString(group.group_key, kMaxRpcPayloadBytes) || !ReadAggFields(r, group.key_fields, 1024)) return false;
+  uint64_t count = 0;
+  if (!ReadAggCount(r, 1024, count)) return false;
+  group.reducers.reserve(static_cast<size_t>(count));
+  for (uint64_t i = 0; i < count; ++i) {
+    if (!ReadPartialReducerState(r, group.reducers.emplace_back())) return false;
+  }
+  return true;
+}
+
+// Decode into the fresh reply in place. Only complete rows or groups survive a failed read.
+template <typename Entry>
+bool ReadAggEntries(BinaryReader& r, std::vector<Entry>& entries) {
+  uint64_t count = 0;
+  if (!ReadAggCount(r, kMaxRpcVecItems, count)) return false;
+  if (count == 0) return true;
+  entries.reserve(static_cast<size_t>(count));
+  for (uint64_t i = 0; i < count; ++i) {
+    if (!ReadAggEntry(r, entries.emplace_back())) {
+      entries.pop_back();
+      return false;
+    }
+  }
+  return true;
+}
+}  // namespace
+
 bool DecodeAggMapResponse(std::string_view data, RpcAggMapResponse& out) {
   out = RpcAggMapResponse{};
   BinaryReader r(data);
   if (!r.ReadBool(out.ok)) return false;
   if (!r.ReadString(out.error_msg, kMaxErrorMsgBytes)) return false;
   if (!r.ReadU8(out.mode) || out.mode > 1) return false;
-
-  if (out.mode == 0) {
-    uint64_t rcount = 0;
-    if (!r.ReadVarUint(rcount) || rcount > kMaxRpcVecItems || rcount > r.Remaining()) return false;
-    out.raw_rows.reserve(static_cast<size_t>(rcount));
-    for (uint64_t i = 0; i < rcount; i++) {
-      RpcAggRawRow row;
-      if (!r.ReadString(row.doc_id, kMaxRpcPayloadBytes)) return false;
-      if (!r.ReadBool(row.has_knn_dist)) return false;
-      if (row.has_knn_dist && !r.ReadDouble(row.knn_dist)) return false;
-      uint64_t fcount = 0;
-      if (!r.ReadVarUint(fcount) || fcount > 65536 || fcount > r.Remaining()) return false;
-      row.fields.reserve(static_cast<size_t>(fcount));
-      for (uint64_t f = 0; f < fcount; f++) {
-        std::string k, v;
-        if (!r.ReadString(k, kMaxErrorMsgBytes) || !r.ReadString(v, kMaxRpcPayloadBytes)) {
-          return false;
-        }
-        row.fields.emplace_back(std::move(k), std::move(v));
-      }
-      out.raw_rows.push_back(std::move(row));
-    }
-  } else {
-    uint64_t gcount = 0;
-    if (!r.ReadVarUint(gcount) || gcount > kMaxRpcVecItems || gcount > r.Remaining()) return false;
-    out.partial_groups.reserve(static_cast<size_t>(gcount));
-    for (uint64_t i = 0; i < gcount; i++) {
-      PartialGroup pg;
-      if (!r.ReadString(pg.group_key, kMaxRpcPayloadBytes)) return false;
-      uint64_t kfcount = 0;
-      if (!r.ReadVarUint(kfcount) || kfcount > 1024 || kfcount > r.Remaining()) return false;
-      pg.key_fields.reserve(static_cast<size_t>(kfcount));
-      for (uint64_t kf = 0; kf < kfcount; kf++) {
-        std::string k, v;
-        if (!r.ReadString(k, kMaxErrorMsgBytes) || !r.ReadString(v, kMaxRpcPayloadBytes)) {
-          return false;
-        }
-        pg.key_fields.emplace_back(std::move(k), std::move(v));
-      }
-      uint64_t rdc = 0;
-      if (!r.ReadVarUint(rdc) || rdc > 1024 || rdc > r.Remaining()) return false;
-      pg.reducers.reserve(static_cast<size_t>(rdc));
-      for (uint64_t ri = 0; ri < rdc; ri++) {
-        PartialReducerState st;
-        if (!ReadPartialReducerState(r, st)) return false;
-        pg.reducers.push_back(std::move(st));
-      }
-      out.partial_groups.push_back(std::move(pg));
-    }
-  }
-  if (!r.ReadBool(out.slot_moved)) return false;
-  return r.AtEnd();
+  const bool decoded = out.mode == 0 ? ReadAggEntries(r, out.raw_rows) : ReadAggEntries(r, out.partial_groups);
+  return decoded && r.ReadBool(out.slot_moved) && r.AtEnd();
 }
 
 void EncodeCursorRequest(const RpcCursorRequest& req, std::string& out) {
