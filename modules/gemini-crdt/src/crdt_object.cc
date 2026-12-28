@@ -1865,10 +1865,12 @@ class EventBuilder {
     CrdtErr e = Begin();
     if (e != CrdtErr::kOk) return e;
     Dot event;
-    if ((e = Next(&event)) != CrdtErr::kOk) return e;
+    e = Next(&event);
+    if (e != CrdtErr::kOk) return e;
     if (!live.empty()) d_->st.tombstones.emplace(event, MapSorted(live));
     reset(event);
-    if ((e = Commit(res)) != CrdtErr::kOk) return e;
+    e = Commit(res);
+    if (e != CrdtErr::kOk) return e;
     res->count = count;
     return CrdtErr::kOk;
   }
