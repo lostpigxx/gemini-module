@@ -30,7 +30,14 @@ class MaintainabilityTest(unittest.TestCase):
     def test_scope(self):
         for name in [CPP, HEADER, RUST, "modules/new/src/sub/test.hpp"]:
             self.assertTrue(gate.SOURCES.fullmatch(name))
-        for name in ["include/third_party/vendor.h", "modules/a/tests/test.cc", "ci/demo.py", "deps/code.cc"]:
+        for name in [
+            "include/third_party/vendor.h",
+            "include/mock_valkeymodule_io.h",
+            "include/gemini_fuzz_env.h",
+            "modules/a/tests/test.cc",
+            "ci/demo.py",
+            "deps/code.cc",
+        ]:
             self.assertFalse(gate.SOURCES.fullmatch(name))
 
     def test_old_debt_can_shrink_and_move_down_the_file(self):
@@ -116,6 +123,67 @@ class MaintainabilityTest(unittest.TestCase):
         errors = compare({CPP: function()}, {CPP: function(), RUST: body}).failures
         self.assertTrue(any(p == RUST and "cyclomatic_complexity" in reason for p, _, reason in errors))
 
+    def test_rust_cfg_test_items_are_excluded_without_shifting_prod_lines(self):
+        prod_before = b"fn before(x: i32) -> i32 { x + 1 }\n"
+        test_use = b"#[cfg(test)]\nuse std::collections::{HashMap, HashSet};\n"
+        test_helper = (
+            b"#[cfg(test)]\n"
+            b"fn test_array_helper(x: i32) -> [u8; 4] {\n"
+            b'  let _s = "}";\n'
+            b'  let _r = r#"}"#;\n'
+            b"  let _c = '}';\n"
+            b"  /* nested /* } */ comment */\n"
+            + b"  if x > 1 { return [0; 4]; }\n" * 26
+            + b"  [1; 4]\n"
+            b"}\n"
+        )
+        dup_body = "".join(f"    let v{i} = x + {i};\n" for i in range(18)).encode()
+        test_mod = (
+            b"#[cfg(test)]\n"
+            b"mod tests {\n"
+            b"  use super::*;\n"
+            b"  fn big_test(x: i32) {\n"
+            + b"    if x > 1 { return; }\n" * 26
+            + dup_body
+            + b"  }\n"
+            b"  fn big_test_dup(x: i32) {\n"
+            + dup_body
+            + b"  }\n"
+            b"}\n"
+        )
+        prod_after = b"fn after(x: i32) {\n" + b"  if x > 1 { return; }\n" * 26 + b"}\n"
+        base = {CPP: function(), RUST: prod_before}
+        # Only adding #[cfg(test)] items (even with high CCN or repeated test setup) must not fail or warn.
+        self.assertEqual(
+            compare(base, {**base, RUST: prod_before + test_use + test_helper + test_mod}),
+            gate.Findings(),
+        )
+        # Production function after #[cfg(test)] must still fail and report its exact line number.
+        combined = prod_before + test_use + test_helper + test_mod + prod_after
+        expected_line = (prod_before + test_use + test_helper + test_mod).count(b"\n") + 1
+        failures = compare(base, {**base, RUST: combined}).failures
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(failures[0][:2], (RUST, expected_line))
+        self.assertIn("after cyclomatic_complexity", failures[0][2])
+
+    def test_rust_non_pure_cfg_test_and_string_literals_are_not_stripped(self):
+        # cfg(any(test, ...)) and cfg(not(test)) can compile into production builds and must stay gated.
+        for attr in [b'#[cfg(any(test, feature = "bench"))]\n', b"#[cfg(not(test))]\n"]:
+            body = attr + b"fn prod_like(x: i32) {\n" + b"  if x > 1 { return; }\n" * 26 + b"}\n"
+            failures = compare({CPP: function()}, {CPP: function(), RUST: body}).failures
+            self.assertEqual(len(failures), 1)
+            self.assertIn("prod_like cyclomatic_complexity", failures[0][2])
+        # A string literal mentioning #[cfg(test)] must not mask the following function.
+        body = (
+            b'const TAG: &str = "#[cfg(test)]";\n'
+            b"fn real_prod(x: i32) {\n"
+            + b"  if x > 1 { return; }\n" * 26
+            + b"}\n"
+        )
+        failures = compare({CPP: function()}, {CPP: function(), RUST: body}).failures
+        self.assertEqual(len(failures), 1)
+        self.assertIn("real_prod cyclomatic_complexity", failures[0][2])
+
     def test_copy_from_unchanged_file_or_same_file(self):
         old = {CPP: function(lines=30)}
         copy = function("Other", lines=30).replace(b"  x +=", b"/* comment */  x+=")
@@ -157,9 +225,23 @@ class MaintainabilityTest(unittest.TestCase):
         self.assertFalse(compare(old, {HEADER: comment + function()}).failures)
 
     def test_empty_selection_and_suppression_fail_closed(self):
-        for files in [{}, {CPP: b"// #lizard forgive\n" + function()}]:
-            with self.assertRaises(ValueError):
-                gate.scan(files)
+        with self.assertRaisesRegex(ValueError, "no production functions"):
+            gate.scan({})
+        # Include a clean companion file so suppression cannot hide behind an empty-scan error.
+        for suppressed in [
+            {HEADER: function(), CPP: b"// #lizard forgive\n" + function()},
+            {HEADER: function(), CPP: b"/* GENERATED CODE */\n" + function()},
+            {HEADER: function(), RUST: b"// GENERATED CODE\nfn ok() {}\n"},
+        ]:
+            with self.assertRaisesRegex(ValueError, "suppression markers"):
+                gate.scan(suppressed)
+
+    def test_suppression_marker_text_inside_string_literal_is_allowed(self):
+        code = (
+            b'const char* Describe() { return "GENERATED CODE and #lizard forgive"; }\n'
+            + function()
+        )
+        self.assertEqual(compare({CPP: function()}, {CPP: code}), gate.Findings())
 
 
 class CheckoutTest(unittest.TestCase):
