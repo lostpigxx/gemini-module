@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### CRDT delta merges
+
+- Separate `CRDT.MERGE` recovery checks, change publication and context replies. Preserve the
+  distinction between an empty delta, a peer update and a change to the stored data.
+
 ### Search cluster request decoding (Phase 104)
 
 - Share binary parameter and slot range decoding across distributed `FT.SEARCH`, `FT.HYBRID` and

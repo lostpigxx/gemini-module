@@ -213,6 +213,25 @@ if {[catch {
   assert_err {rc $fd CRDT.DELTA src CONTEXT} "ERR syntax error*" "CONTEXT without a value"
   assert_err {rc $fd CRDT.MERGE dst} "ERR wrong number of arguments*" "MERGE arity"
 
+  # GMCD v2 SET with no dots or base and one peer (x) at write generation 1.
+  # Only the local write generation varies. A peer alone cannot create a key.
+  set prefix "GMCD[binary format c* {2 1 2 0 1 1 120 0 0}]"
+  set suffix [binary format c* {0 0 0 1 0 1 0 0 0}]
+  set merges_before [info_field $fd GeminiCRDT GeminiCRDT_merges]
+  set changed_before [info_field $fd GeminiCRDT GeminiCRDT_merges_changed]
+  foreach gen {0 1 1} changed {0 1 0} {
+    set delta "$prefix[binary format c $gen]$suffix"
+    set expected "GMCD[binary format c* [list 2 2 0 0 0 0 $gen 0 0]]"
+    set result [rc $fd CRDT.MERGE empty_set $delta]
+    assert_eq [kv_get $result changed] $changed "empty MERGE at generation $gen"
+    assert_eq [kv_get $result context] $expected "empty MERGE returns the committed generation"
+    assert_eq [rc $fd EXISTS empty_set] $gen "only a generation watermark creates the empty key"
+  }
+  assert_eq [info_field $fd GeminiCRDT GeminiCRDT_merges] [expr {$merges_before + 3}] "all accepted merges count"
+  assert_eq [info_field $fd GeminiCRDT GeminiCRDT_merges_changed] [expr {$changed_before + 1}] \
+    "only the committed generation counts as changed"
+  rc $fd DEL empty_set
+
   set info [rc $fd CRDT.INFO src]
   assert_eq [kv_get $info type] SET "INFO type"
   assert_eq [kv_get $info binding] ok "INFO binding"
@@ -386,6 +405,8 @@ if {[catch {
   rc $fd CRDT.SET.ADD n1 a
   rc $fd CRDT.SET.REM n1 zz
   rc $fd CRDT.COUNTER.INCRBY n2 1
+  assert_eq [kv_get [rc $fd CRDT.MERGE n2 [rc $fd CRDT.DELTA n2]] changed] 1 \
+    "a new peer context commits without a crdt.merge event"
   rc $fd CRDT.MERGE n3 $d0
   rc $fd CRDT.MERGE n3 $d0
   rc $fd CRDT.CLEAR n1
@@ -423,6 +444,8 @@ if {[catch {
   assert_err {rc $fd CRDT.SET.ADD kbcopy c} "CRDTKEY key was created under another key name or database*" \
     "COPY: local write rejected"
   assert_err {rc $fd CRDT.CLEAR kbcopy} "CRDTKEY*" "COPY: CLEAR rejected"
+  assert_err {rc $fd CRDT.MERGE kbcopy garbage} "ERR invalid CRDT payload*" "decode before checking binding"
+  assert_err {rc $fd CRDT.MERGE kbcopy [rc $fd CRDT.DELTA c]} "WRONGTYPE*" "check type before binding"
   assert_err {rc $fd CRDT.MERGE kbcopy $kb_delta} "CRDTKEY*" "COPY: MERGE rejected"
   assert_err {rc $fd CRDT.CONTEXT kbcopy} "CRDTKEY*" "COPY: CONTEXT rejected"
   assert_err {rc $fd CRDT.DELTA kbcopy} "CRDTKEY*" "COPY: DELTA rejected"
@@ -730,8 +753,12 @@ if {[catch {
   rc $fd CRDT.SET.ADD wk a
   set wk_d [rc $fd CRDT.DELTA wk]
   # First merge populates peer entry; subsequent replay is a true no-op (changed=0).
-  rc $fd CRDT.MERGE wk $wk_d
   set wfd [redis_connect 127.0.0.1 $port]
+  rc $wfd WATCH wk
+  assert_eq [kv_get [rc $fd CRDT.MERGE wk $wk_d] changed] 1 "self MERGE adds a peer context"
+  rc $wfd MULTI
+  rc $wfd CRDT.SET.CARD wk
+  assert_eq [rc $wfd EXEC] "(nil)" "WATCH aborts on a peer-only change"
   # 1. No-op MERGE (changed=0) must NOT abort WATCH.
   rc $wfd WATCH wk
   assert_eq [kv_get [rc $fd CRDT.MERGE wk $wk_d] changed] 0 "replay MERGE is no-op"
