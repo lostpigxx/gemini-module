@@ -985,6 +985,152 @@ TEST(ClusterCodecTest, Phase69PayloadsAndClusterHashSlotRoundTrip) {
   FuzzTrunc(sug_resp_buf, [](std::string_view v) { RpcSuggestResponse o; return DecodeSuggestResponse(v, o); });
 }
 
+TEST(ClusterCodecTest, AggregateReplyFieldLimitsAndFailurePrefix) {
+  for (bool grouped : {false, true}) {
+    SCOPED_TRACE(grouped);
+    RpcAggMapResponse in, out;
+    in.ok = true;
+    in.mode = grouped ? 1 : 0;
+    in.slot_moved = true;
+    in.raw_rows.resize(2);
+    in.partial_groups.resize(2);
+    in.raw_rows.front().doc_id = in.partial_groups.front().group_key = "first";
+    auto& fields = grouped ? in.partial_groups.back().key_fields : in.raw_rows.back().fields;
+    fields = {{"key", std::string("a\0b", 3)}, {"key", std::string(4097, 'v')}};
+    auto size = [&] { return grouped ? out.partial_groups.size() : out.raw_rows.size(); };
+    std::string wire;
+    auto decode = [&] {
+      EncodeAggMapResponse(in, wire);
+      return DecodeAggMapResponse(wire, out);
+    };
+
+    ASSERT_TRUE(decode());
+    ASSERT_EQ(size(), 2u);
+    EXPECT_EQ(grouped ? out.partial_groups.back().key_fields : out.raw_rows.back().fields, fields);
+    EXPECT_FALSE(DecodeAggMapResponse(wire + "x", out));
+    EXPECT_TRUE(out.slot_moved);
+    EXPECT_EQ(size(), 2u);
+    EXPECT_FALSE(DecodeAggMapResponse(std::string_view(wire).substr(0, wire.size() - 1), out));
+    EXPECT_FALSE(out.slot_moved);
+    EXPECT_EQ(size(), 2u);
+
+    // A cut inside a field must discard its entire row or group, even when reusing the output.
+    const size_t value = wire.find(fields.back().second);
+    ASSERT_NE(value, std::string::npos);
+    EXPECT_FALSE(DecodeAggMapResponse(std::string_view(wire).substr(0, value + 1), out));
+    ASSERT_EQ(size(), 1u);
+    EXPECT_EQ(grouped ? out.partial_groups.front().group_key : out.raw_rows.front().doc_id, "first");
+    fields.back().first.assign(4097, 'k');
+    EXPECT_FALSE(decode());
+    EXPECT_EQ(size(), 1u);
+    fields.back().first.resize(4096);
+    fields.resize(grouped ? 1024 : 65536);
+    ASSERT_TRUE(decode());
+    fields.emplace_back("extra", "");
+    EXPECT_FALSE(decode());
+    EXPECT_EQ(size(), 1u);
+  }
+}
+
+TEST(ClusterCodecTest, AggregateReplyOptionalNumbersAndReducerLimits) {
+  RpcAggMapResponse in, out;
+  in.ok = true;
+  in.raw_rows.resize(2);
+  const double inf = std::numeric_limits<double>::infinity();
+  auto decode = [&] {
+    std::string wire;
+    EncodeAggMapResponse(in, wire);
+    return DecodeAggMapResponse(wire, out);
+  };
+  in.raw_rows.back().knn_dist = inf;
+  ASSERT_TRUE(decode());
+  in.raw_rows.back().has_knn_dist = true;
+  EXPECT_FALSE(decode());
+  EXPECT_EQ(out.raw_rows.size(), 1u);
+
+  in.mode = 1;
+  in.partial_groups.resize(2);
+  auto& reducers = in.partial_groups.back().reducers;
+  reducers.resize(1);
+  auto& st = reducers.front();
+  st.first_val = std::string("t\0v", 3);
+  st.sum = st.min_val = st.max_val = st.first_sort_val = -inf;
+  for (auto op : {ReduceFunc::kMin, ReduceFunc::kMax, ReduceFunc::kSum, ReduceFunc::kFirstValue}) {
+    st.func = op;
+    st.has_val = false;
+    ASSERT_TRUE(decode());
+    st.has_val = true;
+    EXPECT_FALSE(decode());
+    EXPECT_EQ(out.partial_groups.size(), 1u);
+    EXPECT_TRUE(out.raw_rows.empty());
+  }
+  st.func = ReduceFunc::kStddev;
+  st.count = std::numeric_limits<uint64_t>::max();
+  st.m2 = -1.0;
+  EXPECT_FALSE(decode());
+  st.m2 = -0.0;
+  reducers.resize(1024);
+  ASSERT_TRUE(decode());
+  ASSERT_EQ(out.partial_groups.size(), 2u);
+  ASSERT_EQ(out.partial_groups.back().reducers.size(), 1024u);
+  EXPECT_EQ(out.partial_groups.back().reducers.front().count, std::numeric_limits<uint64_t>::max());
+  reducers.emplace_back();
+  EXPECT_FALSE(decode());
+  EXPECT_EQ(out.partial_groups.size(), 1u);
+  reducers.resize(1);
+  reducers.front().func = static_cast<ReduceFunc>(255);
+  EXPECT_FALSE(decode());
+}
+
+TEST(ClusterCodecTest, AggregateReplySketchWireBoundaries) {
+  RpcAggMapResponse in, out;
+  in.ok = true;
+  in.mode = 1;
+  in.partial_groups.resize(2);
+  auto& st = in.partial_groups.back().reducers.emplace_back();
+  auto check = [&](bool valid) {
+    std::string wire;
+    EncodeAggMapResponse(in, wire);
+    EXPECT_EQ(DecodeAggMapResponse(wire, out), valid);
+    EXPECT_EQ(out.partial_groups.size(), valid ? 2u : 1u);
+    if (valid) {
+      std::string round_trip;
+      EncodeAggMapResponse(out, round_trip);
+      EXPECT_EQ(round_trip, wire);
+    }
+  };
+  st.func = ReduceFunc::kCountDistinctish;
+  st.hll.sparse = {{0, 1}, {16383, 51}};
+  check(true);
+  st.hll.sparse.back().first = 16384;
+  check(false);
+  st.hll.is_dense = true;
+  st.hll.dense.assign(HllSketch::kNumRegs - 1, 1);
+  check(false);
+  st.hll.dense.push_back(0);
+  check(true);
+  st.hll.dense.push_back(0);
+  check(false);
+
+  st.func = ReduceFunc::kQuantile;
+  st.quantile.exact_vals.assign(QuantileSketch::kExactLimit, -1.0);
+  check(true);
+  st.quantile.exact_vals.back() = std::numeric_limits<double>::quiet_NaN();
+  check(false);
+  st.quantile.exact_vals.back() = 0.0;
+  st.quantile.exact_vals.push_back(1.0);
+  check(false);
+  st.quantile.is_compressed = true;
+  // The wire format accepts more centroids than the local compressor emits.
+  st.quantile.centroids.assign(4096, {1.5, 0.0});
+  check(true);
+  st.quantile.centroids.back().second = -1.0;
+  check(false);
+  st.quantile.centroids.back().second = 1.0;
+  st.quantile.centroids.emplace_back(2.5, 1.0);
+  check(false);
+}
+
 TEST(ClusterCodecTest, Phase70AggMapAndCursorCodecsAndFuzz) {
   // Cluster cursor ID node tag encoding
   std::string n0 = "0123456789abcdef0123456789abcdef01234567";
@@ -1038,7 +1184,7 @@ TEST(ClusterCodecTest, Phase70AggMapAndCursorCodecsAndFuzz) {
   EXPECT_EQ(areq_out.map_stages.size(), 1u);
   EXPECT_EQ(areq_out.groupby_stage.reducers.size(), 12u);
 
-  // RpcAggMapResponse mode=1 with all 12 reducer intermediate states (sparse & dense HLL, exact & centroid quantile)
+  // RpcAggMapResponse mode=1 with representative reducer states, including sparse HLL and compressed quantiles.
   RpcAggMapResponse aresp;
   aresp.ok = true;
   aresp.mode = 1;

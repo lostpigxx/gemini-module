@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Search aggregate shard replies (Phase 105)
+
+- Decode raw rows and partial groups in place for distributed `FT.AGGREGATE` and `FT.PROFILE`.
+  Share field validation and retain only complete entries when a shard reply is malformed.
+
 ### CRDT delta merges
 
 - Separate `CRDT.MERGE` recovery checks, change publication and context replies. Preserve the
