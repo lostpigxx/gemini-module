@@ -10,7 +10,7 @@
 
 | 模块 | 独立版本目标 | 当前证据与阻塞项 | 先派发 |
 |---|---|---|---|
-| [Bitmap](#bitmap) | `bitmap/v1.0.0` | 短时压力测试与主库、副本、RDB、AOF 摘要对照通过。缺独立包、冻结样本和三拓扑长测 | M1 验证 ID、游标、目标键覆盖 |
+| [Bitmap](#bitmap) | `bitmap/v1.0.0` | M1 源码单机双协议对照通过。短时压力测试与主库、副本、RDB、AOF 摘要对照通过。缺独立包、冻结样本和三拓扑长测 | M2 制作编码、导入和分块回放样本 |
 | [Bloom](#bloom) | `bloom/v1.0.0` | Cluster 诊断出现 BF 未命中、CMS 低于模型预期，原因未明。五类均缺成品验收 | C1 取证，B1–B5 分结构验证 |
 | [JSON](#json) | `json/v1.0.0` | 双 RESP 固定用例通过。Cluster 原始测试 4 次中 2 次版本不符 | C1 取证，J1 验证命令与失败语义 |
 
@@ -22,7 +22,7 @@
 
 | 模块 | 版本与独立包 | 专项 | 单机 | 主从 | Cluster | 升级与回退 | 运维与结论 |
 |---|---|---|---|---|---|---|---|
-| Bitmap | 待验 | M1–M3 待验 | 待验 | 待验 | 待验 | 待验 | 未放行 |
+| Bitmap | 待验 | M1 源码已测，成品及 M2–M3 待验 | 待验 | 待验 | 待验 | 待验 | 未放行 |
 | Bloom | 待验 | B1–B5 待验 | 待验 | 待验 | C2 阻塞 | 待验 | 未放行 |
 | JSON | 待验 | J1–J3 待验 | 待验 | 待验 | C2 阻塞 | 待验 | 未放行 |
 
@@ -105,6 +105,8 @@
 **已有证据。** 单键、同槽多键和导出路径明确。评估前，`RB.OP AND` 更改了目标内存复用路径，[Tcl 回归](https://github.com/lostpigxx/gemini-module/blob/8e5f938b2a1f8bfd088a0799f02befaeb06efd9f/modules/gemini-bitmap/tests/tcl/bitmap_test.tcl#L339)已经覆盖写入时的 TTL 和事件通知。
 
 基线单独运行了 [Bitmap 压力测试](https://github.com/lostpigxx/gemini-module/blob/8e5f938b2a1f8bfd088a0799f02befaeb06efd9f/ci/bitmap_heavy_soak_test.py)。768 MiB 上限、6 个工作线程、75 秒，执行 578,365 次操作。3,968 次集合对照零差异，发生 70 次淘汰，主库、副本、RDB、纯 AOF 恢复后摘要一致。混合负载采样 p99 为 3.33 ms，仅用于基线诊断。
+
+**M1 源码验证。** [SDK 双协议入口](../ci/sdk_compat_test.py)调用[独立集合对照](../ci/bitmap_commands.py)，按元素和类型核对结果。开关 `auto-optimize-on-op` 后分别验证覆盖写，检查源键、目标键、绝对到期时间及 `del` 事件数。在临时副本中把下一游标改成末值加一、删掉原地 AND 的 `del` 通知、让 2⁶³−1 提前转成字符串，三个反例均被拦截。成品仍需重验。
 
 | 编号 | 执行范围 | 交付与通过条件 |
 |---|---|---|
@@ -309,3 +311,5 @@ bash ci/run_full_soak.sh smoke --profile cluster-failover --seed 20261229 --keep
 | 2026-12-29 | JSON、Bloom，Cluster | 8e5f938，Linux ARM64，种子 20261229，见 [JSON](#json) 和 [Bloom](#bloom) | 原始测试与附加诊断均出现差异，尚不能判定已确认写入丢失 | 补齐逐命令回复和复制证据 |
 | 2026-12-29 | CRDT，评估后变更 | [68867b5 与评估快照的差异](https://github.com/lostpigxx/gemini-module/compare/8e5f938...68867b5) | 重构了 `Merge`、`ExtractDelta`、`CmdCompact` 并补充边界单测。仅核对变更，未在新提交重跑上述评估 | 在实际候选构建上复测收敛与恢复 |
 | 2026-12-29 | 规划决策，取代原分阶段发布建议 | [规划基线 957e531](https://github.com/lostpigxx/gemini-module/commit/957e531a40bc1528b0b55a365db24cd83db013e0)，仅更新计划 | 三个模块独立直发 1.0.0，不发 RC。三种拓扑必验，Bloom 五类全部纳入。其他对象维持 unstable。尚未执行成品验收 | 启动 V1、C1、Q1 与模块专项，按任务编号追加记录 |
+| 2026-12-29 | M1 Bitmap，命令、游标和覆盖写 | `codex/m1-bitmap-oracle`，基线 `72c508c` | 开始核对现有 SDK 和 Tcl 用例。尚未验证源码或成品 | 用独立集合在 RESP2 和 RESP3 下对照 ID 边界、分页和目标键副作用 |
+| 2026-12-29 | M1 Bitmap，单机源码验证 | `72c508c`，Linux ARM64 Release，Valkey 9.1.5，redis-py 6.1.0，`gemini_bitmap.so` SHA-256 `7e334714baa0994dcde8e6745af5e8a74b314197f83d36cac39d029c1cb1a383` | 仅加载 Bitmap 及配合镜像内其余八库的 SDK 双协议均通过，Tcl 339 项通过。[三个反例](#bitmap)均被拦截。未验 x86_64、正式包、主从或 Cluster | 推进 M2，T1 就绪后对独立包重跑 M1 |

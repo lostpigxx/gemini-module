@@ -14,10 +14,11 @@ Clean-room C++20 **64-bit Adaptive Roaring Bitmap** module for **Valkey 9.1.5+**
 > **Command Semantics**:
 > - `RB.NEXT key val` / `RB.PREV key val` are **inclusive** (`>= val` / `<= val`); `RB.RANK key val` counts elements `<= val` (closed interval).
 > - `RB.RANGE ... LIMIT offset count [REV]` applies `offset` in the selected traversal order (descending when `REV` is specified).
-> - `RB.SCAN key cursor ...` uses the next element value (inclusive lower bound) as cursor rather than a Redis hash-table cursor; `0` ends iteration.
+> - `RB.SCAN key cursor ...` always returns its cursor as a decimal Bulk String. It names the next element (inclusive lower bound). `"0"` ends iteration. The elements themselves follow the integer boundary above.
 > - `RB.RANGE` returns at most 100,000 values by default. Explicit counts are capped at 1,000,000. Advance the offset by the number returned to continue. `RB.SCAN` defaults to 100 values and caps `COUNT` at 100,000. Follow its cursor until zero.
 > - `DIFF` and `ANDNOT` subtract the union of the remaining inputs from the first.
 > - `RB.OP` and `RB.IMPORT` unconditionally overwrite `dest` regardless of its previous type (matching native `BITOP` / `SUNIONSTORE`).
+> - `RB.OP` reads all sources before replacing the destination, even when one of the sources is the destination. Replacing an existing key clears its TTL and emits one generic `del` notification. An empty result removes the destination. A missing destination emits no `del`. A source type error leaves the destination and its TTL unchanged.
 > - `RB.OPTIMIZE` compacts local container representations in place without changing logical content or `DEBUG DIGEST`, and is intentionally not replicated.
 > - `INFO GeminiBitmap` persistence fields: `rdb_saves`, `aof_rewrites`, `rdb_last_bgsave_status`, `aof_last_bgrewrite_status`, and `aof_rewrites_consecutive_failures` mirror the server's `INFO persistence` job counters in the parent process (including background `BGSAVE`/`BGREWRITEAOF`). `rdb_keys_saved_in_process` and `aof_keys_rewritten_in_process` count per-key module serialization callbacks executed in the main process only (e.g., foreground `SAVE`, `DUMP`, `MIGRATE`); forked child updates are not propagated back to the parent.
 

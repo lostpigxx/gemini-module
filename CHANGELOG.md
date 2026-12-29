@@ -10,6 +10,10 @@ All notable changes to `gemini-module` are documented in this file.
 
 - Updated the [shared tracker](doc/release-readiness.md) with independent 1.0.0 acceptance plans for Bitmap, Bloom and JSON, including all three deployment topologies and all five Bloom data structures. No release or version change was made.
 
+### Bitmap command regression coverage
+
+- The SDK suite checks Bitmap replies against Python sets over RESP2 and RESP3, including unsigned ID types, pagination, cursor termination and the effects of `RB.OP` on contents, TTLs and keyspace notifications.
+
 ### CRDT merge, delta extraction, and compaction decomposition
 
 - `gemini-crdt`: Decompose the last three `CCN > 25` functions in the module — `CrdtState::Merge` (CCN 178 → 15, NLOC 426 → 48), `CrdtState::ExtractDelta` (CCN 61 → 12, NLOC 139 → 26), and `CmdCompact` (CCN 66 → 16, NLOC 172 → 30) — into single-responsibility helpers with shared writer-reclamation checks (`WriterReclaimedIn`), clearing all `NLOC > 150` and `CCN > 25` violations in `gemini-crdt` with unchanged behavior.

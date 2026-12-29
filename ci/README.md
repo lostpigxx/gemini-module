@@ -91,6 +91,15 @@ stopped child using disposable instances. Run `python3 ci/runner_test.py` on Lin
 including fragmented INFO and HELLO, invalid RESP lengths and stale RDB or AOF counters. See the
 [investigation and validation report](../doc/ci-stability-2026-12-16.md).
 
+## Bitmap command regression cases
+
+`python3 ci/sdk_compat_test.py` runs the [Bitmap set checks](bitmap_commands.py) on both RESP2 and RESP3.
+They compare replies and stored IDs with Python sets, including order statistics, both directions of
+`RB.RANGE` and every `RB.SCAN` cursor through the final `"0"`. The same `RB.OP` cases run with
+`GeminiBitmap.auto-optimize-on-op` off and on to exercise both in-place AND and general replacement.
+Each case checks expiration and counts destination `del` events up to a marker on the same subscription.
+The suite restores both module and notification settings.
+
 ## JSON command regression cases
 
 Run `python3 ci/sdk_compat_test.py` with all nine modules built in `build/` and Valkey 9.1.5 on PATH.
