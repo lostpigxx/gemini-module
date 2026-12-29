@@ -911,158 +911,168 @@ int ReplyCompact(ValkeyModuleCtx* ctx, uint64_t write_gen, uint64_t folded_gen, 
   return ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(reclaimed));
 }
 
-int CmdCompact(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  ValkeyModule_AutoMemory(ctx);
-  if (argc < 2 || argc > 4) {
-    if (argc < 2) return ValkeyModule_WrongArity(ctx);
-    return ValkeyModule_ReplyWithError(ctx, kErrSyntax);
+enum class CompactMode { kSafe, kForce, kAdvance, kFold };
+
+struct CompactArgs {
+  CompactMode mode = CompactMode::kSafe;
+  uint64_t gen = 0;
+};
+
+// Parses `CRDT.COMPACT key [FORCE | ADVANCE gen | FOLD gen]`.
+// On failure replies directly to `ctx` with the exact arity/syntax/integer error and returns false.
+bool ParseCompactArgs(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc, CompactArgs* out) {
+  *out = CompactArgs{};
+  if (argc < 2) {
+    ValkeyModule_WrongArity(ctx);
+    return false;
   }
-  enum class Mode { kSafe, kForce, kAdvance, kFold };
-  Mode mode = Mode::kSafe;
-  uint64_t arg_gen = 0;
+  if (argc > 4) {
+    ValkeyModule_ReplyWithError(ctx, kErrSyntax);
+    return false;
+  }
   if (argc == 3) {
-    if (!EqIgnoreCase(ArgView(argv[2]), "FORCE")) return ValkeyModule_ReplyWithError(ctx, kErrSyntax);
-    mode = Mode::kForce;
-  } else if (argc == 4) {
+    if (!EqIgnoreCase(ArgView(argv[2]), "FORCE")) {
+      ValkeyModule_ReplyWithError(ctx, kErrSyntax);
+      return false;
+    }
+    out->mode = CompactMode::kForce;
+    return true;
+  }
+  if (argc == 4) {
     if (EqIgnoreCase(ArgView(argv[2]), "ADVANCE")) {
-      mode = Mode::kAdvance;
+      out->mode = CompactMode::kAdvance;
     } else if (EqIgnoreCase(ArgView(argv[2]), "FOLD")) {
-      mode = Mode::kFold;
+      out->mode = CompactMode::kFold;
     } else {
-      return ValkeyModule_ReplyWithError(ctx, kErrSyntax);
+      ValkeyModule_ReplyWithError(ctx, kErrSyntax);
+      return false;
     }
     int64_t g = 0;
     if (!ParseI64(argv[3], &g) || g < 0 || static_cast<uint64_t>(g) > kMaxGeneration) {
-      return ValkeyModule_ReplyWithError(ctx, kErrNotInteger);
+      ValkeyModule_ReplyWithError(ctx, kErrNotInteger);
+      return false;
     }
-    arg_gen = static_cast<uint64_t>(g);
+    out->gen = static_cast<uint64_t>(g);
   }
+  return true;
+}
 
-  int flags = Flags(ctx);
-  bool replay = FromPrimaryOrLoading(flags);
-  if (mode == Mode::kAdvance || mode == Mode::kFold) {
-    if (IsReplicaNode(flags) && !replay) return ValkeyModule_ReplyWithError(ctx, kErrReadonly);
-    if (!replay && GetCrdtConfig().site_id.empty()) return ValkeyModule_ReplyWithError(ctx, kErrNoSite);
-  } else {
-    if (IsReplicaNode(flags)) return ValkeyModule_ReplyWithError(ctx, kErrReadonly);
-    if (GetCrdtConfig().site_id.empty()) return ValkeyModule_ReplyWithError(ctx, kErrNoSite);
-  }
+void RecordAndReplicateFold(ValkeyModuleCtx* ctx, ValkeyModuleString* key, uint64_t target_fg, size_t reclaimed) {
+  ValkeyModule_Replicate(ctx, "CRDT.COMPACT", "scl", key, "FOLD", static_cast<long long>(target_fg));
+  auto& m = GetCrdtMetrics();
+  m.writers_reclaimed.fetch_add(reclaimed, std::memory_order_relaxed);
+  m.writer_compactions.fetch_add(1, std::memory_order_relaxed);
+}
 
-  OpenedKey k;
-  if (!OpenCrdtKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE, &k)) return VALKEYMODULE_OK;
-  if (!k.obj) return ReplyCompact(ctx, 0, 0, 0);
-  if (!BindingMatches(ctx, argv[1], k.obj)) return ReplyBindingMismatch(ctx);
-  CrdtObject* obj = k.obj;
-  const std::string& site = GetCrdtConfig().site_id;
-  size_t reclaimed = 0;
-
-  if (mode == Mode::kAdvance) {
-    if (!replay && arg_gen > obj->write_gen) {
-      if (NeedsBaselineRecovery(obj, site)) {
-        GetCrdtMetrics().stale_base_rejections.fetch_add(1, std::memory_order_relaxed);
-        return ValkeyModule_ReplyWithError(ctx, kErrStale);
-      }
-      if (arg_gen > obj->folded_gen + 1) {
-        if (arg_gen > obj->write_gen + 1 || !obj->GenerationStable(site, arg_gen - 1, arg_gen - 2)) {
-          return ValkeyModule_ReplyWithError(ctx, "ERR CRDT generation is not stable across peers");
-        }
-      }
+// Executes `CRDT.COMPACT key ADVANCE <gen>`. Rejects unstable or unrecovered client advances
+// without modifying `obj`. Replicates and notifies only when `write_gen` actually advances.
+int ExecuteCompactAdvance(ValkeyModuleCtx* ctx, ValkeyModuleString* key, CrdtObject* obj, const std::string& site,
+                          uint64_t arg_gen, bool replay) {
+  if (!replay && arg_gen > obj->write_gen) {
+    if (NeedsBaselineRecovery(obj, site)) {
+      GetCrdtMetrics().stale_base_rejections.fetch_add(1, std::memory_order_relaxed);
+      return ValkeyModule_ReplyWithError(ctx, kErrStale);
     }
-    if (obj->ApplyAdvance(arg_gen)) {
-      ValkeyModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "ADVANCE", static_cast<long long>(arg_gen));
-      SignalModified(ctx, argv[1]);
-      Notify(ctx, "crdt.compact", argv[1]);
-    }
-    return ReplyCompact(ctx, obj->write_gen, obj->folded_gen, 0);
-  }
-
-  if (mode == Mode::kFold) {
-    if (arg_gen > obj->folded_gen && (arg_gen >= kMaxGeneration || obj->write_gen < arg_gen + 1)) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR CRDT fold generation requires write_gen >= folded_gen + 1");
-    }
-    if (!replay && arg_gen > obj->folded_gen) {
-      if (NeedsBaselineRecovery(obj, site)) {
-        GetCrdtMetrics().stale_base_rejections.fetch_add(1, std::memory_order_relaxed);
-        return ValkeyModule_ReplyWithError(ctx, kErrStale);
-      }
-      if (arg_gen > MaxStableFoldTarget(obj, site)) {
+    if (arg_gen > obj->folded_gen + 1) {
+      if (arg_gen > obj->write_gen + 1 || !obj->GenerationStable(site, arg_gen - 1, arg_gen - 2)) {
         return ValkeyModule_ReplyWithError(ctx, "ERR CRDT generation is not stable across peers");
       }
-      AutoCollect(ctx, argv[1], obj, site);
     }
-    bool changed = false;
-    reclaimed = obj->FoldGeneration(arg_gen, &changed);
-    if (changed) {
-      ValkeyModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "FOLD", static_cast<long long>(arg_gen));
-      SignalModified(ctx, argv[1]);
-      auto& m = GetCrdtMetrics();
-      m.writers_reclaimed.fetch_add(reclaimed, std::memory_order_relaxed);
-      m.writer_compactions.fetch_add(1, std::memory_order_relaxed);
-      Notify(ctx, "crdt.compact", argv[1]);
-    }
-    return ReplyCompact(ctx, obj->write_gen, obj->folded_gen, reclaimed);
   }
-
-  if (mode == Mode::kForce) {
-    if (obj->folded_gen + 2 > kMaxGeneration) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR CRDT generation limit reached");
-    }
-    bool compact_changed = false;
-    uint64_t next_fg = obj->folded_gen + 1;
-    uint64_t need_wg = std::max(obj->write_gen, next_fg + 1);
-    if (obj->ApplyAdvance(need_wg)) {
-      ValkeyModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "ADVANCE", static_cast<long long>(need_wg));
-      compact_changed = true;
-    }
-    // Collect any tombstones in gen <= next_fg so writers with no live dots can be reclaimed.
-    CausalContext force_floor;
-    for (const auto& [w, list] : obj->ctx.Writers()) {
-      if (!list.empty() && obj->tables.Writer(w).gen <= next_fg) force_floor.SetWriterList(w, list);
-    }
-    if (obj->HasTombstoneIn(force_floor)) {
-      CausalContext eff;
-      bool gc_changed = false;
-      size_t gc_removed = obj->ApplyFloor(force_floor, &eff, &gc_changed);
-      if (gc_changed) {
-        std::string enc;
-        EncodeContext(obj->tables, eff, &enc);
-        ValkeyModule_Replicate(ctx, "CRDT.GC", "scb", argv[1], "FLOOR", enc.data(), enc.size());
-        SignalModified(ctx, argv[1]);
-        GetCrdtMetrics().tombstones_collected.fetch_add(gc_removed, std::memory_order_relaxed);
-        Notify(ctx, "crdt.gc", argv[1]);
-      }
-    }
-    bool fold_changed = false;
-    reclaimed = obj->FoldGeneration(next_fg, &fold_changed);
-    if (fold_changed) {
-      ValkeyModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "FOLD", static_cast<long long>(next_fg));
-      auto& m = GetCrdtMetrics();
-      m.writers_reclaimed.fetch_add(reclaimed, std::memory_order_relaxed);
-      m.writer_compactions.fetch_add(1, std::memory_order_relaxed);
-      compact_changed = true;
-    }
-    if (compact_changed) {
-      SignalModified(ctx, argv[1]);
-      Notify(ctx, "crdt.compact", argv[1]);
-    }
-    return ReplyCompact(ctx, obj->write_gen, obj->folded_gen, reclaimed);
+  if (obj->ApplyAdvance(arg_gen)) {
+    ValkeyModule_Replicate(ctx, "CRDT.COMPACT", "scl", key, "ADVANCE", static_cast<long long>(arg_gen));
+    SignalModified(ctx, key);
+    Notify(ctx, "crdt.compact", key);
   }
+  return ReplyCompact(ctx, obj->write_gen, obj->folded_gen, 0);
+}
 
-  // Safe mode: block until a locally deleted multi-site key recovers its baseline & peer membership.
+// Executes `CRDT.COMPACT key FOLD <gen>`. Validates generation invariants and stability before
+// collecting tombstones and folding `obj`. Leaves `obj` unchanged on rejection.
+int ExecuteCompactFold(ValkeyModuleCtx* ctx, ValkeyModuleString* key, CrdtObject* obj, const std::string& site,
+                       uint64_t arg_gen, bool replay) {
+  if (arg_gen > obj->folded_gen && (arg_gen >= kMaxGeneration || obj->write_gen < arg_gen + 1)) {
+    return ValkeyModule_ReplyWithError(ctx, "ERR CRDT fold generation requires write_gen >= folded_gen + 1");
+  }
+  if (!replay && arg_gen > obj->folded_gen) {
+    if (NeedsBaselineRecovery(obj, site)) {
+      GetCrdtMetrics().stale_base_rejections.fetch_add(1, std::memory_order_relaxed);
+      return ValkeyModule_ReplyWithError(ctx, kErrStale);
+    }
+    if (arg_gen > MaxStableFoldTarget(obj, site)) {
+      return ValkeyModule_ReplyWithError(ctx, "ERR CRDT generation is not stable across peers");
+    }
+    AutoCollect(ctx, key, obj, site);
+  }
+  bool changed = false;
+  size_t reclaimed = obj->FoldGeneration(arg_gen, &changed);
+  if (changed) {
+    RecordAndReplicateFold(ctx, key, arg_gen, reclaimed);
+    SignalModified(ctx, key);
+    Notify(ctx, "crdt.compact", key);
+  }
+  return ReplyCompact(ctx, obj->write_gen, obj->folded_gen, reclaimed);
+}
+
+// Executes `CRDT.COMPACT key FORCE`: advances `write_gen` if needed, collects tombstones up to
+// `folded_gen + 1`, and force-folds one generation without waiting for `GenerationStable`.
+int ExecuteCompactForce(ValkeyModuleCtx* ctx, ValkeyModuleString* key, CrdtObject* obj) {
+  if (obj->folded_gen + 2 > kMaxGeneration) {
+    return ValkeyModule_ReplyWithError(ctx, "ERR CRDT generation limit reached");
+  }
+  bool compact_changed = false;
+  uint64_t next_fg = obj->folded_gen + 1;
+  uint64_t need_wg = std::max(obj->write_gen, next_fg + 1);
+  if (obj->ApplyAdvance(need_wg)) {
+    ValkeyModule_Replicate(ctx, "CRDT.COMPACT", "scl", key, "ADVANCE", static_cast<long long>(need_wg));
+    compact_changed = true;
+  }
+  // Collect any tombstones in gen <= next_fg so writers with no live dots can be reclaimed.
+  CausalContext force_floor;
+  for (const auto& [w, list] : obj->ctx.Writers()) {
+    if (!list.empty() && obj->tables.Writer(w).gen <= next_fg) force_floor.SetWriterList(w, list);
+  }
+  if (obj->HasTombstoneIn(force_floor)) {
+    CausalContext eff;
+    bool gc_changed = false;
+    size_t gc_removed = obj->ApplyFloor(force_floor, &eff, &gc_changed);
+    if (gc_changed) {
+      std::string enc;
+      EncodeContext(obj->tables, eff, &enc);
+      ValkeyModule_Replicate(ctx, "CRDT.GC", "scb", key, "FLOOR", enc.data(), enc.size());
+      SignalModified(ctx, key);
+      GetCrdtMetrics().tombstones_collected.fetch_add(gc_removed, std::memory_order_relaxed);
+      Notify(ctx, "crdt.gc", key);
+    }
+  }
+  bool fold_changed = false;
+  size_t reclaimed = obj->FoldGeneration(next_fg, &fold_changed);
+  if (fold_changed) {
+    RecordAndReplicateFold(ctx, key, next_fg, reclaimed);
+    compact_changed = true;
+  }
+  if (compact_changed) {
+    SignalModified(ctx, key);
+    Notify(ctx, "crdt.compact", key);
+  }
+  return ReplyCompact(ctx, obj->write_gen, obj->folded_gen, reclaimed);
+}
+
+// Executes safe `CRDT.COMPACT key`: blocks while baseline recovery is pending, otherwise advances
+// and folds as far as `GenerationStable` allows across up to 3 passes without spinning idle keys.
+int ExecuteCompactSafe(ValkeyModuleCtx* ctx, ValkeyModuleString* key, CrdtObject* obj, const std::string& site) {
   if (NeedsBaselineRecovery(obj, site)) {
     return ReplyCompact(ctx, obj->write_gen, obj->folded_gen, 0);
   }
-  // Advance write_gen / fold as far as GenerationStable allows, without spinning idle keys.
-  // Up to 3 passes handle both fresh keys (wg=0,fg=0 -> wg=2,fg=1) and recreated single-site keys
-  // (wg=g,fg=0 with writers at gen=g -> catch-up fg to g-1, advance+fold to g, advance+fold to g+1).
   bool compact_changed = false;
+  size_t reclaimed = 0;
   for (int pass = 0; pass < 3; ++pass) {
     bool has_work_cur = obj->WritersInGen(obj->folded_gen) > 0 || obj->ReclaimableWritersBelow(obj->folded_gen) > 0;
     if (obj->write_gen == obj->folded_gen) {
       if (!has_work_cur || obj->folded_gen >= kMaxGeneration) break;
       uint64_t next_wg = obj->folded_gen + 1;
       if (obj->ApplyAdvance(next_wg)) {
-        ValkeyModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "ADVANCE", static_cast<long long>(next_wg));
+        ValkeyModule_Replicate(ctx, "CRDT.COMPACT", "scl", key, "ADVANCE", static_cast<long long>(next_wg));
         compact_changed = true;
       }
     }
@@ -1071,28 +1081,59 @@ int CmdCompact(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
       if (!has_work_cur && obj->WritersInGen(obj->folded_gen + 1) == 0) break;
       uint64_t next_wg = obj->folded_gen + 2;
       if (obj->ApplyAdvance(next_wg)) {
-        ValkeyModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "ADVANCE", static_cast<long long>(next_wg));
+        ValkeyModule_Replicate(ctx, "CRDT.COMPACT", "scl", key, "ADVANCE", static_cast<long long>(next_wg));
         compact_changed = true;
       }
     }
     uint64_t target_fg = MaxStableFoldTarget(obj, site);
     if (target_fg <= obj->folded_gen) break;
-    AutoCollect(ctx, argv[1], obj, site);
+    AutoCollect(ctx, key, obj, site);
     bool fold_changed = false;
     size_t rec = obj->FoldGeneration(target_fg, &fold_changed);
     if (!fold_changed) break;
-    ValkeyModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "FOLD", static_cast<long long>(target_fg));
-    auto& m = GetCrdtMetrics();
-    m.writers_reclaimed.fetch_add(rec, std::memory_order_relaxed);
-    m.writer_compactions.fetch_add(1, std::memory_order_relaxed);
+    RecordAndReplicateFold(ctx, key, target_fg, rec);
     compact_changed = true;
     reclaimed += rec;
   }
   if (compact_changed) {
-    SignalModified(ctx, argv[1]);
-    Notify(ctx, "crdt.compact", argv[1]);
+    SignalModified(ctx, key);
+    Notify(ctx, "crdt.compact", key);
   }
   return ReplyCompact(ctx, obj->write_gen, obj->folded_gen, reclaimed);
+}
+
+int CmdCompact(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  ValkeyModule_AutoMemory(ctx);
+  CompactArgs args;
+  if (!ParseCompactArgs(ctx, argv, argc, &args)) return VALKEYMODULE_OK;
+
+  int flags = Flags(ctx);
+  bool replay = FromPrimaryOrLoading(flags);
+  bool deterministic = (args.mode == CompactMode::kAdvance || args.mode == CompactMode::kFold);
+  if (IsReplicaNode(flags) && (!deterministic || !replay)) {
+    return ValkeyModule_ReplyWithError(ctx, kErrReadonly);
+  }
+  if ((!deterministic || !replay) && GetCrdtConfig().site_id.empty()) {
+    return ValkeyModule_ReplyWithError(ctx, kErrNoSite);
+  }
+
+  OpenedKey k;
+  if (!OpenCrdtKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE, &k)) return VALKEYMODULE_OK;
+  if (!k.obj) return ReplyCompact(ctx, 0, 0, 0);
+  if (!BindingMatches(ctx, argv[1], k.obj)) return ReplyBindingMismatch(ctx);
+  const std::string& site = GetCrdtConfig().site_id;
+
+  switch (args.mode) {
+    case CompactMode::kAdvance:
+      return ExecuteCompactAdvance(ctx, argv[1], k.obj, site, args.gen, replay);
+    case CompactMode::kFold:
+      return ExecuteCompactFold(ctx, argv[1], k.obj, site, args.gen, replay);
+    case CompactMode::kForce:
+      return ExecuteCompactForce(ctx, argv[1], k.obj);
+    case CompactMode::kSafe:
+      return ExecuteCompactSafe(ctx, argv[1], k.obj, site);
+  }
+  return VALKEYMODULE_OK;
 }
 
 int CmdInfo(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {

@@ -1899,4 +1899,182 @@ TEST(CrdtObjectTest, V2UnrecoveredPreFoldResetRejectedForCounterAndMap) {
   EXPECT_EQ(old_map.MapSet(oenv, {{"cnt", "overwrite"}}, &d, &r), CrdtErr::kStale);
 }
 
+TEST(CrdtObjectTest, MergeTombstoneConflictGenFilterAndPeerOnlyDataChanged) {
+  CrdtObject st(CrdtType::kSet);
+  st.write_gen = 2;
+  st.folded_gen = 1;
+  uint32_t w_old = st.tables.InternWriter("s1", 0, 1);
+  uint32_t w_cur = st.tables.InternWriter("s1", 1, 2);
+  uint32_t w_rem = st.tables.InternWriter("s2", 1, 3);
+  st.ctx.AddRange(w_old, 0, 10);
+  st.ctx.AddRange(w_cur, 0, 20);
+  st.ctx.AddRange(w_rem, 0, 30);
+  st.tombstones[Dot{w_rem, 30}] = DotList{Dot{w_old, 10}, Dot{w_cur, 15}};
+
+  // Missing a pre-fold dot (gen=0 < folded_gen=1) in incoming D_r is NOT counted as a real conflict.
+  Delta d_prefold;
+  d_prefold.st.type = CrdtType::kSet;
+  d_prefold.st.InitPayload(CrdtType::kSet);
+  d_prefold.st.write_gen = 2;
+  d_prefold.st.folded_gen = 1;
+  uint32_t dw_cur = d_prefold.st.tables.InternWriter("s1", 1, 2);
+  uint32_t dw_rem = d_prefold.st.tables.InternWriter("s2", 1, 3);
+  d_prefold.st.ctx.AddRange(dw_cur, 0, 20);
+  d_prefold.st.ctx.AddRange(dw_rem, 0, 30);
+  d_prefold.st.tombstones[Dot{dw_rem, 30}] = DotList{Dot{dw_cur, 15}};
+
+  MergeStats ms;
+  ASSERT_EQ(st.Merge(d_prefold, &ms), CrdtErr::kOk);
+  EXPECT_EQ(ms.dot_conflicts, 0u);
+  EXPECT_FALSE(ms.changed);
+  EXPECT_FALSE(ms.data_changed);
+
+  // An extra dot at gen >= folded_gen in incoming D_r counts as a real conflict and unions into tombstones.
+  Delta d_real;
+  d_real.st.type = CrdtType::kSet;
+  d_real.st.InitPayload(CrdtType::kSet);
+  d_real.st.write_gen = 2;
+  d_real.st.folded_gen = 1;
+  uint32_t rw_cur = d_real.st.tables.InternWriter("s1", 1, 2);
+  uint32_t rw_rem = d_real.st.tables.InternWriter("s2", 1, 3);
+  d_real.st.ctx.AddRange(rw_cur, 0, 20);
+  d_real.st.ctx.AddRange(rw_rem, 0, 30);
+  d_real.st.tombstones[Dot{rw_rem, 30}] = DotList{Dot{rw_cur, 15}, Dot{rw_cur, 18}};
+
+  MergeStats ms_real;
+  ASSERT_EQ(st.Merge(d_real, &ms_real), CrdtErr::kOk);
+  EXPECT_EQ(ms_real.dot_conflicts, 1u);
+  EXPECT_TRUE(ms_real.changed);
+  EXPECT_TRUE(ms_real.data_changed);
+  EXPECT_EQ(st.tombstones.at(Dot{w_rem, 30}).size(), 3u);
+
+  // Peer-only delta advances peers without changing payload, ctx, tombstones, or watermarks.
+  Delta d_peer;
+  d_peer.st.type = CrdtType::kSet;
+  d_peer.st.InitPayload(CrdtType::kSet);
+  d_peer.st.write_gen = 2;
+  d_peer.st.folded_gen = 1;
+  uint32_t ps = d_peer.st.tables.InternSite("s3");
+  d_peer.st.peers[ps].write_gen = 2;
+
+  MergeStats ms_peer;
+  ASSERT_EQ(st.Merge(d_peer, &ms_peer), CrdtErr::kOk);
+  EXPECT_TRUE(ms_peer.changed);
+  EXPECT_FALSE(ms_peer.data_changed);
+  EXPECT_EQ(ms_peer.dot_conflicts, 0u);
+}
+
+TEST(CrdtObjectTest, ExtractDeltaUpgradesToFullWhenRequesterHasReclaimedWriter) {
+  CrdtObject st(CrdtType::kSet);
+  st.write_gen = 2;
+  st.folded_gen = 1;
+  uint32_t w_cur = st.tables.InternWriter("s1", 1, 2);
+  st.ctx.AddRange(w_cur, 0, 10);
+  st.AddSetDot("live", Dot{w_cur, 10});
+
+  // Requester matches folded_gen=1 and includes gc_floor (empty), but still carries a gen=0 writer
+  // that `st` has already reclaimed. ExtractDelta must upgrade to FULL so the requester drops it.
+  ContextMsg cq;
+  cq.write_gen = 2;
+  cq.folded_gen = 1;
+  uint32_t cw_old = cq.tables.InternWriter("s1", 0, 1);
+  uint32_t cw_cur = cq.tables.InternWriter("s1", 1, 2);
+  cq.ctx.AddRange(cw_old, 0, 5);
+  cq.ctx.AddRange(cw_cur, 0, 10);
+
+  Delta out;
+  ASSERT_EQ(st.ExtractDelta(&cq, "s1", &out), CrdtErr::kOk);
+  EXPECT_TRUE(out.full);
+  EXPECT_TRUE(out.base.Empty());
+
+  // Without the reclaimed gen=0 writer, the same requester receives an incremental (non-full) delta.
+  ContextMsg cq_clean;
+  cq_clean.write_gen = 2;
+  cq_clean.folded_gen = 1;
+  uint32_t cc_cur = cq_clean.tables.InternWriter("s1", 1, 2);
+  cq_clean.ctx.AddRange(cc_cur, 0, 10);
+
+  Delta out_inc;
+  ASSERT_EQ(st.ExtractDelta(&cq_clean, "s1", &out_inc), CrdtErr::kOk);
+  EXPECT_FALSE(out_inc.full);
+}
+
+TEST(CrdtObjectTest, MergeFullDeltaDropsReclaimedWritersAndCreditsLimits) {
+  CrdtObject st(CrdtType::kSet);
+  st.write_gen = 1;
+  st.folded_gen = 0;
+  uint32_t w_drop = st.tables.InternWriter("s1", 0, 1);
+  uint32_t w_keep = st.tables.InternWriter("s1", 1, 2);
+  st.ctx.AddRange(w_drop, 0, 10);
+  st.ctx.AddRange(w_keep, 0, 20);
+  st.AddSetDot("old", Dot{w_drop, 10});
+  st.AddSetDot("keep", Dot{w_keep, 20});
+  st.tombstones[Dot{w_keep, 19}] = DotList{Dot{w_drop, 5}, Dot{w_keep, 15}};
+  st.tombstones[Dot{w_drop, 9}] = DotList{Dot{w_drop, 8}};
+
+  Delta full;
+  full.full = true;
+  full.st.type = CrdtType::kSet;
+  full.st.InitPayload(CrdtType::kSet);
+  full.st.write_gen = 2;
+  full.st.folded_gen = 1;
+  uint32_t dw_keep = full.st.tables.InternWriter("s1", 1, 2);
+  full.st.ctx.AddRange(dw_keep, 0, 20);
+  full.st.AddSetDot("keep", Dot{dw_keep, 20});
+
+  MergeStats ms;
+  std::vector<uint32_t> remap;
+  ASSERT_EQ(st.Merge(full, &ms, &remap), CrdtErr::kOk);
+  EXPECT_TRUE(ms.changed);
+  EXPECT_TRUE(ms.data_changed);
+  ASSERT_EQ(remap.size(), 2u);
+  EXPECT_EQ(remap[w_drop], CrdtState::kDropWriter);
+  EXPECT_NE(remap[w_keep], CrdtState::kDropWriter);
+  EXPECT_EQ(st.SetCard(), 1u);
+  EXPECT_EQ(st.tables.WriterCount(), 1u);
+  // Tombstone keyed by dropped writer was removed; surviving tombstone pruned the dropped dot.
+  ASSERT_EQ(st.tombstones.size(), 1u);
+  EXPECT_EQ(st.tombstones.begin()->second.size(), 1u);
+  std::string why;
+  EXPECT_TRUE(st.CheckInvariants(&why)) << why;
+
+  // Limit crediting: fill `lim` to kMaxWriters using gen=0 writers; a FULL delta at folded_gen=1
+  // that reclaims all gen=0 writers and adds 1 gen=1 writer succeeds, while kMaxWriters+1 fails atomically.
+  CrdtObject lim(CrdtType::kSet);
+  for (uint64_t i = 0; i < kMaxWriters; ++i) {
+    uint32_t w = lim.tables.InternWriter("s1", 0, i + 1);
+    lim.ctx.AddRange(w, 0, 1);
+  }
+  Delta ok_d;
+  ok_d.full = true;
+  ok_d.st.type = CrdtType::kSet;
+  ok_d.st.InitPayload(CrdtType::kSet);
+  ok_d.st.write_gen = 2;
+  ok_d.st.folded_gen = 1;
+  uint32_t ow = ok_d.st.tables.InternWriter("s2", 1, 999);
+  ok_d.st.ctx.AddRange(ow, 0, 1);
+
+  // First check atomic rejection when all kMaxWriters gen=0 writers remain unreclaimed (present in
+  // over_d.st.ctx) and a new gen=1 writer would push the total to kMaxWriters + 1.
+  Delta over_d;
+  over_d.full = true;
+  over_d.st.type = CrdtType::kSet;
+  over_d.st.InitPayload(CrdtType::kSet);
+  over_d.st.write_gen = 2;
+  over_d.st.folded_gen = 1;
+  for (uint64_t i = 0; i < kMaxWriters; ++i) {
+    uint32_t w = over_d.st.tables.InternWriter("s1", 0, i + 1);
+    over_d.st.ctx.AddRange(w, 0, 1);
+  }
+  uint32_t extra_w = over_d.st.tables.InternWriter("s2", 1, 999);
+  over_d.st.ctx.AddRange(extra_w, 0, 1);
+  const auto before_bytes = StateBytes(lim);
+  EXPECT_EQ(lim.Merge(over_d, &ms), CrdtErr::kWriterLimit);
+  EXPECT_EQ(StateBytes(lim), before_bytes);
+
+  ASSERT_EQ(lim.Merge(ok_d, &ms), CrdtErr::kOk);
+  EXPECT_EQ(lim.tables.WriterCount(), 1u);
+  EXPECT_TRUE(lim.CheckInvariants(&why)) << why;
+}
+
 }  // namespace

@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### CRDT merge, delta extraction, and compaction decomposition
+
+- `gemini-crdt`: Decompose the last three `CCN > 25` functions in the module — `CrdtState::Merge` (CCN 178 → 15, NLOC 426 → 48), `CrdtState::ExtractDelta` (CCN 61 → 12, NLOC 139 → 26), and `CmdCompact` (CCN 66 → 16, NLOC 172 → 30) — into single-responsibility helpers with shared writer-reclamation checks (`WriterReclaimedIn`), clearing all `NLOC > 150` and `CCN > 25` violations in `gemini-crdt` with unchanged behavior.
+- `modules/gemini-crdt/tests/crdt_object_test.cc`: Add boundary unit tests covering tombstone conflict generation filtering, peer-only merge `data_changed` semantics, `ExtractDelta` upgrade to `full` on reclaimed requester writers, and `FULL` delta writer reclamation with `remap_out` and `kMaxWriters` crediting/atomic rejection.
+
 ### Chunk staging decomposition
 
 - `include/gemini_chunk_staging.h`: Split `ChunkStagingTable::FeedImpl` (CCN 55 → 13, NLOC 128 → 35) into five private helpers (`ResolveKeyScopedInteractive`, `ValidateContinuationOrder`, `CheckInteractiveLimits`, `StartChunkSequence`, and `AppendContinuationChunk`) with documented input, ownership, and failure-state invariants, reducing `include/` CCN > 25 functions from 1 to 0 with unchanged behavior.
