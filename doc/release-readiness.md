@@ -306,6 +306,8 @@ bash ci/run_full_soak.sh smoke --profile cluster-failover --seed 20261229 --keep
 
 **2026-12-29 · C1 · `codex/c1-outage-evidence`**　从 `72c508c` 开始复核 JSON I4、BF I8 与 CMS 下界，追加 Bitmap 同槽对照。Linux ARM64、Valkey 9.1.5、redis-py 6.1.0、RESP2，种子 `20261229`。九库原始场景本次通过，仅暂停对照第二次恢复出现 JSON 5/6。附加诊断捕获 CMS 216/219 和 HASH 13/14。三库单独加载都观测到换主前后状态差异，详见[复现及构建摘要](soak/outage-evidence.md)。未核验 x86_64、成品、落盘或历史逐笔归因。C2 须分别验证写入确认边界和回归。
 
+**2026-12-29 · C1 · [#216](https://github.com/lostpigxx/gemini-module/pull/216) 复审**　同一 Linux ARM64 构建下，在实际 Valkey 连接上分别注入批末 `INFO` 超时与 `CLIENT ID` 断连。修复后两次 `json:gold:0` 根写各执行一次，服务端和模型版本均从 1 更新到 2，后续批次换连接读回，摘要一致。本次只验证可选诊断路径。单库对照中的换主回退仍由 C2 跟进。
+
 按发生顺序追加。每行填入日期、任务编号与模块、PR 或提交、环境与产物摘要、结果、未验证项及下一步。验收报告按架构、拓扑、协议及数据结构给出明细。后续决策以最新记录为准。
 
 | 日期 | 对象与范围 | 构建、环境与证据 | 结论与未验证项 | 下一步 |

@@ -23,6 +23,7 @@ All notable changes to `gemini-module` are documented in this file.
 ### Cluster outage diagnostics
 
 - Add opt-in [per-command traces and single-module controls](doc/soak/outage-evidence.md) for shard recovery. After failover, the probes observed rollback of JSON, BF, CMS, Bitmap and same-slot native counter writes that the former primary had reported as successful. Cluster acceptance remains blocked.
+- Preserve completed workload replies and errors when the optional `CLIENT ID` or `INFO` diagnostics fail. The trace records diagnostic errors separately so a successful write still updates the shadow model.
 
 ### JSON command regression coverage
 

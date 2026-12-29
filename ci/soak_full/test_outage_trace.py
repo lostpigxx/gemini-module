@@ -8,9 +8,11 @@ from unittest.mock import MagicMock, Mock, patch
 
 import redis
 
+from .config import preset_config
 from .outage_probe import KEYS, check, control, issue
 from .outage_trace import OutageTrace, outcome
-from .shadow.model import ShadowModel
+from .shadow.model import OpJournal, ShadowModel, digest_obj, make_json_doc
+from .workload.json_wl import step_json
 
 
 class OutageTests(unittest.TestCase):
@@ -50,6 +52,85 @@ class OutageTests(unittest.TestCase):
         self.assertEqual(row["outcomes"], ["success", "unknown"])
         self.assertEqual(len(row["received_ns"]), 2)
         self.assertNotIn("wait", row)
+        self.client.connection.send_packed_command.assert_called_once()
+
+    def run_json(self, action):
+        key = "json:gold:0"
+        self.shadow.put(key, "json", "gold", 1, digest=digest_obj(make_json_doc(key, 1)))
+        rng = Mock()
+        rng.random.return_value = 0.9  # plain JSON, no deep nesting
+        rng.randrange.side_effect = [0, action]  # key index, operation
+        rng.randint.return_value = 2
+        with self.trace.request(self.cluster, 0) as trace:
+            return step_json(self.cluster, preset_config("smoke"), self.shadow, OpJournal(), rng, 0, 4, trace)
+
+    def test_json_success_survives_missing_diagnostics(self):
+        timeout = redis.TimeoutError("late INFO")
+        reset = redis.ConnectionError("no CLIENT ID")
+        denied = redis.ResponseError("not allowed")
+        info = {"role": "master"}
+        for tail, errors, client, replication, disconnects in [
+            ([13, info], {}, 13, info, 0),
+            ([13, timeout], {"replication": repr(timeout)}, 13, None, 1),
+            ([reset], {"client": repr(reset), "replication": "unread"}, None, None, 1),
+            ([denied, info], {"client": repr(denied)}, None, info, 0),
+            ([13, denied], {"replication": repr(denied)}, 13, None, 0),
+        ]:
+            with self.subTest(tail=tail):
+                self.client.reset_mock()
+                self.client.parse_response.side_effect = [b"OK", *tail]
+                self.assertEqual(self.run_json(0), "json.set")
+                row = self.trace.rows[-1]
+                batch, = row["batches"]
+                self.assertEqual(row["key"], "json:gold:0")
+                self.assertEqual(row["before"]["version"], 1)
+                self.assertEqual(row["after"]["version"], 2)
+                self.assertEqual(row["after"]["digest"], digest_obj(make_json_doc(row["key"], 2)))
+                self.assertNotIn("error", row)
+                self.assertNotIn("unknown", batch)
+                self.assertEqual(batch["commands"][0]["outcome"], "success")
+                self.assertEqual(batch.get("diagnostic_errors", {}), errors)
+                self.assertEqual(batch.get("client"), client)
+                self.assertEqual(batch.get("replication"), replication)
+                self.client.connection.send_packed_command.assert_called_once()
+                self.assertEqual(self.client.connection.disconnect.call_count, disconnects)
+
+    def test_json_pipeline_after_diagnostic_disconnect_uses_its_own_connection_id(self):
+        doc = make_json_doc("json:gold:0", 1)
+        self.client.parse_response.side_effect = [
+            json.dumps([doc]).encode(), 13, redis.ConnectionError("lost INFO"),
+            json.dumps([doc["price"] + 2]).encode(), b"OK", [int(not doc["flag"])], [3], [3],
+            21, redis.TimeoutError("late INFO"),
+        ]
+        self.assertEqual(self.run_json(3), "json.multi_mutate")
+        row = self.trace.rows[-1]
+        self.assertEqual(row["after"]["version"], 2)
+        self.assertEqual([b["client"] for b in row["batches"]], [13, 21])
+        self.assertEqual([len(b["commands"]) for b in row["batches"]], [1, 5])
+        self.assertEqual(self.client.connection.send_packed_command.call_count, 2)
+        self.assertEqual(self.client.connection.disconnect.call_count, 2)
+
+    def test_pipeline_returns_all_business_results_when_client_id_times_out(self):
+        self.client.parse_response.side_effect = [b"OK", [1], redis.TimeoutError("late CLIENT ID")]
+        with self.trace.request(self.cluster, 0) as trace:
+            pipe = trace.bind(self.key).pipeline(transaction=False)
+            pipe.execute_command("JSON.SET", self.key, "$._v", "2")
+            pipe.execute_command("JSON.TOGGLE", self.key, "$.flag")
+            self.assertEqual(pipe.execute(), [b"OK", [1]])
+        self.client.connection.send_packed_command.assert_called_once()
+        self.client.connection.disconnect.assert_called_once()
+
+    def test_business_error_precedes_diagnostic_disconnect(self):
+        rejected = redis.ResponseError("rejected write")
+        self.client.parse_response.side_effect = [rejected, redis.ConnectionError("lost CLIENT ID")]
+        with self.assertRaises(redis.ResponseError) as caught:
+            self.run_json(0)
+        self.assertIs(caught.exception, rejected)
+        row = self.trace.rows[-1]
+        self.assertEqual(row["before"], row["after"])
+        self.assertEqual(row["error"], repr(rejected))
+        self.assertEqual(row["batches"][0]["commands"][0]["outcome"], "rejected")
+        self.assertIn("client", row["batches"][0]["diagnostic_errors"])
         self.client.connection.send_packed_command.assert_called_once()
 
     def test_partial_pipeline_preserves_prefix_and_never_replays(self):

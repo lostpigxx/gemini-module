@@ -39,6 +39,22 @@ def exchange(client, commands):
     return replies, times, None
 
 
+def record_diagnostics(batch, tail, error):
+    """Record the optional replies after a complete workload batch, including any read failure."""
+    for i, field in enumerate(("client", "replication")):
+        if i >= len(tail):
+            problem = repr(error) if i == len(tail) else "unread"
+        elif field == "client" and type(tail[i]) is int:
+            batch[field] = tail[i]
+            continue
+        elif field == "replication" and isinstance(tail[i], dict):
+            batch[field] = compact(tail[i])
+            continue
+        else:
+            problem = repr(tail[i])
+        batch.setdefault("diagnostic_errors", {})[field] = problem
+
+
 def outcome(name, reply):
     if isinstance(reply, redis.ResponseError):
         return "rejected"
@@ -105,23 +121,23 @@ class Request:
         return self.cluster.nodes_manager
 
     def _send(self, commands):
-        # The selected redis-py node connection is pinned for one workload step. Direct wire sends
-        # avoid both cluster retries and the cluster pipeline's replay of partially read commands.
+        # Send each batch once. After a transport error exchange disconnects the socket, so only
+        # a new batch can reconnect, and its CLIENT ID must be recorded independently.
         started = time.time_ns()
         replies, times, error = exchange(self.client, commands + [("CLIENT ID",), ("INFO", "replication")])
         batch = dict(start_ns=started, received_ns=times, commands=[])
         self.row["batches"].append(batch)
         for i, cmd in enumerate(commands):
             batch["commands"].append(describe(cmd, replies[i] if i < len(replies) else error))
-        if error:
+        if error and len(replies) < len(commands):
             batch["unknown"] = repr(error)
             raise error
-        batch.update(client=replies[-2], replication=compact(replies[-1]) if isinstance(replies[-1], dict)
-                     else repr(replies[-1]))
-        for reply in replies:
+        record_diagnostics(batch, replies[len(commands):], error)
+        workload = replies[:len(commands)]
+        for reply in workload:
             if isinstance(reply, Exception):
                 raise reply
-        return replies[:-2]
+        return workload
 
     def execute_command(self, *cmd):
         if self.pending is not None:
