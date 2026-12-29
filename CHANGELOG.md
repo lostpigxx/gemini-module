@@ -6,6 +6,10 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Release readiness tracking
+
+- Added a [shared tracker](doc/release-readiness.md) for module scope, outstanding risks, test evidence and next steps. The project remains unstable.
+
 ### CRDT merge, delta extraction, and compaction decomposition
 
 - `gemini-crdt`: Decompose the last three `CCN > 25` functions in the module — `CrdtState::Merge` (CCN 178 → 15, NLOC 426 → 48), `CrdtState::ExtractDelta` (CCN 61 → 12, NLOC 139 → 26), and `CmdCompact` (CCN 66 → 16, NLOC 172 → 30) — into single-responsibility helpers with shared writer-reclamation checks (`WriterReclaimedIn`), clearing all `NLOC > 150` and `CCN > 25` violations in `gemini-crdt` with unchanged behavior.

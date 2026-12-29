@@ -8,6 +8,7 @@
 
 | 文档 | 适用对象 | 说明 |
 |---|---|---|
+| [release-readiness.md](release-readiness.md) | 开发者 / 测试 / 发布维护者 | 当前产品线统一的发布准备跟踪表，按模块记录范围、阻塞项、验证证据和下一步 |
 | [roadmap.md](roadmap.md) | 贡献者 / 架构师 | 全项目演进路线图（`v1.0` → `v1.5` 已落地能力与后续规划） |
 | [valkey9-only-plan.md](valkey9-only-plan.md) | 核心开发者 / CI 维护者 | Valkey 9.1.5 基线与历史迁移计划（Phase 0–4，含原子槽迁移与 9.1 API 接入） |
 | [github_actions.md](github_actions.md) | CI/CD / 发版维护者 | GitHub Actions 的 7 个 Linux CI 任务，以及 x86_64 和 ARM64 的 9 模块发布流程 |
