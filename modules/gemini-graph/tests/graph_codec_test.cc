@@ -3,6 +3,7 @@
 #include <cstring>
 #include <string>
 
+#include "gemini_binary.h"
 #include "graph_codec.h"
 #include "graph_store.h"
 
@@ -292,5 +293,107 @@ TEST(GraphCodecTest, FillingGapDoesNotRelocateDensePrefixOrSparseTail) {
     Graph restored;
     ASSERT_EQ(DecodeGraph(bytes, &restored), GraphErr::kOk);
     EXPECT_EQ(restored.EdgeCount(), 2049u);
+  }
+}
+
+TEST(GraphCodecTest, DecodeGraphRejectsMalformedHeaderSymbolsNodesEdgesAndTrailingBytes) {
+  auto encode_header = [](std::string* buf, uint32_t magic, uint32_t ver, uint32_t nsyms, uint32_t nnodes,
+                          uint32_t nedges, uint32_t slots) {
+    gemini::BinWriter w(buf);
+    w.WriteU32(magic);
+    w.WriteU32(ver);
+    w.WriteU32(nsyms);
+    w.WriteU32(nnodes);
+    w.WriteU32(nedges);
+    w.WriteU32(slots);
+  };
+
+  // Bad magic & bad version.
+  {
+    std::string bad;
+    encode_header(&bad, kGraphCodecMagic ^ 1u, kGraphCodecVersion, 0, 0, 0, 0);
+    Graph g;
+    EXPECT_EQ(DecodeGraph(bad, &g), GraphErr::kCorruptData);
+  }
+  {
+    std::string bad;
+    encode_header(&bad, kGraphCodecMagic, kGraphCodecVersion + 1, 0, 0, 0, 0);
+    Graph g;
+    EXPECT_EQ(DecodeGraph(bad, &g), GraphErr::kCorruptData);
+  }
+
+  // Non-zero edge_slot_count with 0 edges.
+  {
+    std::string bad;
+    encode_header(&bad, kGraphCodecMagic, kGraphCodecVersion, 0, 0, 0, 1);
+    Graph g;
+    EXPECT_EQ(DecodeGraph(bad, &g), GraphErr::kCorruptData);
+  }
+
+  // Duplicate symbol shrinks SymbolTable below num_syms.
+  {
+    std::string bad;
+    encode_header(&bad, kGraphCodecMagic, kGraphCodecVersion, 2, 0, 0, 0);
+    gemini::BinWriter w(&bad);
+    w.WriteBytes("dup");
+    w.WriteBytes("dup");
+    Graph g;
+    EXPECT_EQ(DecodeGraph(bad, &g), GraphErr::kCorruptData);
+  }
+
+  // Unsorted / duplicate node labels rejected.
+  {
+    std::string bad;
+    encode_header(&bad, kGraphCodecMagic, kGraphCodecVersion, 2, 1, 0, 0);
+    gemini::BinWriter w(&bad);
+    w.WriteBytes("L0");
+    w.WriteBytes("L1");
+    w.WriteBytes("n0");
+    w.WriteU32(2);  // label_cnt
+    w.WriteU32(1);
+    w.WriteU32(0);  // descending
+    w.WriteU32(0);  // prop_cnt
+    Graph g;
+    EXPECT_EQ(DecodeGraph(bad, &g), GraphErr::kCorruptData);
+  }
+
+  // Self-superseding edge (sup == eid) and trailing-extent mismatch (prev_eid + 1 != edge_slot_count).
+  auto build_single_edge = [&](EdgeId eid, EdgeId sup, uint32_t slot_count) {
+    std::string buf;
+    encode_header(&buf, kGraphCodecMagic, kGraphCodecVersion, 1, 1, 1, slot_count);
+    gemini::BinWriter w(&buf);
+    w.WriteBytes("R");
+    w.WriteBytes("n0");
+    w.WriteU32(0);  // label_cnt
+    w.WriteU32(0);  // prop_cnt
+    w.WriteU32(eid);
+    w.WriteU32(0);  // src
+    w.WriteU32(0);  // dst
+    w.WriteU32(0);  // type_id
+    w.WriteDouble(1.0);
+    w.WriteI64(0);
+    w.WriteI64(TemporalSpan{}.valid_to_ms);
+    w.WriteI64(0);
+    w.WriteU32(sup);
+    w.WriteU32(0);  // prop_cnt
+    return buf;
+  };
+  {
+    Graph g;
+    EXPECT_EQ(DecodeGraph(build_single_edge(0, 0, 1), &g), GraphErr::kCorruptData);
+  }
+  {
+    Graph g;
+    EXPECT_EQ(DecodeGraph(build_single_edge(0, kInvalidEdgeId, 2), &g), GraphErr::kCorruptData);
+  }
+
+  // Trailing bytes after valid payload rejected.
+  {
+    std::string valid = build_single_edge(0, kInvalidEdgeId, 1);
+    Graph ok_g;
+    ASSERT_EQ(DecodeGraph(valid, &ok_g), GraphErr::kOk);
+    valid.push_back('\x01');
+    Graph bad_g;
+    EXPECT_EQ(DecodeGraph(valid, &bad_g), GraphErr::kCorruptData);
   }
 }

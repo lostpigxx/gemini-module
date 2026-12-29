@@ -10,6 +10,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 - Updated the [shared tracker](doc/release-readiness.md) with independent 1.0.0 acceptance plans for Bitmap, Bloom and JSON, including all three deployment topologies and all five Bloom data structures. No release or version change was made.
 
+### `crdt-syncer` and `gemini-graph` complexity decomposition
+
+- `crdt-syncer`: Split all remaining `CCN > 25` and `NLOC > 150` functions (`gmcd::decode_context` CCN 27 → 11, `syncer::process_peer_batch` CCN 36 → 9 / NLOC 262 → 78, `main::cmd_run` CCN 48 → 14 / NLOC 274 → 108, and `Metrics::new` NLOC 155 → 128) into cohesive stage/service helpers, clearing all `NLOC > 150` and `CCN > 25` violations in `crdt-syncer`, and added malformed-section unit tests for `decode_context`.
+- `gemini-graph`: Decompose all 8 remaining `CCN > 25` functions — `DecodeGraph` (CCN 49 → 6), `FindShortestPath` (CCN 33 → 6), `CmdEdgeAdd` (CCN 32 → 9, reusing `ReplicateWithConcreteTs`), `CmdNeighbors` (CCN 27 → 8), `CmdSubgraph` (CCN 47 → 15), `CmdShortestPath` (CCN 31 → 13), `ParsePpr` (CCN 40 → 5), and `CmdLoadChunk` (CCN 31 → 13) — sharing `ParseCountedStrings`, `TryParseCommonFilterOption`, and `ParseTimestampArg`, clearing all `CCN > 25` violations in `gemini-graph` while reducing repeated 15-line windows repo-wide (59 → 52), and added `DecodeGraph` boundary unit tests.
+
 ### CRDT merge, delta extraction, and compaction decomposition
 
 - `gemini-crdt`: Decompose the last three `CCN > 25` functions in the module — `CrdtState::Merge` (CCN 178 → 15, NLOC 426 → 48), `CrdtState::ExtractDelta` (CCN 61 → 12, NLOC 139 → 26), and `CmdCompact` (CCN 66 → 16, NLOC 172 → 30) — into single-responsibility helpers with shared writer-reclamation checks (`WriterReclaimedIn`), clearing all `NLOC > 150` and `CCN > 25` violations in `gemini-crdt` with unchanged behavior.

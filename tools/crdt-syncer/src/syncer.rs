@@ -149,26 +149,14 @@ struct PendingKey {
     state: KeyState,
 }
 
-/// Process a batch of candidate keys for a single peer using two-stage local pipelining
-/// (`CRDT.CONTEXT` -> filter -> `CRDT.DELTA` -> batched remote merge + up to 3 `CRDTSTALE` retries).
-pub async fn process_peer_batch(
-    local: &ValkeyClient,
+// Stage 0: load checkpoint state and drop keys still inside backoff (for daemon peers).
+fn collect_active_keys(
     peer: &PeerWorker,
     checkpoints: &CheckpointStore,
-    metrics: &Metrics,
     keys: Vec<Vec<u8>>,
-    refresh_interval_ms: u64,
-) {
-    if keys.is_empty() {
-        return;
-    }
-
-    let started = Instant::now();
-    let now_ms = now_unix_ms();
-
-    // Stage 0: Filter keys currently in backoff.
-    let mut active_keys = Vec::with_capacity(keys.len());
-    let mut active_states = Vec::with_capacity(keys.len());
+    now_ms: u64,
+) -> Vec<(Vec<u8>, KeyState)> {
+    let mut active = Vec::with_capacity(keys.len());
     for key in keys {
         let mut st = checkpoints.get(&peer.checkpoint_peer, &key);
         if peer.broadcast {
@@ -177,26 +165,30 @@ pub async fn process_peer_batch(
         if peer.failures.is_none() && now_ms < st.retry_at_ms {
             continue;
         }
-        active_keys.push(key);
-        active_states.push(st);
+        active.push((key, st));
     }
-    if active_keys.is_empty() {
-        return;
-    }
+    active
+}
 
-    // Stage 1: Pipeline `CRDT.CONTEXT` on local Valkey for the entire batch.
-    let ctx_cmds: Vec<(Vec<u8>, Vec<Vec<u8>>)> = active_keys
+// Stage 1: pipeline `CRDT.CONTEXT` on local Valkey and skip keys that are missing, blocked,
+// unchanged within refresh window, or already covered by the cached remote context.
+async fn filter_keys_to_push(
+    local: &ValkeyClient,
+    peer: &PeerWorker,
+    checkpoints: &CheckpointStore,
+    metrics: &Metrics,
+    active: Vec<(Vec<u8>, KeyState)>,
+    now_ms: u64,
+    refresh_interval_ms: u64,
+) -> Vec<PendingKey> {
+    let ctx_cmds: Vec<(Vec<u8>, Vec<Vec<u8>>)> = active
         .iter()
-        .map(|k| (k.clone(), vec![b"CRDT.CONTEXT".to_vec(), k.clone()]))
+        .map(|(k, _)| (k.clone(), vec![b"CRDT.CONTEXT".to_vec(), k.clone()]))
         .collect();
     let ctx_replies = local.execute_keyed_batch(&ctx_cmds).await;
 
-    let mut to_push: Vec<PendingKey> = Vec::with_capacity(active_keys.len());
-    for ((key, mut st), reply) in active_keys
-        .into_iter()
-        .zip(active_states.into_iter())
-        .zip(ctx_replies.into_iter())
-    {
+    let mut to_push: Vec<PendingKey> = Vec::with_capacity(active.len());
+    for ((key, mut st), reply) in active.into_iter().zip(ctx_replies.into_iter()) {
         let local_ctx = match reply {
             Ok(v) => match v.into_bytes() {
                 Some(b) => b,
@@ -263,69 +255,200 @@ pub async fn process_peer_batch(
             state: st,
         });
     }
+    to_push
+}
 
-    if to_push.is_empty() {
+// Stage 2a: pipeline `CRDT.DELTA` on local Valkey and collect keys ready for remote dispatch.
+async fn extract_batch_deltas(
+    local: &ValkeyClient,
+    peer: &PeerWorker,
+    metrics: &Metrics,
+    round_keys: Vec<PendingKey>,
+) -> (Vec<PendingKey>, Vec<MergeBatchItem>) {
+    let delta_cmds: Vec<(Vec<u8>, Vec<Vec<u8>>)> = round_keys
+        .iter()
+        .map(|p| {
+            let cmd = match &p.state.remote_ctx {
+                Some(rc) => vec![
+                    b"CRDT.DELTA".to_vec(),
+                    p.key.clone(),
+                    b"CONTEXT".to_vec(),
+                    rc.clone(),
+                ],
+                None => vec![b"CRDT.DELTA".to_vec(), p.key.clone()],
+            };
+            (p.key.clone(), cmd)
+        })
+        .collect();
+
+    let delta_replies = local.execute_keyed_batch(&delta_cmds).await;
+
+    let mut dispatch_pending = Vec::with_capacity(round_keys.len());
+    let mut dispatch_items = Vec::with_capacity(round_keys.len());
+
+    for (p, reply) in round_keys.into_iter().zip(delta_replies.into_iter()) {
+        match reply {
+            Ok(v) => match v.into_bytes() {
+                Some(delta) => {
+                    metrics.add_delta_bytes(&peer.site, "out", delta.len() as u64);
+                    dispatch_items.push(MergeBatchItem {
+                        key: p.key.clone(),
+                        delta,
+                    });
+                    dispatch_pending.push(p);
+                }
+                None => {
+                    peer.record(&p.key, true);
+                    metrics.inc_push(&peer.site, "missing");
+                }
+            },
+            Err(e) => match e.server_code() {
+                Some("CRDTKEY") => {
+                    peer.record(&p.key, false);
+                    metrics.inc_push(&peer.site, "key_binding");
+                }
+                _ => {
+                    debug!(peer = %peer.site, error = %e, "local CRDT.DELTA failed");
+                    peer.record(&p.key, false);
+                    metrics.inc_push(&peer.site, "local_error");
+                }
+            },
+        }
+    }
+    (dispatch_pending, dispatch_items)
+}
+
+// Stage 2b: apply remote merge outcomes to checkpoints, metrics, and peer health; returns any
+// `CRDTSTALE` keys eligible for another retry attempt.
+fn apply_merge_outcomes(
+    peer: &PeerWorker,
+    checkpoints: &CheckpointStore,
+    metrics: &Metrics,
+    attempt: usize,
+    dispatch_pending: Vec<PendingKey>,
+    outcomes: Vec<MergeOutcome>,
+    finish_ms: u64,
+) -> Vec<PendingKey> {
+    let mut next_round: Vec<PendingKey> = Vec::new();
+    let mut any_success = false;
+    let mut any_transient_error = false;
+
+    for (mut p, outcome) in dispatch_pending.into_iter().zip(outcomes.into_iter()) {
+        match outcome {
+            MergeOutcome::Merged(new_ctx) => {
+                any_success = true;
+                p.state.remote_ctx = new_ctx;
+                p.state.local_ctx = Some(p.local_ctx);
+                p.state.pushed_at_ms = finish_ms;
+                p.state.stale_count = 0;
+                p.state.failures = 0;
+                p.state.retry_at_ms = 0;
+                p.state.blocked = false;
+                checkpoints.update(&peer.checkpoint_peer, &p.key, p.state, true);
+                peer.record(&p.key, true);
+                metrics.inc_push(&peer.site, "pushed");
+            }
+            MergeOutcome::Stale(remote_ctx) => {
+                metrics.inc_push(&peer.site, "stale");
+                if attempt < 2 {
+                    p.state.remote_ctx = remote_ctx;
+                    next_round.push(p);
+                } else {
+                    p.state.stale_count = p.state.stale_count.saturating_add(1);
+                    p.state.remote_ctx = None;
+                    apply_backoff(&mut p.state, finish_ms);
+                    checkpoints.update(&peer.checkpoint_peer, &p.key, p.state, false);
+                    peer.record(&p.key, false);
+                    metrics.inc_push(&peer.site, "stale_deferred");
+                    error!(
+                        peer = %peer.site,
+                        key = %String::from_utf8_lossy(&p.key),
+                        "key rejected as CRDTSTALE three times in a row; deferred"
+                    );
+                }
+            }
+            MergeOutcome::KeyBinding(msg) => {
+                warn!(
+                    peer = %peer.site,
+                    key = %String::from_utf8_lossy(&p.key),
+                    error = %msg,
+                    "key is read-only on remote (CRDTKEY); skipped until binding restored"
+                );
+                p.state.blocked = true;
+                p.state.local_ctx = Some(p.local_ctx);
+                p.state.pushed_at_ms = finish_ms;
+                checkpoints.update(&peer.checkpoint_peer, &p.key, p.state, true);
+                peer.record(&p.key, false);
+                metrics.inc_push(&peer.site, "key_binding");
+            }
+            MergeOutcome::TransientError(msg) => {
+                any_transient_error = true;
+                warn!(
+                    peer = %peer.site,
+                    key = %String::from_utf8_lossy(&p.key),
+                    error = %msg,
+                    "push failed; backing off"
+                );
+                apply_backoff(&mut p.state, finish_ms);
+                checkpoints.update(&peer.checkpoint_peer, &p.key, p.state, false);
+                peer.record(&p.key, false);
+                metrics.inc_push(&peer.site, "error");
+            }
+        }
+    }
+
+    if any_success {
+        metrics.set_peer_up(&peer.site, true);
+    } else if any_transient_error {
+        metrics.set_peer_up(&peer.site, false);
+    }
+    next_round
+}
+
+/// Process a batch of candidate keys for a single peer using two-stage local pipelining
+/// (`CRDT.CONTEXT` -> filter -> `CRDT.DELTA` -> batched remote merge + up to 3 `CRDTSTALE` retries).
+pub async fn process_peer_batch(
+    local: &ValkeyClient,
+    peer: &PeerWorker,
+    checkpoints: &CheckpointStore,
+    metrics: &Metrics,
+    keys: Vec<Vec<u8>>,
+    refresh_interval_ms: u64,
+) {
+    if keys.is_empty() {
+        return;
+    }
+
+    let started = Instant::now();
+    let now_ms = now_unix_ms();
+
+    let active = collect_active_keys(peer, checkpoints, keys, now_ms);
+    if active.is_empty() {
+        return;
+    }
+
+    let mut round_keys = filter_keys_to_push(
+        local,
+        peer,
+        checkpoints,
+        metrics,
+        active,
+        now_ms,
+        refresh_interval_ms,
+    )
+    .await;
+    if round_keys.is_empty() {
         return;
     }
 
     // Stage 2: Extract deltas and push in batch, retrying only CRDTSTALE keys up to 3 attempts.
-    let mut round_keys = to_push;
     for attempt in 0..3 {
         if round_keys.is_empty() {
             break;
         }
 
-        let delta_cmds: Vec<(Vec<u8>, Vec<Vec<u8>>)> = round_keys
-            .iter()
-            .map(|p| {
-                let cmd = match &p.state.remote_ctx {
-                    Some(rc) => vec![
-                        b"CRDT.DELTA".to_vec(),
-                        p.key.clone(),
-                        b"CONTEXT".to_vec(),
-                        rc.clone(),
-                    ],
-                    None => vec![b"CRDT.DELTA".to_vec(), p.key.clone()],
-                };
-                (p.key.clone(), cmd)
-            })
-            .collect();
-
-        let delta_replies = local.execute_keyed_batch(&delta_cmds).await;
-
-        let mut dispatch_pending = Vec::with_capacity(round_keys.len());
-        let mut dispatch_items = Vec::with_capacity(round_keys.len());
-
-        for (p, reply) in round_keys.into_iter().zip(delta_replies.into_iter()) {
-            match reply {
-                Ok(v) => match v.into_bytes() {
-                    Some(delta) => {
-                        metrics.add_delta_bytes(&peer.site, "out", delta.len() as u64);
-                        dispatch_items.push(MergeBatchItem {
-                            key: p.key.clone(),
-                            delta,
-                        });
-                        dispatch_pending.push(p);
-                    }
-                    None => {
-                        peer.record(&p.key, true);
-                        metrics.inc_push(&peer.site, "missing");
-                    }
-                },
-                Err(e) => match e.server_code() {
-                    Some("CRDTKEY") => {
-                        peer.record(&p.key, false);
-                        metrics.inc_push(&peer.site, "key_binding");
-                    }
-                    _ => {
-                        debug!(peer = %peer.site, error = %e, "local CRDT.DELTA failed");
-                        peer.record(&p.key, false);
-                        metrics.inc_push(&peer.site, "local_error");
-                    }
-                },
-            }
-        }
-
+        let (dispatch_pending, dispatch_items) =
+            extract_batch_deltas(local, peer, metrics, round_keys).await;
         if dispatch_items.is_empty() {
             break;
         }
@@ -355,81 +478,15 @@ pub async fn process_peer_batch(
 
         let outcomes = peer.transport.send_batch(&dispatch_items).await;
         let finish_ms = now_unix_ms();
-        let mut next_round: Vec<PendingKey> = Vec::new();
-        let mut any_success = false;
-        let mut any_transient_error = false;
-
-        for (mut p, outcome) in dispatch_pending.into_iter().zip(outcomes.into_iter()) {
-            match outcome {
-                MergeOutcome::Merged(new_ctx) => {
-                    any_success = true;
-                    p.state.remote_ctx = new_ctx;
-                    p.state.local_ctx = Some(p.local_ctx);
-                    p.state.pushed_at_ms = finish_ms;
-                    p.state.stale_count = 0;
-                    p.state.failures = 0;
-                    p.state.retry_at_ms = 0;
-                    p.state.blocked = false;
-                    checkpoints.update(&peer.checkpoint_peer, &p.key, p.state, true);
-                    peer.record(&p.key, true);
-                    metrics.inc_push(&peer.site, "pushed");
-                }
-                MergeOutcome::Stale(remote_ctx) => {
-                    metrics.inc_push(&peer.site, "stale");
-                    if attempt < 2 {
-                        p.state.remote_ctx = remote_ctx;
-                        next_round.push(p);
-                    } else {
-                        p.state.stale_count = p.state.stale_count.saturating_add(1);
-                        p.state.remote_ctx = None;
-                        apply_backoff(&mut p.state, finish_ms);
-                        checkpoints.update(&peer.checkpoint_peer, &p.key, p.state, false);
-                        peer.record(&p.key, false);
-                        metrics.inc_push(&peer.site, "stale_deferred");
-                        error!(
-                            peer = %peer.site,
-                            key = %String::from_utf8_lossy(&p.key),
-                            "key rejected as CRDTSTALE three times in a row; deferred"
-                        );
-                    }
-                }
-                MergeOutcome::KeyBinding(msg) => {
-                    warn!(
-                        peer = %peer.site,
-                        key = %String::from_utf8_lossy(&p.key),
-                        error = %msg,
-                        "key is read-only on remote (CRDTKEY); skipped until binding restored"
-                    );
-                    p.state.blocked = true;
-                    p.state.local_ctx = Some(p.local_ctx);
-                    p.state.pushed_at_ms = finish_ms;
-                    checkpoints.update(&peer.checkpoint_peer, &p.key, p.state, true);
-                    peer.record(&p.key, false);
-                    metrics.inc_push(&peer.site, "key_binding");
-                }
-                MergeOutcome::TransientError(msg) => {
-                    any_transient_error = true;
-                    warn!(
-                        peer = %peer.site,
-                        key = %String::from_utf8_lossy(&p.key),
-                        error = %msg,
-                        "push failed; backing off"
-                    );
-                    apply_backoff(&mut p.state, finish_ms);
-                    checkpoints.update(&peer.checkpoint_peer, &p.key, p.state, false);
-                    peer.record(&p.key, false);
-                    metrics.inc_push(&peer.site, "error");
-                }
-            }
-        }
-
-        if any_success {
-            metrics.set_peer_up(&peer.site, true);
-        } else if any_transient_error {
-            metrics.set_peer_up(&peer.site, false);
-        }
-
-        round_keys = next_round;
+        round_keys = apply_merge_outcomes(
+            peer,
+            checkpoints,
+            metrics,
+            attempt,
+            dispatch_pending,
+            outcomes,
+            finish_ms,
+        );
     }
 
     metrics.checkpoint_entries.set(checkpoints.len() as i64);
