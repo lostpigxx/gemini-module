@@ -94,19 +94,21 @@ extern "C" GEMINI_MODULE_EXPORT int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx,
     ValkeyModule_InfoAddFieldLongLong(ictx, "compiled_regex_count", JsonRegexCount());
     ValkeyModule_InfoAddFieldLongLong(ictx, "compiled_regex_bytes_estimate", JsonRegexBytesEstimate());
     ValkeyModule_InfoAddSection(ictx, "config");
-    ValkeyModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
-    ValkeyModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
+    AddGeminiVersionInfo(ictx);
+    ValkeyModule_InfoAddFieldLongLong(ictx, "binary_rdb_version", kJsonEncVerBinary);
+    ValkeyModule_InfoAddFieldLongLong(ictx, "compat_rdb_version", kJsonEncVerCompat);
     ValkeyModule_InfoAddFieldLongLong(ictx, "compat_mode", JsonCompatMode ? 1 : 0);
     ValkeyModule_InfoAddFieldCString(ictx, "rdb_format", JsonCompatMode ? "text" : "binary");
   });
 
   if (JsonCompatMode) {
     ValkeyModule_Log(ctx, "notice",
-      "GeminiJSON v%s loaded in COMPAT mode (type=%s, RDB=text) — "
-      "existing native keys retain their original type", GEMINI_MODULE_VERSION_STRING, type_name);
+                     "GeminiJSON v%s loaded in COMPAT mode (type=%s, RDB=text) — "
+                     "existing native keys retain their original type",
+                     GEMINI_MODULE_BUILD_STRING, type_name);
   } else {
-    ValkeyModule_Log(ctx, "notice",
-      "GeminiJSON v%s loaded in native mode (type=%s, RDB=binary)", GEMINI_MODULE_VERSION_STRING, type_name);
+    ValkeyModule_Log(ctx, "notice", "GeminiJSON v%s loaded in native mode (type=%s, RDB=binary)",
+                     GEMINI_MODULE_BUILD_STRING, type_name);
   }
   return VALKEYMODULE_OK;
 }

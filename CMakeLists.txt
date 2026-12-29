@@ -232,11 +232,11 @@ if(ENABLE_STDLIB_HARDENING)
 endif()
 
 set(GEMINI_MODULE_GIT_SHA "" CACHE STRING "Git commit SHA embedded into module INFO (auto-detected if empty)")
-if(NOT GEMINI_MODULE_GIT_SHA)
+if(GEMINI_MODULE_GIT_SHA STREQUAL "")
   find_package(Git QUIET)
   if(GIT_FOUND AND EXISTS "${CMAKE_SOURCE_DIR}/.git")
     execute_process(
-      COMMAND "${GIT_EXECUTABLE}" rev-parse --short HEAD
+      COMMAND "${GIT_EXECUTABLE}" rev-parse --verify HEAD
       WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
       OUTPUT_VARIABLE _gemini_git_sha
       OUTPUT_STRIP_TRAILING_WHITESPACE
@@ -245,21 +245,29 @@ if(NOT GEMINI_MODULE_GIT_SHA)
   endif()
   if(_gemini_git_sha)
     set(GEMINI_MODULE_GIT_SHA "${_gemini_git_sha}")
+    # A commit or checkout changes the HEAD reflog in this worktree, even on a branch.
+    execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse --git-path logs/HEAD
+      WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" OUTPUT_VARIABLE _head_log OUTPUT_STRIP_TRAILING_WHITESPACE)
+    if(EXISTS "${_head_log}")
+      set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_head_log}")
+    endif()
+  elseif("$ENV{GITHUB_ACTIONS}" STREQUAL "true" AND DEFINED ENV{GITHUB_SHA})
+    set(GEMINI_MODULE_GIT_SHA "$ENV{GITHUB_SHA}")
   else()
     set(GEMINI_MODULE_GIT_SHA "unknown")
   endif()
 endif()
 
-configure_file(
-  ${CMAKE_SOURCE_DIR}/include/gemini_version.h.in
-  ${CMAKE_BINARY_DIR}/generated/include/gemini_version.h
-  @ONLY
-)
+if(NOT GEMINI_MODULE_GIT_SHA STREQUAL "unknown")
+  string(LENGTH "${GEMINI_MODULE_GIT_SHA}" _sha_length)
+  if(NOT GEMINI_MODULE_GIT_SHA MATCHES "^[0-9a-f]+$" OR NOT _sha_length EQUAL 40)
+    message(FATAL_ERROR "Expected a full Git commit SHA or unknown")
+  endif()
+endif()
 
 add_library(gemini_common_headers INTERFACE)
 target_include_directories(gemini_common_headers INTERFACE
   ${CMAKE_SOURCE_DIR}/include
-  ${CMAKE_BINARY_DIR}/generated/include
 )
 
 add_library(valkey_module_api INTERFACE)
@@ -269,6 +277,7 @@ target_include_directories(valkey_module_api SYSTEM INTERFACE
 )
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake")
+include(GeminiVersions)
 include(GeminiModule)
 
 enable_testing()
@@ -298,6 +307,11 @@ add_subdirectory(modules/gemini-graph)
 add_subdirectory(modules/gemini-ratelimit)
 add_subdirectory(modules/gemini-queue)
 add_subdirectory(modules/gemini-crdt)
+foreach(_module IN LISTS _gemini_version_modules)
+  if(NOT TARGET gemini_${_module} OR NOT EXISTS "${CMAKE_SOURCE_DIR}/modules/gemini-${_module}/CMakeLists.txt")
+    message(FATAL_ERROR "Unknown module in ci/module-versions.csv: ${_module}")
+  endif()
+endforeach()
 
 find_package(GTest QUIET)
 if(GTest_FOUND)

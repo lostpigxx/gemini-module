@@ -290,8 +290,9 @@ extern "C" GEMINI_MODULE_EXPORT int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx,
 
   ValkeyModule_RegisterInfoFunc(ctx, [](ValkeyModuleInfoCtx* ictx, int for_crash_report) {
     ValkeyModule_InfoAddSection(ictx, "stats");
-    ValkeyModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
-    ValkeyModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
+    AddGeminiVersionInfo(ictx);
+    ValkeyModule_InfoAddFieldLongLong(ictx, "rdb_version", kSearchEncVer);
+    ValkeyModule_InfoAddFieldLongLong(ictx, "aux_version", kSearchAuxEncVer);
     if (!for_crash_report) {
       size_t n_idx = 0, n_alias = 0, n_sug = 0, n_dict = 0, n_cur = 0;
       {
@@ -328,6 +329,6 @@ extern "C" GEMINI_MODULE_EXPORT int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx,
     ValkeyModule_InfoAddFieldLongLong(ictx, "cluster_rpc_tls", cm.IsTlsEnabled() ? 1 : 0);
   });
 
-  ValkeyModule_Log(ctx, "notice", "GeminiSearch v%s module loaded", GEMINI_MODULE_VERSION_STRING);
+  ValkeyModule_Log(ctx, "notice", "GeminiSearch v%s module loaded", GEMINI_MODULE_BUILD_STRING);
   return VALKEYMODULE_OK;
 }

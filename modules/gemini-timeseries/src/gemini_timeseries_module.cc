@@ -637,8 +637,7 @@ extern "C" GEMINI_MODULE_EXPORT int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, Va
         persist.has_aof_rewrites ? persist.aof_rewrites : m.aof_rewrites_completed.load(std::memory_order_relaxed);
 
     ValkeyModule_InfoAddSection(ictx, "info");
-    ValkeyModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
-    ValkeyModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
+    AddGeminiVersionInfo(ictx);
     ValkeyModule_InfoAddFieldCString(ictx, "type", kTsTypeName);
     ValkeyModule_InfoAddFieldLongLong(ictx, "rdb_version", kTsRdbEncVer);
     ValkeyModule_InfoAddFieldCString(ictx, "simd_backend", TsSimdBackendName());
@@ -683,6 +682,6 @@ extern "C" GEMINI_MODULE_EXPORT int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, Va
   });
 
   ValkeyModule_Log(ctx, "notice", "GeminiTimeSeries v%s loaded (type=%s, RDB=v%d, Gorilla DoD/XOR, simd=%s)",
-                  GEMINI_MODULE_VERSION_STRING, kTsTypeName, kTsRdbEncVer, TsSimdBackendName());
+                   GEMINI_MODULE_BUILD_STRING, kTsTypeName, kTsRdbEncVer, TsSimdBackendName());
   return VALKEYMODULE_OK;
 }

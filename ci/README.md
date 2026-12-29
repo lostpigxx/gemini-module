@@ -91,6 +91,27 @@ stopped child using disposable instances. Run `python3 ci/runner_test.py` on Lin
 including fragmented INFO and HELLO, invalid RESP lengths and stale RDB or AOF counters. See the
 [investigation and validation report](../doc/ci-stability-2026-12-16.md).
 
+## Module build identity
+
+[The version manifest](module-versions.csv) uses unquoted CSV with one row per module.
+CMake maps `major.minor.patch` to `major * 10000 + minor * 100 + patch` for `MODULE LIST`.
+Minor and patch must be 0–99 and the result must fit a signed 32-bit integer.
+Leading zeros and suffixes are invalid. Use exact identity checks. The change from the
+historical `10502` to `10000` says nothing about upgrade safety or persisted formats.
+`acceptance_eligible` permits acceptance testing only. A CMake `Release` configuration
+still produces a development build.
+
+Both smoke and integration run `python3 ci/module_versions_test.py build`. It compares the
+CSV with each linked library, its `.so.json` manifest and SHA256, `MODULE LIST`, module
+`INFO` and startup logs. Run `python3 ci/module_versions_test.py --rebuild` with Ninja
+to test a clean build and isolated JSON version changes in a temporary copy. This also
+checks version carry, integer overflow, malformed records and unchanged encoding versions.
+
+CMake uses Git HEAD or the GitHub Actions SHA when available. For a source tree without
+Git metadata, pass the full commit as `-DGEMINI_MODULE_GIT_SHA=<sha>` or use
+`--build-arg GEMINI_MODULE_GIT_SHA=<sha>` with Docker. The wrapper `ci/run_all_envs.sh`
+passes HEAD automatically. A build with an unknown SHA is for development only.
+
 ## JSON command regression cases
 
 Run `python3 ci/sdk_compat_test.py` with all nine modules built in `build/` and Valkey 9.1.5 on PATH.

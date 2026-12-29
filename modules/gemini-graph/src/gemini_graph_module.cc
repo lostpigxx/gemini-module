@@ -102,8 +102,7 @@ extern "C" GEMINI_MODULE_EXPORT int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, Va
   ValkeyModule_RegisterInfoFunc(ctx, [](ValkeyModuleInfoCtx* ictx, int /*for_crash_report*/) {
     const auto& m = GetGraphMetrics();
     ValkeyModule_InfoAddSection(ictx, "info");
-    ValkeyModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
-    ValkeyModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
+    AddGeminiVersionInfo(ictx);
     ValkeyModule_InfoAddFieldCString(ictx, "type", kGraphTypeName);
     ValkeyModule_InfoAddFieldLongLong(ictx, "rdb_version", kGraphRdbEncVer);
     ValkeyModule_InfoAddFieldULongLong(ictx, "node_sets", m.node_sets.load(std::memory_order_relaxed));
@@ -123,6 +122,6 @@ extern "C" GEMINI_MODULE_EXPORT int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, Va
   });
 
   ValkeyModule_Log(ctx, "notice", "GeminiGraph v%s loaded (type=%s, RDB=v%d, Bi-Temporal Property Graph + PPR)",
-                  GEMINI_MODULE_VERSION_STRING, kGraphTypeName, kGraphRdbEncVer);
+                   GEMINI_MODULE_BUILD_STRING, kGraphTypeName, kGraphRdbEncVer);
   return VALKEYMODULE_OK;
 }

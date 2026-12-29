@@ -51,7 +51,9 @@
 
 ### V1 独立版本与运行时身份
 
-**可立即开始。** 现有 [CMake](../CMakeLists.txt) 只生成一份 [版本头](../include/gemini_version.h.in)。各动态库用相同宏注册，历史构建都可能显示 `1.5.2`。实现者检查各模块 `src/gemini_*_module.cc`、构建目标、运行时测试和离线 Docker 构建。
+**V1 交接。** [版本清单](../ci/module-versions.csv) 是九库产品版本的唯一来源。[CMake](../cmake/GeminiVersions.cmake) 为每个目标生成私有[版本头](../include/gemini_version.h.in)和与动态库同目录的 `gemini_<模块>.so.json`。V2 读取该构建清单，复核动态库 SHA256、完整提交 SHA 和模块身份，再补归档所需的平台、工具和格式证据。`acceptance_eligible` 仅允许参加验收，不能授权发布。`unknown` SHA 仅适用开发诊断。
+
+**2026-12-29，V1 源码验证。** 分支 `codex/v1-module-versions` 从 `72c508c` 开始。旧镜像的 Bitmap 仍注册为 `10502`。[九库回归](../ci/module_versions_test.py) 在 Linux ARM64、Valkey 9.1.5 上核对 `MODULE LIST`、`INFO`、加载日志与构建清单。仍待 V2 验证双架构单模块包。
 
 - 建立一份机器可读的版本清单，每个模块单独记录版本、稳定状态、库名和打包资格。本轮只有 Bitmap、Bloom、JSON 可以进入正式包验收。按构建目标生成版本信息。版本配置只由构建与发布逻辑读取，进度仍只维护在本页。Syncer 保留 Cargo 版本和独立交付边界。
 - 区分产品版本、提交 SHA、构建类型和数据编码版本。内部构建用 SHA 和产物摘要追踪，不生成预发布标签或 Release。未放行的主线构建可明确识别为开发构建。`MODULE LIST` 的整数不能单独证明稳定性。
@@ -301,6 +303,8 @@ bash ci/run_full_soak.sh smoke --profile cluster-failover --seed 20261229 --keep
 ## 进展记录
 
 按发生顺序追加。每行填入日期、任务编号与模块、PR 或提交、环境与产物摘要、结果、未验证项及下一步。验收报告按架构、拓扑、协议及数据结构给出明细。后续决策以最新记录为准。
+
+2026-12-29，`codex/v1-module-versions` 的九库构建和运行时证据见 [V1 记录](#v1-独立版本与运行时身份)。
 
 | 日期 | 对象与范围 | 构建、环境与证据 | 结论与未验证项 | 下一步 |
 |---|---|---|---|---|

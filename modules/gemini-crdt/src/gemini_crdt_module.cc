@@ -79,8 +79,7 @@ void InfoFunc(ValkeyModuleInfoCtx* ictx, int /*for_crash_report*/) {
   const auto& m = GetCrdtMetrics();
   const auto& ps = GetCrdtProcessState();
   ValkeyModule_InfoAddSection(ictx, "info");
-  ValkeyModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
-  ValkeyModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
+  AddGeminiVersionInfo(ictx);
   ValkeyModule_InfoAddFieldCString(ictx, "type", kCrdtTypeName);
   ValkeyModule_InfoAddFieldLongLong(ictx, "rdb_version", kCrdtRdbEncVer);
   ValkeyModule_InfoAddFieldCString(ictx, "site_id", GetCrdtConfig().site_id.c_str());
@@ -219,9 +218,9 @@ int InitCrdtModule(ValkeyModuleCtx* ctx) {
   // A new process starts a new primary epoch.
   GetCrdtProcessState().epoch++;
 
-  ValkeyModule_Log(ctx, "notice", "GeminiCRDT v%s loaded (type=%s, RDB=v%d, site-id=%s)", GEMINI_MODULE_VERSION_STRING,
-                  kCrdtTypeName, kCrdtRdbEncVer,
-                  GetCrdtConfig().site_id.empty() ? "<unset>" : GetCrdtConfig().site_id.c_str());
+  ValkeyModule_Log(ctx, "notice", "GeminiCRDT v%s loaded (type=%s, RDB=v%d, site-id=%s)", GEMINI_MODULE_BUILD_STRING,
+                   kCrdtTypeName, kCrdtRdbEncVer,
+                   GetCrdtConfig().site_id.empty() ? "<unset>" : GetCrdtConfig().site_id.c_str());
   return VALKEYMODULE_OK;
 }
 

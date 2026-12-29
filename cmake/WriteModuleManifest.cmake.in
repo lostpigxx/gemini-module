@@ -1,0 +1,13 @@
+file(SHA256 "${library}" digest)
+file(WRITE "${library}.json" "{
+  \"module\": \"@module@\",
+  \"library\": \"@target@.so\",
+  \"version\": \"@version@\",
+  \"version_num\": @number@,
+  \"stability\": \"@stability@\",
+  \"acceptance_eligible\": @eligible@,
+  \"build_kind\": \"@build_kind@\",
+  \"build_type\": \"${config}\",
+  \"git_sha\": \"@GEMINI_MODULE_GIT_SHA@\",
+  \"sha256\": \"${digest}\"
+}\n")

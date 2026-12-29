@@ -1,0 +1,122 @@
+"""Cross-check all nine linked modules. --rebuild also exercises a disposable source tree."""
+import csv
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+
+from soak_resp import RespClient
+from soak_server import SoakServer
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = "ci/module-versions.csv"
+
+
+def check_module(row, build, registered, server):
+    library = build / row["library"]
+    major, minor, patch = map(int, row["version"].split("."))
+    number = major * 10000 + minor * 100 + patch
+    module = registered[str(library)]
+    name = module["name"]
+    assert name.lower() == "gemini" + row["module"], module
+    assert module["ver"] == number, (name, number, module)
+
+    manifest = json.loads(library.with_suffix(".so.json").read_text())
+    for key in ("module", "library", "version", "stability"):
+        assert manifest[key] == row[key], (row, manifest)
+    assert manifest["version_num"] == number, manifest
+    assert manifest["acceptance_eligible"] is (row["acceptance_eligible"] == "true"), manifest
+    assert manifest["stability"] == "unstable" and manifest["build_kind"] == "development", manifest
+    assert re.fullmatch(r"unknown|[0-9a-f]{40}", manifest["git_sha"]), manifest
+    assert manifest["sha256"] == hashlib.sha256(library.read_bytes()).hexdigest(), manifest
+
+    lines = server.client.cmd("INFO", name).splitlines()
+    fields = dict(line[len(name) + 1:].split(":", 1) for line in lines if line.startswith(name + "_"))
+    for key in ("version", "git_sha", "stability", "build_kind", "build_type"):
+        assert fields[key] == manifest[key], (name, key, fields[key], manifest)
+    identity = f'{name} v{row["version"]} (unstable, development, {manifest["build_type"]}, git={manifest["git_sha"]})'
+    assert identity in server.log.read_text(), identity
+    formats = {k: v for k, v in fields.items() if k.endswith("rdb_version") or k == "aux_version"}
+    assert len(formats) == {"bloom": 5, "json": 2, "search": 2}.get(row["module"], 1), (name, formats)
+    print(identity, number, formats, manifest["sha256"])
+    return manifest, formats, library.stat().st_mtime_ns
+
+
+def check_runtime(build, source=ROOT):
+    with (source / SOURCE).open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == len({row["module"] for row in rows}) == 9
+    assert all(row["library"] == f'gemini_{row["module"]}.so' for row in rows)
+    assert {row["module"] for row in rows if row["acceptance_eligible"] == "true"} == {"bitmap", "bloom", "json"}
+    with tempfile.TemporaryDirectory() as directory:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        command = [os.environ.get("VALKEY_SERVER_BIN", "valkey-server"), "--port", str(port),
+                   "--dir", directory, "--save", "", "--GeminiCRDT.site-id", "versions"]
+        for row in rows:
+            command.extend(["--loadmodule", str(build / row["library"])])
+        server = SoakServer(command, port, directory, RespClient, timeout=15)
+        try:
+            modules = [dict(zip(item[::2], item[1::2])) for item in server.client.cmd("MODULE", "LIST")]
+            registered = {item["path"]: item for item in modules if item["name"].startswith("Gemini")}
+            assert len(registered) == len(rows), registered
+            return {row["module"]: check_module(row, build, registered, server) for row in rows}
+        finally:
+            server.stop()
+
+
+def check_rebuild(source):
+    for item in ("CMakeLists.txt", "cmake", "modules", "include", "tests"):
+        (source / item).symlink_to(ROOT / item)
+    path = source / SOURCE
+    path.parent.mkdir()
+    original = (ROOT / SOURCE).read_text()
+    path.write_text(original)
+    build = source / "build"
+    sha = "abcdef01" * 5
+    configure = ["cmake", "-S", source, "-B", build, "-G", "Ninja", "-DGEMINI_MODULE_GIT_SHA=" + sha]
+    compile_all = ["cmake", "--build", build, "-j3"]
+    subprocess.run(configure, check=True)
+    subprocess.run(compile_all, check=True)
+    before = check_runtime(build, source)
+    assert all(m["git_sha"] == sha and m["build_type"] == "Release" for m, _, _ in before.values())
+
+    # Rely on CMake's automatic regeneration, without reconfiguring by hand.
+    row = next(line for line in original.splitlines() if line.startswith("json,"))
+    version = row.split(",")[2]
+    for new, number in (("1.99.99", 19999), ("2.0.0", 20000), ("214748.36.47", 2147483647)):
+        path.write_text(original.replace(row, row.replace(version, new)))
+        subprocess.run(compile_all, check=True)
+        after = check_runtime(build, source)
+        assert after["json"][0]["version_num"] == number
+        assert after["json"][0]["sha256"] != before["json"][0]["sha256"]
+        assert after["json"][1] == before["json"][1]
+        for key in before.keys() - {"json"}:
+            assert after[key] == before[key], (key, before[key], after[key])
+
+    invalid = [row.replace(version, bad) for bad in (
+        "", "1.0", "1.0.0-rc1", "01.0.0", "1.0.01", "1.0.100", "1.100.0", "214748.36.48", "99999999999999999999.0.0")]
+    invalid.extend(["", row + "\n" + row, row.replace("unstable", "stable"), row.replace("json.so", "bloom.so"),
+                    row + "\n" + row.replace("json", "extra")])
+    for bad in invalid:
+        path.write_text(original.replace(row, bad))
+        result = subprocess.run(configure, capture_output=True, text=True)
+        assert result.returncode and re.search("version|library|Unknown module", result.stderr), (bad, result.stderr)
+    print(f"Rejected {len(invalid)} invalid version records")
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        sys.exit("Python assertions are disabled")
+    if sys.argv[1:] == ["--rebuild"]:
+        with tempfile.TemporaryDirectory() as directory:
+            check_rebuild(Path(directory))
+    else:
+        check_runtime(Path(sys.argv[1]).resolve())

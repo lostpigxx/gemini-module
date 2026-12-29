@@ -131,8 +131,7 @@ extern "C" GEMINI_MODULE_EXPORT int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, Va
       persist = QueryServerPersistence();
     }
     ValkeyModule_InfoAddSection(ictx, "info");
-    ValkeyModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
-    ValkeyModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
+    AddGeminiVersionInfo(ictx);
     ValkeyModule_InfoAddFieldCString(ictx, "type", kBitmapTypeName);
     ValkeyModule_InfoAddFieldLongLong(ictx, "rdb_version", kBitmapRdbEncVer);
     ValkeyModule_InfoAddFieldCString(ictx, "bit_width", "64-bit adaptive");
@@ -163,7 +162,7 @@ extern "C" GEMINI_MODULE_EXPORT int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, Va
   });
 
   ValkeyModule_Log(ctx, "notice", "GeminiBitmap v%s loaded (type=%s, RDB=v%d, 64-bit adaptive Roaring, simd=%s)",
-                  GEMINI_MODULE_VERSION_STRING, kBitmapTypeName, kBitmapRdbEncVer, BitmapSimdBackendName());
+                   GEMINI_MODULE_BUILD_STRING, kBitmapTypeName, kBitmapRdbEncVer, BitmapSimdBackendName());
   return VALKEYMODULE_OK;
 }
 
