@@ -605,178 +605,628 @@ void CrdtState::EraseEmptyFields() {
 // Merge (design 4.3)
 // ---------------------------------------------------------------------------
 
-CrdtErr CrdtState::Merge(const Delta& d, MergeStats* stats, std::vector<uint32_t>* remap_out) {
+namespace {
+
+// Returns true when `wid` is below `state.folded_gen` and no longer tracked in `state.ctx`,
+// meaning `state` treats all events of that writer as implicitly known (GMCD v2).
+bool WriterReclaimedIn(const CrdtState& state, std::string_view site, uint64_t gen, uint64_t wid) {
+  if (gen >= state.folded_gen) return false;
+  int64_t idx = state.tables.FindWriter(site, gen, wid);
+  return idx < 0 || !state.ctx.Find(static_cast<uint32_t>(idx));
+}
+
+// Returns true when dot `(dw, t)` in `ds` is already covered by `ds.ctx`, `self.ctx`, or
+// implicitly reclaimed below `self.folded_gen`.
+bool DotCoveredBySelfOrDelta(const CrdtState& self, const CrdtState& ds, uint32_t dw, uint64_t t) {
+  if (ds.ctx.Contains(dw, t)) return true;
+  const WriterId& wid = ds.tables.Writer(dw);
+  std::string_view site = ds.tables.WriterSite(dw);
+  if (WriterReclaimedIn(self, site, wid.gen, wid.wid)) return true;
+  int64_t xw = self.tables.FindWriter(site, wid.gen, wid.wid);
+  return xw >= 0 && self.ctx.Contains(static_cast<uint32_t>(xw), t);
+}
+
+// Validates counter bases and FoldedCounter reset dots in an incoming delta so untrusted payloads
+// cannot silence unseen dots or anchor bases[w].rdot to a lower-gen writer that folds away.
+bool ValidateDeltaCounterForMerge(const CrdtState& self, const CrdtState& ds, const CounterState& c) {
+  if (c.folded.active && c.folded.reset_gen > 0) {
+    if (c.folded.reset_gen != ds.folded_gen) return false;
+    if (ds.tables.Writer(c.folded.rdot.writer).gen < ds.folded_gen + 1) return false;
+    if (!DotCoveredBySelfOrDelta(self, ds, c.folded.rdot.writer, c.folded.rdot.t)) return false;
+  }
+  for (const auto& [w, b] : c.bases) {
+    if (ds.tables.Writer(b.rdot.writer).gen < ds.tables.Writer(w).gen) return false;
+    if (!DotCoveredBySelfOrDelta(self, ds, w, b.obs_t)) return false;
+  }
+  return true;
+}
+
+// Pre-mutation check: type, generation invariants, folded_gen compatibility, and causal base inclusion.
+// Pure read-only; `self` is never modified on error.
+CrdtErr ValidateMergeHeaderAndBase(const CrdtState& self, const Delta& d) {
   const CrdtState& ds = d.st;
   if (!IsValidCrdtType(static_cast<uint8_t>(ds.type))) return CrdtErr::kInvalidPayload;
   if (validation::GenerationError(ds.write_gen, ds.folded_gen)) return CrdtErr::kInvalidPayload;
-  // 1. Type and folded-generation check.
-  if (type != CrdtType::kNone && type != ds.type) return CrdtErr::kWrongType;
-  if (!d.full && ds.folded_gen > folded_gen) return CrdtErr::kStale;
+  if (self.type != CrdtType::kNone && self.type != ds.type) return CrdtErr::kWrongType;
+  if (!d.full && ds.folded_gen > self.folded_gen) return CrdtErr::kStale;
 
-  // Implicit infinite context for writers reclaimed below `folded_gen` (GMCD v2).
-  auto reclaimed_in_self = [&](std::string_view site, uint64_t gen, uint64_t wid) -> bool {
-    if (gen >= folded_gen) return false;
-    int64_t xw = tables.FindWriter(site, gen, wid);
-    return xw < 0 || !ctx.Find(static_cast<uint32_t>(xw));
-  };
-  auto reclaimed_in_delta = [&](std::string_view site, uint64_t gen, uint64_t wid) -> bool {
-    if (!d.full || gen >= ds.folded_gen) return false;
-    int64_t dw = ds.tables.FindWriter(site, gen, wid);
-    return dw < 0 || !ds.ctx.Find(static_cast<uint32_t>(dw));
-  };
-
-  // 2. Base check: every dot the delta assumes known must be in this context (or reclaimed).
   for (const auto& [dw, list] : d.base.Writers()) {
     if (list.empty()) continue;
     const WriterId& wid = ds.tables.Writer(dw);
     std::string_view site = ds.tables.WriterSite(dw);
-    if (reclaimed_in_self(site, wid.gen, wid.wid)) continue;
-    int64_t xw = tables.FindWriter(site, wid.gen, wid.wid);
+    if (WriterReclaimedIn(self, site, wid.gen, wid.wid)) continue;
+    int64_t xw = self.tables.FindWriter(site, wid.gen, wid.wid);
     if (xw < 0) return CrdtErr::kStale;
-    const IntervalList* xl = ctx.Find(static_cast<uint32_t>(xw));
+    const IntervalList* xl = self.ctx.Find(static_cast<uint32_t>(xw));
     if (!xl || !CausalContext::ListIncludes(*xl, list)) return CrdtErr::kStale;
   }
+  return CrdtErr::kOk;
+}
 
-  // Validate that a referenced dot in `ds` is already covered by `ds.ctx`, `this->ctx`, or reclaimed.
-  auto dot_covered_by_self_or_delta = [&](uint32_t dw, uint64_t t) -> bool {
-    if (ds.ctx.Contains(dw, t)) return true;
-    const WriterId& wid = ds.tables.Writer(dw);
-    std::string_view site = ds.tables.WriterSite(dw);
-    if (reclaimed_in_self(site, wid.gen, wid.wid)) return true;
-    int64_t xw = tables.FindWriter(site, wid.gen, wid.wid);
-    return xw >= 0 && ctx.Contains(static_cast<uint32_t>(xw), t);
-  };
-
-  // Tombstone remove-set validation: every dot in D_r must already be covered by the delta range
-  // or by this state's context (or reclaimed). Prevents untrusted deltas from declaring arbitrary
-  // unseen dots as known and silently dropping future events.
+// Pre-mutation check: tombstone remove-sets and counter bases/resets reference only covered dots.
+// Pure read-only; `self` is never modified on error.
+bool ValidateDeltaPayloadDots(const CrdtState& self, const CrdtState& ds) {
   for (const auto& [r, dr] : ds.tombstones) {
     for (const Dot& x : dr) {
-      if (!dot_covered_by_self_or_delta(x.writer, x.t)) return CrdtErr::kInvalidPayload;
+      if (!DotCoveredBySelfOrDelta(self, ds, x.writer, x.t)) return false;
     }
   }
-
-  // Counter base and FoldedCounter reset-dot validation (prevents silencing unseen dots or
-  // leaving bases[w].rdot pointing to a lower-gen writer that gets reclaimed on fold).
-  auto validate_delta_counter = [&](const CounterState& c) -> bool {
-    if (c.folded.active && c.folded.reset_gen > 0) {
-      if (c.folded.reset_gen != ds.folded_gen) return false;
-      if (ds.tables.Writer(c.folded.rdot.writer).gen < ds.folded_gen + 1) return false;
-      if (!dot_covered_by_self_or_delta(c.folded.rdot.writer, c.folded.rdot.t)) return false;
-    }
-    for (const auto& [w, b] : c.bases) {
-      if (ds.tables.Writer(b.rdot.writer).gen < ds.tables.Writer(w).gen) return false;
-      if (!dot_covered_by_self_or_delta(w, b.obs_t)) return false;
-    }
-    return true;
-  };
   if (const CounterState* dc = ds.Counter()) {
-    if (!validate_delta_counter(*dc)) return CrdtErr::kInvalidPayload;
-  } else if (const MapState* dmap = ds.Map()) {
+    return ValidateDeltaCounterForMerge(self, ds, *dc);
+  }
+  if (const MapState* dmap = ds.Map()) {
     for (const auto& [field, fs] : dmap->fields) {
-      if (!validate_delta_counter(fs.counter)) return CrdtErr::kInvalidPayload;
+      if (!ValidateDeltaCounterForMerge(self, ds, fs.counter)) return false;
     }
   }
+  return true;
+}
 
-  // Classify delta writers already reclaimed by `this` (ignored) and local writers reclaimed by `d.full` (dropped).
-  std::vector<bool> dw_ignored(ds.tables.WriterCount(), false);
+struct MergeWriterPlan {
+  std::vector<bool> dw_ignored;
+  std::vector<bool> xw_drop;
+  size_t drop_count = 0;
+};
+
+// Classifies delta writers already reclaimed by `self` (ignored) and local writers reclaimed by
+// `d.full` (dropped). Read-only; does not mutate `self`.
+MergeWriterPlan ClassifyMergeWriters(const CrdtState& self, const Delta& d) {
+  const CrdtState& ds = d.st;
+  MergeWriterPlan plan;
+  plan.dw_ignored.assign(ds.tables.WriterCount(), false);
   for (uint32_t dw = 0; dw < ds.tables.WriterCount(); ++dw) {
     const WriterId& wid = ds.tables.Writer(dw);
     std::string_view site = ds.tables.WriterSite(dw);
-    if (reclaimed_in_self(site, wid.gen, wid.wid)) {
-      dw_ignored[dw] = true;
+    if (WriterReclaimedIn(self, site, wid.gen, wid.wid)) {
+      plan.dw_ignored[dw] = true;
     } else if (d.full && wid.gen < ds.folded_gen && !ds.ctx.Find(dw)) {
-      dw_ignored[dw] = true;
+      plan.dw_ignored[dw] = true;
     }
   }
 
-  std::vector<bool> xw_drop(tables.WriterCount(), false);
-  size_t drop_count = 0;
+  plan.xw_drop.assign(self.tables.WriterCount(), false);
   if (d.full && ds.folded_gen > 0) {
-    for (uint32_t xw = 0; xw < tables.WriterCount(); ++xw) {
-      const WriterId& wid = tables.Writer(xw);
-      if (reclaimed_in_delta(tables.WriterSite(xw), wid.gen, wid.wid)) {
-        xw_drop[xw] = true;
-        ++drop_count;
+    for (uint32_t xw = 0; xw < self.tables.WriterCount(); ++xw) {
+      const WriterId& wid = self.tables.Writer(xw);
+      if (WriterReclaimedIn(ds, self.tables.WriterSite(xw), wid.gen, wid.wid)) {
+        plan.xw_drop[xw] = true;
+        ++plan.drop_count;
       }
     }
   }
+  return plan;
+}
 
-  // Site and writer limits: the merged state must stay loadable (D18), crediting dropped writers/sites.
-  {
-    std::vector<bool> site_survives(tables.SiteCount(), false);
-    for (uint32_t xw = 0; xw < tables.WriterCount(); ++xw) {
-      if (!xw_drop[xw]) site_survives[tables.Writer(xw).site] = true;
+bool PeerHasSurvivingState(const PeerEntry& p, const std::vector<bool>& dropped) {
+  if (p.write_gen > 0) return true;
+  for (const auto& [w, list] : p.ctx.Writers()) {
+    if (!list.empty() && !dropped[w]) return true;
+  }
+  return false;
+}
+
+// Pre-mutation check: verifies post-merge site and writer counts stay within D18 limits,
+// crediting local writers/sites reclaimed by `plan.xw_drop`. Read-only.
+bool MergeFitsLimits(const CrdtState& self, const CrdtState& ds, const MergeWriterPlan& plan) {
+  std::vector<bool> site_survives(self.tables.SiteCount(), false);
+  for (uint32_t xw = 0; xw < self.tables.WriterCount(); ++xw) {
+    if (!plan.xw_drop[xw]) site_survives[self.tables.Writer(xw).site] = true;
+  }
+  for (const auto& [s, p] : self.peers) {
+    if (PeerHasSurvivingState(p, plan.xw_drop)) site_survives[s] = true;
+  }
+  size_t surviving_sites = 0;
+  for (bool b : site_survives) surviving_sites += b ? 1 : 0;
+
+  std::set<std::string_view> added_sites;
+  size_t new_writers = 0;
+  auto account_site = [&](std::string_view site) {
+    int64_t xs = self.tables.FindSite(site);
+    if (xs < 0 || !site_survives[static_cast<size_t>(xs)]) added_sites.insert(site);
+  };
+  for (uint32_t w = 0; w < ds.tables.WriterCount(); ++w) {
+    if (plan.dw_ignored[w]) continue;
+    const WriterId& wid = ds.tables.Writer(w);
+    std::string_view site = ds.tables.WriterSite(w);
+    account_site(site);
+    if (self.tables.FindWriter(site, wid.gen, wid.wid) < 0) ++new_writers;
+  }
+  for (const auto& [s, p] : ds.peers) {
+    if (PeerHasSurvivingState(p, plan.dw_ignored)) account_site(ds.tables.SiteName(s));
+  }
+  size_t surviving_writers = self.tables.WriterCount() - plan.drop_count;
+  return surviving_sites + added_sites.size() <= kMaxSites && surviving_writers + new_writers <= kMaxWriters;
+}
+
+// Drops local writers reclaimed by a FULL delta from store, tombstones, ctx, gc_floor, and peers.
+// Sets `*changed` on any removal and `*data_changed` when store dots or `ctx` entries are removed.
+void DropReclaimedLocalWriters(CrdtState& self, const std::vector<bool>& xw_drop, bool* changed, bool* data_changed) {
+  std::vector<Dot> local_store;
+  self.CollectStoreDots(&local_store);
+  for (const Dot& x : local_store) {
+    if (x.writer < xw_drop.size() && xw_drop[x.writer] && self.RemoveStoreDot(x)) {
+      *changed = true;
+      *data_changed = true;
     }
-    for (const auto& [s, p] : peers) {
-      if (p.write_gen > 0) {
-        site_survives[s] = true;
+  }
+  for (auto it = self.tombstones.begin(); it != self.tombstones.end();) {
+    if (it->first.writer < xw_drop.size() && xw_drop[it->first.writer]) {
+      it = self.tombstones.erase(it);
+      *changed = true;
+      continue;
+    }
+    DotList kept;
+    kept.reserve(it->second.size());
+    for (const Dot& x : it->second) {
+      if (!(x.writer < xw_drop.size() && xw_drop[x.writer])) kept.push_back(x);
+    }
+    if (kept.empty()) {
+      it = self.tombstones.erase(it);
+      *changed = true;
+    } else {
+      if (kept.size() != it->second.size()) {
+        it->second = std::move(kept);
+        *changed = true;
+      }
+      ++it;
+    }
+  }
+  for (uint32_t xw = 0; xw < xw_drop.size(); ++xw) {
+    if (!xw_drop[xw]) continue;
+    if (self.ctx.EraseWriter(xw)) {
+      *changed = true;
+      *data_changed = true;
+    }
+    if (self.gc_floor.EraseWriter(xw)) *changed = true;
+    for (auto& [s, p] : self.peers) {
+      if (p.ctx.EraseWriter(xw)) *changed = true;
+    }
+  }
+}
+
+bool HasDotAtGenNotIn(const WriterTable& tables, const DotList& src, const DotList& sorted_other, uint64_t min_gen) {
+  for (const Dot& x : src) {
+    if (!std::binary_search(sorted_other.begin(), sorted_other.end(), x) && tables.Writer(x.writer).gen >= min_gen) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Shared mutable accumulators and remapping helpers for the post-validation merge phases.
+struct MergeContext {
+  const std::vector<bool>& dw_ignored;
+  const std::vector<uint32_t>& wmap;
+  const std::vector<Dot>& known_before;
+  std::set<Dot> removed{};
+  bool changed = false;
+  bool data_changed = false;
+  uint64_t conflicts = 0;
+
+  Dot Remap(const Dot& x) const { return Dot{wmap[x.writer], x.t}; }
+  bool Admit(const Dot& lx) const {
+    return !std::binary_search(known_before.begin(), known_before.end(), lx) && removed.count(lx) == 0;
+  }
+};
+
+// Phase 4: applies incoming tombstones to the local store/context, records removed dots in
+// `mc.removed`, and retains uncollected `r -> D_r` mappings (counting real post-fold conflicts).
+void MergeTombstones(CrdtState& self, const CrdtState& ds, MergeContext* mc) {
+  auto remove_observed = [&](const Dot& dot) {
+    const bool erased = self.RemoveStoreDot(dot);
+    if (self.ctx.AddDot(dot) || erased) {
+      mc->changed = true;
+      mc->data_changed = true;
+    }
+    // Removal lists are often consecutive for a single writer. The hint
+    // remains optional after writer remapping or repeated observations.
+    mc->removed.emplace_hint(mc->removed.end(), dot);
+  };
+  for (const auto& [r, dr] : ds.tombstones) {
+    if (mc->dw_ignored[r.writer]) {
+      for (const Dot& x : dr) {
+        if (!mc->dw_ignored[x.writer]) remove_observed(mc->Remap(x));
+      }
+      continue;
+    }
+    Dot lr = mc->Remap(r);
+    DotList ld;
+    ld.reserve(dr.size());
+    for (const Dot& x : dr) {
+      if (!mc->dw_ignored[x.writer]) ld.push_back(mc->Remap(x));
+    }
+    std::sort(ld.begin(), ld.end());
+    for (const Dot& x : ld) remove_observed(x);
+    if (self.ctx.AddDot(lr)) {
+      mc->changed = true;
+      mc->data_changed = true;
+    }
+    if (ld.empty() || self.gc_floor.Contains(lr)) continue;
+    auto it = self.tombstones.find(lr);
+    if (it == self.tombstones.end()) {
+      self.tombstones.emplace(lr, std::move(ld));
+      mc->changed = true;
+      mc->data_changed = true;
+    } else if (it->second != ld) {
+      const uint64_t f_new = std::max(self.folded_gen, ds.folded_gen);
+      if (HasDotAtGenNotIn(self.tables, it->second, ld, f_new) ||
+          HasDotAtGenNotIn(self.tables, ld, it->second, f_new)) {
+        ++mc->conflicts;
+      }
+      DotList u;
+      std::set_union(it->second.begin(), it->second.end(), ld.begin(), ld.end(), std::back_inserter(u));
+      if (u.size() != it->second.size()) {
+        it->second = std::move(u);
+        mc->changed = true;
+        mc->data_changed = true;
+      }
+    }
+  }
+}
+
+// Phase 5: removes local store dots covered by `drange` that are absent from `dstore`.
+void RemoveDotKernelVictims(CrdtState& self, const CausalContext& drange, const std::vector<Dot>& dstore,
+                            MergeContext* mc) {
+  std::vector<Dot> victims;
+  for (const auto& [w, list] : drange.Writers()) {
+    for (const Interval& iv : list) self.CollectStoreDotsInRange(w, iv.lo, iv.hi, &victims);
+  }
+  for (const Dot& v : victims) {
+    if (std::binary_search(dstore.begin(), dstore.end(), v)) continue;
+    if (self.RemoveStoreDot(v)) {
+      mc->changed = true;
+      mc->data_changed = true;
+    }
+  }
+}
+
+void MergeSetEntries(CrdtState& self, const SetState& dset, MergeContext* mc) {
+  SetState* xs = self.Set();
+  for (const auto& [member, dots] : dset.members) {
+    for (const Dot& x : dots) {
+      if (mc->dw_ignored[x.writer]) continue;
+      Dot lx = mc->Remap(x);
+      auto bit = xs->by_dot.find(lx);
+      if (bit != xs->by_dot.end()) {
+        if (View(bit->second) != View(member)) ++mc->conflicts;
         continue;
       }
-      for (const auto& [xw, list] : p.ctx.Writers()) {
-        if (!list.empty() && !xw_drop[xw]) {
-          site_survives[s] = true;
-          break;
-        }
-      }
-    }
-    size_t surviving_sites = 0;
-    for (bool b : site_survives) surviving_sites += b ? 1 : 0;
-
-    std::set<std::string_view> added_sites;
-    size_t new_writers = 0;
-    auto account_site = [&](std::string_view site) {
-      int64_t xs = tables.FindSite(site);
-      if (xs < 0 || !site_survives[static_cast<size_t>(xs)]) added_sites.insert(site);
-    };
-    for (uint32_t w = 0; w < ds.tables.WriterCount(); ++w) {
-      if (dw_ignored[w]) continue;
-      const WriterId& wid = ds.tables.Writer(w);
-      std::string_view site = ds.tables.WriterSite(w);
-      account_site(site);
-      if (tables.FindWriter(site, wid.gen, wid.wid) < 0) ++new_writers;
-    }
-    for (const auto& [s, p] : ds.peers) {
-      bool any_peer = p.write_gen > 0;
-      if (!any_peer) {
-        for (const auto& [dw, list] : p.ctx.Writers()) {
-          if (!list.empty() && !dw_ignored[dw]) {
-            any_peer = true;
-            break;
-          }
-        }
-      }
-      if (!any_peer) continue;
-      account_site(ds.tables.SiteName(s));
-    }
-    size_t surviving_writers = tables.WriterCount() - drop_count;
-    if (surviving_sites + added_sites.size() > kMaxSites || surviving_writers + new_writers > kMaxWriters) {
-      return CrdtErr::kWriterLimit;
+      if (!mc->Admit(lx)) continue;
+      self.AddSetDot(View(member), lx);
+      mc->changed = true;
+      mc->data_changed = true;
     }
   }
+}
+
+void MergeRegEntries(CrdtState& self, const RegisterState& dreg, MergeContext* mc) {
+  RegisterState* xr = self.Reg();
+  for (const auto& e : dreg.entries) {
+    if (mc->dw_ignored[e.dot.writer]) continue;
+    Dot lx = mc->Remap(e.dot);
+    auto it = FindReg(&xr->entries, lx);
+    if (it != xr->entries.end()) {
+      if (it->value != e.value) ++mc->conflicts;
+      continue;
+    }
+    if (!mc->Admit(lx)) continue;
+    InsertReg(&xr->entries, lx, View(e.value));
+    mc->changed = true;
+    mc->data_changed = true;
+  }
+}
+
+void MergeMapRegEntries(CrdtState& self, const MapState& dmap, MergeContext* mc) {
+  MapState* xm = self.Map();
+  for (const auto& [field, fs] : dmap.fields) {
+    for (const auto& e : fs.regs) {
+      if (mc->dw_ignored[e.dot.writer]) continue;
+      Dot lx = mc->Remap(e.dot);
+      auto bit = xm->by_dot.find(lx);
+      if (bit != xm->by_dot.end()) {
+        if (View(bit->second) != View(field)) {
+          ++mc->conflicts;
+        } else {
+          auto fit = xm->fields.find(View(field));
+          if (fit != xm->fields.end()) {
+            auto rit = FindReg(&fit->second.regs, lx);
+            if (rit != fit->second.regs.end() && rit->value != e.value) ++mc->conflicts;
+          }
+        }
+        continue;
+      }
+      if (!mc->Admit(lx)) continue;
+      self.AddMapRegEntry(View(field), lx, View(e.value));
+      mc->changed = true;
+      mc->data_changed = true;
+    }
+  }
+}
+
+// Phase 7: merges top-level or per-field counters using v2 generation-aware folding.
+void MergeCountersForDelta(CrdtState& self, const CrdtState& ds, uint64_t old_fg, MergeContext* mc) {
+  if (const CounterState* dc = ds.Counter()) {
+    if (MergeCounterV2(self.tables, self.Counter(), old_fg, *dc, ds.folded_gen, ds.tables, mc->wmap, &mc->conflicts)) {
+      mc->changed = true;
+      mc->data_changed = true;
+    }
+    return;
+  }
+  const MapState* dmap = ds.Map();
+  if (!dmap) return;
+
+  MapState* xm = self.Map();
+  for (const auto& [field, fs] : dmap->fields) {
+    if (fs.counter.Empty() && ds.folded_gen <= old_fg) continue;
+    auto fit = xm->fields.find(View(field));
+    if (fit == xm->fields.end()) {
+      if (fs.counter.Empty()) continue;
+      fit = xm->fields.emplace(RmString(field.data(), field.size()), FieldState()).first;
+    }
+    if (MergeCounterV2(self.tables, &fit->second.counter, old_fg, fs.counter, ds.folded_gen, ds.tables, mc->wmap,
+                       &mc->conflicts)) {
+      mc->changed = true;
+      mc->data_changed = true;
+    }
+    if (fit->second.Empty()) xm->fields.erase(fit);
+  }
+  if (ds.folded_gen <= old_fg) return;
+
+  CounterState empty_counter;
+  for (auto it = xm->fields.begin(); it != xm->fields.end();) {
+    if (dmap->fields.find(View(it->first)) != dmap->fields.end()) {
+      ++it;
+      continue;
+    }
+    if (!it->second.counter.Empty() && MergeCounterV2(self.tables, &it->second.counter, old_fg, empty_counter,
+                                                      ds.folded_gen, ds.tables, mc->wmap, &mc->conflicts)) {
+      mc->changed = true;
+      mc->data_changed = true;
+    }
+    if (it->second.Empty()) {
+      it = xm->fields.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+// Phases 8-9: unions causal context, generation watermarks, FULL gc_floor, and per-site peers.
+void MergeMetadataAndPeers(CrdtState& self, const Delta& d, const CausalContext& drange, const MergeWriterPlan& plan,
+                           MergeContext* mc) {
+  const CrdtState& ds = d.st;
+  if (self.ctx.UnionWith(drange)) {
+    mc->changed = true;
+    mc->data_changed = true;
+  }
+  if (ds.write_gen > self.write_gen) {
+    self.write_gen = ds.write_gen;
+    mc->changed = true;
+    mc->data_changed = true;
+  }
+  if (ds.folded_gen > self.folded_gen) {
+    self.folded_gen = ds.folded_gen;
+    mc->changed = true;
+    mc->data_changed = true;
+  }
+  if (d.full && !ds.gc_floor.Empty() && self.gc_floor.UnionWith(ds.gc_floor.Remapped(mc->wmap))) {
+    mc->changed = true;
+    mc->data_changed = true;
+    for (auto it = self.tombstones.begin(); it != self.tombstones.end();) {
+      if (self.gc_floor.Contains(it->first)) {
+        it = self.tombstones.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  for (const auto& [s, p] : ds.peers) {
+    CausalContext lc = p.ctx.Remapped(mc->wmap);
+    if (plan.drop_count > 0) {
+      for (uint32_t xw = 0; xw < plan.xw_drop.size(); ++xw) {
+        if (plan.xw_drop[xw]) lc.EraseWriter(xw);
+      }
+    }
+    if (lc.Empty() && p.write_gen == 0) continue;
+    uint32_t xs = self.tables.InternSite(ds.tables.SiteName(s));
+    PeerEntry& dst_p = self.peers[xs];
+    if (dst_p.ctx.UnionWith(lc)) mc->changed = true;
+    if (p.write_gen > dst_p.write_gen) {
+      dst_p.write_gen = p.write_gen;
+      mc->changed = true;
+    }
+  }
+}
+
+// Lazily interns referenced local writers into an outgoing delta's WriterTable.
+struct DeltaWriterMapper {
+  const CrdtState& src;
+  CrdtState& dst;
+  std::vector<uint32_t> wmap;
+
+  DeltaWriterMapper(const CrdtState& s, CrdtState& d) : src(s), dst(d), wmap(s.tables.WriterCount(), kNoIndex) {}
+
+  uint32_t MapWriter(uint32_t w) {
+    if (wmap[w] == kNoIndex) {
+      const WriterId& wid = src.tables.Writer(w);
+      wmap[w] = dst.tables.InternWriter(src.tables.WriterSite(w), wid.gen, wid.wid);
+    }
+    return wmap[w];
+  }
+
+  Dot MapDot(const Dot& x) { return Dot{MapWriter(x.writer), x.t}; }
+
+  CausalContext MapCtx(const CausalContext& c) {
+    CausalContext r;
+    for (const auto& [w, list] : c.Writers()) {
+      if (!list.empty()) r.SetWriterList(MapWriter(w), list);
+    }
+    return r;
+  }
+};
+
+bool ContextHasReclaimedWriter(const CrdtState& self, const ContextMsg* cq) {
+  if (!cq || self.folded_gen == 0) return false;
+  for (const auto& [w, list] : cq->ctx.Writers()) {
+    if (list.empty()) continue;
+    const WriterId& wid = cq->tables.Writer(w);
+    if (WriterReclaimedIn(self, cq->tables.WriterSite(w), wid.gen, wid.wid)) return true;
+  }
+  return false;
+}
+
+void ExtractStoreEntries(const CrdtState& self, const CausalContext& range, DeltaWriterMapper* mapper, CrdtState* os) {
+  if (const SetState* s = self.Set()) {
+    for (const auto& [w, list] : range.Writers()) {
+      for (const Interval& iv : list) {
+        for (auto it = s->by_dot.lower_bound(Dot{w, iv.lo + 1}); it != s->by_dot.end(); ++it) {
+          if (it->first.writer != w || it->first.t > iv.hi) break;
+          os->AddSetDot(View(it->second), mapper->MapDot(it->first));
+        }
+      }
+    }
+  } else if (const RegisterState* r = self.Reg()) {
+    for (const auto& e : r->entries) {
+      if (range.Contains(e.dot)) os->AddRegEntry(mapper->MapDot(e.dot), View(e.value));
+    }
+  } else if (const MapState* m = self.Map()) {
+    for (const auto& [w, list] : range.Writers()) {
+      for (const Interval& iv : list) {
+        for (auto it = m->by_dot.lower_bound(Dot{w, iv.lo + 1}); it != m->by_dot.end(); ++it) {
+          if (it->first.writer != w || it->first.t > iv.hi) break;
+          auto fit = m->fields.find(View(it->second));
+          if (fit == m->fields.end()) continue;
+          auto rit = FindRegConst(fit->second.regs, it->first);
+          if (rit == fit->second.regs.end()) continue;
+          os->AddMapRegEntry(View(fit->first), mapper->MapDot(it->first), View(rit->value));
+        }
+      }
+    }
+  }
+}
+
+void ExtractCounterInto(const CounterState& src, const CausalContext& range, DeltaWriterMapper* mapper,
+                        CounterState* dst) {
+  if (src.folded.active) {
+    dst->folded = src.folded;
+    if (dst->folded.reset_gen > 0) dst->folded.rdot = mapper->MapDot(src.folded.rdot);
+  }
+  for (const auto& [w, slot] : src.slots) {
+    if (range.Contains(w, slot.t)) dst->slots[mapper->MapWriter(w)] = slot;
+  }
+  for (const auto& [w, base] : src.bases) {
+    if (range.Contains(base.rdot)) {
+      CounterBase b = base;
+      b.rdot = mapper->MapDot(base.rdot);
+      dst->bases[mapper->MapWriter(w)] = b;
+    }
+  }
+}
+
+void ExtractCounters(const CrdtState& self, const CausalContext& range, DeltaWriterMapper* mapper, CrdtState* os) {
+  if (const CounterState* c = self.Counter()) {
+    ExtractCounterInto(*c, range, mapper, os->Counter());
+    return;
+  }
+  const MapState* m = self.Map();
+  if (!m) return;
+  MapState* om = os->Map();
+  for (const auto& [field, fs] : m->fields) {
+    if (fs.counter.Empty()) continue;
+    CounterState tmp;
+    ExtractCounterInto(fs.counter, range, mapper, &tmp);
+    if (tmp.Empty()) continue;
+    auto fit = om->fields.find(View(field));
+    if (fit == om->fields.end()) {
+      fit = om->fields.emplace(RmString(field.data(), field.size()), FieldState()).first;
+    }
+    fit->second.counter = std::move(tmp);
+  }
+}
+
+void ExtractTombstonesAndPeers(const CrdtState& self, const CausalContext& range, std::string_view origin_site,
+                               DeltaWriterMapper* mapper, Delta* out) {
+  CrdtState& os = out->st;
+  for (const auto& [w, list] : range.Writers()) {
+    for (const Interval& iv : list) {
+      for (auto it = self.tombstones.lower_bound(Dot{w, iv.lo + 1}); it != self.tombstones.end(); ++it) {
+        if (it->first.writer != w || it->first.t > iv.hi) break;
+        DotList dr;
+        dr.reserve(it->second.size());
+        for (const Dot& x : it->second) dr.push_back(mapper->MapDot(x));
+        std::sort(dr.begin(), dr.end());
+        os.tombstones.emplace(mapper->MapDot(it->first), std::move(dr));
+      }
+    }
+  }
+
+  for (const auto& [s, p] : self.peers) {
+    if (p.Empty()) continue;
+    uint32_t site = os.tables.InternSite(self.tables.SiteName(s));
+    os.peers[site].ctx.UnionWith(mapper->MapCtx(p.ctx));
+    os.peers[site].write_gen = std::max(os.peers[site].write_gen, p.write_gen);
+  }
+  if (!origin_site.empty()) {
+    int64_t existing = os.tables.FindSite(origin_site);
+    if (existing >= 0 || os.tables.SiteCount() < kMaxSites) {
+      uint32_t o = existing >= 0 ? static_cast<uint32_t>(existing) : os.tables.InternSite(origin_site);
+      out->origin = o;
+      if (!self.ctx.Empty() || self.write_gen > 0) {
+        os.peers[o].ctx.UnionWith(mapper->MapCtx(self.ctx));
+        os.peers[o].write_gen = std::max(os.peers[o].write_gen, self.write_gen);
+      }
+    }
+  }
+}
+
+}  // namespace
+
+CrdtErr CrdtState::Merge(const Delta& d, MergeStats* stats, std::vector<uint32_t>* remap_out) {
+  const CrdtState& ds = d.st;
+  if (CrdtErr err = ValidateMergeHeaderAndBase(*this, d); err != CrdtErr::kOk) return err;
+  if (!ValidateDeltaPayloadDots(*this, ds)) return CrdtErr::kInvalidPayload;
+
+  MergeWriterPlan plan = ClassifyMergeWriters(*this, d);
+  if (!MergeFitsLimits(*this, ds, plan)) return CrdtErr::kWriterLimit;
 
   // 3. Remap non-ignored delta writer indices into this table.
   std::vector<uint32_t> wmap(ds.tables.WriterCount(), kNoIndex);
   for (uint32_t w = 0; w < ds.tables.WriterCount(); ++w) {
-    if (dw_ignored[w]) continue;
+    if (plan.dw_ignored[w]) continue;
     const WriterId& wid = ds.tables.Writer(w);
     wmap[w] = tables.InternWriter(ds.tables.WriterSite(w), wid.gen, wid.wid);
   }
-  auto R = [&](const Dot& x) { return Dot{wmap[x.writer], x.t}; };
 
   if (type == CrdtType::kNone) {
     type = ds.type;
     InitPayload(type);
   }
 
-  bool changed = false;
-  bool data_changed = false;
-  uint64_t conflicts = 0;
-
   // Delta store dots (local indices, excluding ignored writers), and the subset already known before this merge.
   std::vector<Dot> dstore;
   ForEachStoreDot(ds, [&](const Dot& x) {
-    if (!dw_ignored[x.writer]) dstore.push_back(R(x));
+    if (!plan.dw_ignored[x.writer]) dstore.push_back(Dot{wmap[x.writer], x.t});
   });
   // Writer remapping may change the order of an otherwise sorted store.
   validation::SortStoreDots(dstore);
@@ -785,294 +1235,32 @@ CrdtErr CrdtState::Merge(const Delta& d, MergeStats* stats, std::vector<uint32_t
     if (ctx.Contains(x)) known_before.push_back(x);
   }
 
-  // Drop local writers reclaimed by a FULL delta (store, tombstones, ctx, gc_floor, peers).
-  if (drop_count > 0) {
-    std::vector<Dot> local_store;
-    CollectStoreDots(&local_store);
-    for (const Dot& x : local_store) {
-      if (x.writer < xw_drop.size() && xw_drop[x.writer]) {
-        if (RemoveStoreDot(x)) {
-          changed = true;
-          data_changed = true;
-        }
-      }
-    }
-    for (auto it = tombstones.begin(); it != tombstones.end();) {
-      if (it->first.writer < xw_drop.size() && xw_drop[it->first.writer]) {
-        it = tombstones.erase(it);
-        changed = true;
-        continue;
-      }
-      DotList kept;
-      kept.reserve(it->second.size());
-      for (const Dot& x : it->second) {
-        if (!(x.writer < xw_drop.size() && xw_drop[x.writer])) kept.push_back(x);
-      }
-      if (kept.empty()) {
-        it = tombstones.erase(it);
-        changed = true;
-      } else {
-        if (kept.size() != it->second.size()) {
-          it->second = std::move(kept);
-          changed = true;
-        }
-        ++it;
-      }
-    }
-    for (uint32_t xw = 0; xw < xw_drop.size(); ++xw) {
-      if (!xw_drop[xw]) continue;
-      if (ctx.EraseWriter(xw)) {
-        changed = true;
-        data_changed = true;
-      }
-      if (gc_floor.EraseWriter(xw)) changed = true;
-      for (auto& [s, p] : peers) {
-        if (p.ctx.EraseWriter(xw)) changed = true;
-      }
-    }
+  MergeContext mc{plan.dw_ignored, wmap, known_before};
+  if (plan.drop_count > 0) {
+    DropReclaimedLocalWriters(*this, plan.xw_drop, &mc.changed, &mc.data_changed);
   }
 
-  // 4. Tombstones: remove D_r from the store, record r and D_r as known, keep r -> D_r unless collected.
-  std::set<Dot> removed;
-  auto remove_observed = [&](const Dot& dot) {
-    const bool erased = RemoveStoreDot(dot);
-    if (ctx.AddDot(dot) || erased) {
-      changed = true;
-      data_changed = true;
-    }
-    // Removal lists are often consecutive for a single writer. The hint
-    // remains optional after writer remapping or repeated observations.
-    removed.emplace_hint(removed.end(), dot);
-  };
-  for (const auto& [r, dr] : ds.tombstones) {
-    if (dw_ignored[r.writer]) {
-      for (const Dot& x : dr) {
-        if (!dw_ignored[x.writer]) remove_observed(R(x));
-      }
-      continue;
-    }
-    Dot lr = R(r);
-    DotList ld;
-    ld.reserve(dr.size());
-    for (const Dot& x : dr) {
-      if (!dw_ignored[x.writer]) ld.push_back(R(x));
-    }
-    std::sort(ld.begin(), ld.end());
-    for (const Dot& x : ld) remove_observed(x);
-    if (ctx.AddDot(lr)) {
-      changed = true;
-      data_changed = true;
-    }
-    if (!ld.empty() && !gc_floor.Contains(lr)) {
-      auto it = tombstones.find(lr);
-      if (it == tombstones.end()) {
-        tombstones.emplace(lr, std::move(ld));
-        changed = true;
-        data_changed = true;
-      } else if (it->second != ld) {
-        const uint64_t f_new = std::max(folded_gen, ds.folded_gen);
-        bool real_conflict = false;
-        for (const Dot& x : it->second) {
-          if (!std::binary_search(ld.begin(), ld.end(), x) && tables.Writer(x.writer).gen >= f_new) {
-            real_conflict = true;
-            break;
-          }
-        }
-        if (!real_conflict) {
-          for (const Dot& x : ld) {
-            if (!std::binary_search(it->second.begin(), it->second.end(), x) && tables.Writer(x.writer).gen >= f_new) {
-              real_conflict = true;
-              break;
-            }
-          }
-        }
-        if (real_conflict) ++conflicts;
-        DotList u;
-        std::set_union(it->second.begin(), it->second.end(), ld.begin(), ld.end(), std::back_inserter(u));
-        if (u.size() != it->second.size()) {
-          it->second = std::move(u);
-          changed = true;
-          data_changed = true;
-        }
-      }
-    }
-  }
+  MergeTombstones(*this, ds, &mc);
 
-  // 5. Dot kernel: entries whose dot is in the delta range but not in the delta store were removed.
   CausalContext drange = ds.ctx.Remapped(wmap);
-  {
-    std::vector<Dot> victims;
-    for (const auto& [w, list] : drange.Writers()) {
-      for (const Interval& iv : list) CollectStoreDotsInRange(w, iv.lo, iv.hi, &victims);
-    }
-    for (const Dot& v : victims) {
-      if (std::binary_search(dstore.begin(), dstore.end(), v)) continue;
-      if (RemoveStoreDot(v)) {
-        changed = true;
-        data_changed = true;
-      }
-    }
-  }
+  RemoveDotKernelVictims(*this, drange, dstore, &mc);
 
-  // 6. Insert delta entries this state has neither seen nor removed.
-  auto admit = [&](const Dot& lx) {
-    return !std::binary_search(known_before.begin(), known_before.end(), lx) && removed.count(lx) == 0;
-  };
   if (const SetState* dset = ds.Set()) {
-    SetState* xs = Set();
-    for (const auto& [member, dots] : dset->members) {
-      for (const Dot& x : dots) {
-        if (dw_ignored[x.writer]) continue;
-        Dot lx = R(x);
-        auto bit = xs->by_dot.find(lx);
-        if (bit != xs->by_dot.end()) {
-          if (View(bit->second) != View(member)) ++conflicts;
-          continue;
-        }
-        if (!admit(lx)) continue;
-        AddSetDot(View(member), lx);
-        changed = true;
-        data_changed = true;
-      }
-    }
+    MergeSetEntries(*this, *dset, &mc);
   } else if (const RegisterState* dreg = ds.Reg()) {
-    RegisterState* xr = Reg();
-    for (const auto& e : dreg->entries) {
-      if (dw_ignored[e.dot.writer]) continue;
-      Dot lx = R(e.dot);
-      auto it = FindReg(&xr->entries, lx);
-      if (it != xr->entries.end()) {
-        if (it->value != e.value) ++conflicts;
-        continue;
-      }
-      if (!admit(lx)) continue;
-      InsertReg(&xr->entries, lx, View(e.value));
-      changed = true;
-      data_changed = true;
-    }
+    MergeRegEntries(*this, *dreg, &mc);
   } else if (const MapState* dmap = ds.Map()) {
-    MapState* xm = Map();
-    for (const auto& [field, fs] : dmap->fields) {
-      for (const auto& e : fs.regs) {
-        if (dw_ignored[e.dot.writer]) continue;
-        Dot lx = R(e.dot);
-        auto bit = xm->by_dot.find(lx);
-        if (bit != xm->by_dot.end()) {
-          if (View(bit->second) != View(field)) {
-            ++conflicts;
-          } else {
-            auto fit = xm->fields.find(View(field));
-            if (fit != xm->fields.end()) {
-              auto rit = FindReg(&fit->second.regs, lx);
-              if (rit != fit->second.regs.end() && rit->value != e.value) ++conflicts;
-            }
-          }
-          continue;
-        }
-        if (!admit(lx)) continue;
-        AddMapRegEntry(View(field), lx, View(e.value));
-        changed = true;
-        data_changed = true;
-      }
-    }
+    MergeMapRegEntries(*this, *dmap, &mc);
   }
 
-  // 7. Counter slots, bases, and FoldedCounter (v2 generation-aware merge).
   const uint64_t old_fg = folded_gen;
-  if (const CounterState* dc = ds.Counter()) {
-    if (MergeCounterV2(tables, Counter(), old_fg, *dc, ds.folded_gen, ds.tables, wmap, &conflicts)) {
-      changed = true;
-      data_changed = true;
-    }
-  } else if (const MapState* dmap = ds.Map()) {
-    MapState* xm = Map();
-    for (const auto& [field, fs] : dmap->fields) {
-      if (fs.counter.Empty() && ds.folded_gen <= old_fg) continue;
-      auto fit = xm->fields.find(View(field));
-      if (fit == xm->fields.end()) {
-        if (fs.counter.Empty()) continue;
-        fit = xm->fields.emplace(RmString(field.data(), field.size()), FieldState()).first;
-      }
-      if (MergeCounterV2(tables, &fit->second.counter, old_fg, fs.counter, ds.folded_gen, ds.tables, wmap,
-                         &conflicts)) {
-        changed = true;
-        data_changed = true;
-      }
-      if (fit->second.Empty()) xm->fields.erase(fit);
-    }
-    if (ds.folded_gen > old_fg) {
-      CounterState empty_counter;
-      for (auto it = xm->fields.begin(); it != xm->fields.end();) {
-        if (dmap->fields.find(View(it->first)) != dmap->fields.end()) {
-          ++it;
-          continue;
-        }
-        if (!it->second.counter.Empty() &&
-            MergeCounterV2(tables, &it->second.counter, old_fg, empty_counter, ds.folded_gen, ds.tables, wmap,
-                           &conflicts)) {
-          changed = true;
-          data_changed = true;
-        }
-        if (it->second.Empty()) {
-          it = xm->fields.erase(it);
-        } else {
-          ++it;
-        }
-      }
-    }
-  }
+  MergeCountersForDelta(*this, ds, old_fg, &mc);
+  MergeMetadataAndPeers(*this, d, drange, plan, &mc);
 
-  // 8. Context union, generation watermarks; FULL deltas also carry the source's collection floor.
-  if (ctx.UnionWith(drange)) {
-    changed = true;
-    data_changed = true;
-  }
-  if (ds.write_gen > write_gen) {
-    write_gen = ds.write_gen;
-    changed = true;
-    data_changed = true;
-  }
-  if (ds.folded_gen > folded_gen) {
-    folded_gen = ds.folded_gen;
-    changed = true;
-    data_changed = true;
-  }
-  if (d.full && !ds.gc_floor.Empty()) {
-    if (gc_floor.UnionWith(ds.gc_floor.Remapped(wmap))) {
-      changed = true;
-      data_changed = true;
-      for (auto it = tombstones.begin(); it != tombstones.end();) {
-        if (gc_floor.Contains(it->first)) {
-          it = tombstones.erase(it);
-        } else {
-          ++it;
-        }
-      }
-    }
-  }
-
-  // 9. Peer contexts and write_gen watermarks: per-site union/max.
-  for (const auto& [s, p] : ds.peers) {
-    CausalContext lc = p.ctx.Remapped(wmap);
-    if (drop_count > 0) {
-      for (uint32_t xw = 0; xw < xw_drop.size(); ++xw) {
-        if (xw_drop[xw]) lc.EraseWriter(xw);
-      }
-    }
-    if (lc.Empty() && p.write_gen == 0) continue;
-    uint32_t xs = tables.InternSite(ds.tables.SiteName(s));
-    PeerEntry& dst_p = peers[xs];
-    if (dst_p.ctx.UnionWith(lc)) changed = true;
-    if (p.write_gen > dst_p.write_gen) {
-      dst_p.write_gen = p.write_gen;
-      changed = true;
-    }
-  }
-
-  if (drop_count > 0) CompactTables(remap_out);
-  stats->changed = changed;
-  stats->data_changed = data_changed;
-  stats->dot_conflicts += conflicts;
+  if (plan.drop_count > 0) CompactTables(remap_out);
+  stats->changed = mc.changed;
+  stats->data_changed = mc.data_changed;
+  stats->dot_conflicts += mc.conflicts;
   return CrdtErr::kOk;
 }
 
@@ -1094,22 +1282,8 @@ CausalContext CrdtState::ToLocal(const ContextMsg& msg) const {
 CrdtErr CrdtState::ExtractDelta(const ContextMsg* cq, std::string_view origin_site, Delta* out) const {
   CausalContext cq_local;
   if (cq) cq_local = ToLocal(*cq);
-  bool cq_has_reclaimed = false;
-  if (cq && folded_gen > 0) {
-    for (const auto& [w, list] : cq->ctx.Writers()) {
-      if (list.empty()) continue;
-      const WriterId& wid = cq->tables.Writer(w);
-      if (wid.gen < folded_gen) {
-        int64_t xw = tables.FindWriter(cq->tables.WriterSite(w), wid.gen, wid.wid);
-        if (xw < 0 || !ctx.Find(static_cast<uint32_t>(xw))) {
-          cq_has_reclaimed = true;
-          break;
-        }
-      }
-    }
-  }
   const bool full = !cq_local.Includes(gc_floor) || (folded_gen > 0 && (!cq || cq->folded_gen < folded_gen)) ||
-                    cq_has_reclaimed;
+                    ContextHasReclaimedWriter(*this, cq);
   CausalContext range = full ? ctx : ctx.Subtract(cq_local);
 
   CrdtState& os = out->st;
@@ -1120,123 +1294,17 @@ CrdtErr CrdtState::ExtractDelta(const ContextMsg* cq, std::string_view origin_si
   out->full = full;
   out->origin = -1;
 
-  std::vector<uint32_t> wmap(tables.WriterCount(), kNoIndex);
-  auto W = [&](uint32_t w) {
-    if (wmap[w] == kNoIndex) {
-      const WriterId& wid = tables.Writer(w);
-      wmap[w] = os.tables.InternWriter(tables.WriterSite(w), wid.gen, wid.wid);
-    }
-    return wmap[w];
-  };
-  auto D = [&](const Dot& x) { return Dot{W(x.writer), x.t}; };
-  auto map_ctx = [&](const CausalContext& c) {
-    CausalContext r;
-    for (const auto& [w, list] : c.Writers()) {
-      if (!list.empty()) r.SetWriterList(W(w), list);
-    }
-    return r;
-  };
-
+  DeltaWriterMapper mapper(*this, os);
   if (!full && cq) {
     CausalContext used_base = ctx.Intersect(cq_local);
-    out->base = map_ctx(used_base);
+    out->base = mapper.MapCtx(used_base);
   }
-  os.ctx = map_ctx(range);
-  if (full) os.gc_floor = map_ctx(gc_floor);
+  os.ctx = mapper.MapCtx(range);
+  if (full) os.gc_floor = mapper.MapCtx(gc_floor);
 
-  // Dot store entries, counter slots and offsets whose dot is in the range (i.e. not in C_q).
-  auto for_range = [&](const auto& fn) {
-    for (const auto& [w, list] : range.Writers()) {
-      for (const Interval& iv : list) fn(w, iv);
-    }
-  };
-  if (const SetState* s = Set()) {
-    for_range([&](uint32_t w, const Interval& iv) {
-      for (auto it = s->by_dot.lower_bound(Dot{w, iv.lo + 1}); it != s->by_dot.end(); ++it) {
-        if (it->first.writer != w || it->first.t > iv.hi) break;
-        os.AddSetDot(View(it->second), D(it->first));
-      }
-    });
-  } else if (const RegisterState* r = Reg()) {
-    for (const auto& e : r->entries) {
-      if (range.Contains(e.dot)) os.AddRegEntry(D(e.dot), View(e.value));
-    }
-  } else if (const MapState* m = Map()) {
-    for_range([&](uint32_t w, const Interval& iv) {
-      for (auto it = m->by_dot.lower_bound(Dot{w, iv.lo + 1}); it != m->by_dot.end(); ++it) {
-        if (it->first.writer != w || it->first.t > iv.hi) break;
-        auto fit = m->fields.find(View(it->second));
-        if (fit == m->fields.end()) continue;
-        auto rit = FindRegConst(fit->second.regs, it->first);
-        if (rit == fit->second.regs.end()) continue;
-        os.AddMapRegEntry(View(fit->first), D(it->first), View(rit->value));
-      }
-    });
-  }
-
-  auto extract_counter = [&](const CounterState& src, CounterState* dst) {
-    if (src.folded.active) {
-      dst->folded = src.folded;
-      if (dst->folded.reset_gen > 0) dst->folded.rdot = D(src.folded.rdot);
-    }
-    for (const auto& [w, slot] : src.slots) {
-      if (range.Contains(w, slot.t)) dst->slots[W(w)] = slot;
-    }
-    for (const auto& [w, base] : src.bases) {
-      if (range.Contains(base.rdot)) {
-        CounterBase b = base;
-        b.rdot = D(base.rdot);
-        dst->bases[W(w)] = b;
-      }
-    }
-  };
-  if (const CounterState* c = Counter()) {
-    extract_counter(*c, os.Counter());
-  } else if (const MapState* m = Map()) {
-    MapState* om = os.Map();
-    for (const auto& [field, fs] : m->fields) {
-      if (fs.counter.Empty()) continue;
-      CounterState tmp;
-      extract_counter(fs.counter, &tmp);
-      if (tmp.Empty()) continue;
-      auto fit = om->fields.find(View(field));
-      if (fit == om->fields.end()) {
-        fit = om->fields.emplace(RmString(field.data(), field.size()), FieldState()).first;
-      }
-      fit->second.counter = std::move(tmp);
-    }
-  }
-
-  // Tombstones whose event is in the range.
-  for_range([&](uint32_t w, const Interval& iv) {
-    for (auto it = tombstones.lower_bound(Dot{w, iv.lo + 1}); it != tombstones.end(); ++it) {
-      if (it->first.writer != w || it->first.t > iv.hi) break;
-      DotList dr;
-      dr.reserve(it->second.size());
-      for (const Dot& x : it->second) dr.push_back(D(x));
-      std::sort(dr.begin(), dr.end());
-      os.tombstones.emplace(D(it->first), std::move(dr));
-    }
-  });
-
-  // Peer contexts and write_gen watermarks plus this site's own state.
-  for (const auto& [s, p] : peers) {
-    if (p.Empty()) continue;
-    uint32_t site = os.tables.InternSite(tables.SiteName(s));
-    os.peers[site].ctx.UnionWith(map_ctx(p.ctx));
-    os.peers[site].write_gen = std::max(os.peers[site].write_gen, p.write_gen);
-  }
-  if (!origin_site.empty()) {
-    int64_t existing = os.tables.FindSite(origin_site);
-    if (existing >= 0 || os.tables.SiteCount() < kMaxSites) {
-      uint32_t o = existing >= 0 ? static_cast<uint32_t>(existing) : os.tables.InternSite(origin_site);
-      out->origin = o;
-      if (!ctx.Empty() || write_gen > 0) {
-        os.peers[o].ctx.UnionWith(map_ctx(ctx));
-        os.peers[o].write_gen = std::max(os.peers[o].write_gen, write_gen);
-      }
-    }
-  }
+  ExtractStoreEntries(*this, range, &mapper, &os);
+  ExtractCounters(*this, range, &mapper, &os);
+  ExtractTombstonesAndPeers(*this, range, origin_site, &mapper, out);
 
   if (os.tables.SiteCount() > kMaxSites || os.tables.WriterCount() > kMaxWriters) return CrdtErr::kWriterLimit;
   return CrdtErr::kOk;
