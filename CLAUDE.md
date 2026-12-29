@@ -72,7 +72,7 @@ Dockerfile 必须支持纯离线构建（面向无外网的内网环境）。所
 
 ### 6. 项目阶段：初期迭代 / Unstable（暂不发布 Release）
 
-- 本仓库整体仍处于**初期快速迭代的 `unstable` 阶段**，**暂不计划发布任何正式 Release**（不要主动升级 `CMakeLists.txt` 版本号、打 `v*` tag、推动封版或将发版作为默认后续任务，除非用户明确提出）。
+- 各模块目前仍为 `unstable`。按[统一跟踪表](doc/release-readiness.md)的范围和任务编号推进验收。不得自行升级全仓版本、打标签或发布。
 - 变更记录统一追加到 `CHANGELOG.md` 的 `[Unreleased]` 段落，不切分新版本号。
 - **不背负历史版本兼容包袱**：在 `main` 上允许直接进行破坏性改动（命令语义、配置项、内部 RDB/AOF/AUX/RPC 二进制格式等），无需为历史提交或旧版快照保留多版本兼容/升级降级代码（仅保留外部对照所需的兼容边界，例如 `gemini-bloom` 与 RedisBloom 的 `MBbloom--` RDB 互通，以及对齐公开 Redis/Valkey 模块命令语义的部分）。
 
