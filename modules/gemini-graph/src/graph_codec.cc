@@ -198,65 +198,80 @@ void EncodeGraph(const Graph& g, std::string* out) {
   });
 }
 
-GraphErr DecodeGraph(std::string_view data, Graph* out) {
-  gemini::BinReader r(data);
-  uint32_t magic = 0;
-  uint32_t version = 0;
+namespace {
+
+struct GraphCodecHeader {
   uint32_t num_syms = 0;
   uint32_t num_nodes = 0;
   uint32_t num_edges = 0;
   uint32_t edge_slot_count = 0;
-  if (!r.ReadU32(&magic) || !r.ReadU32(&version) || !r.ReadU32(&num_syms) || !r.ReadU32(&num_nodes) ||
-      !r.ReadU32(&num_edges) || !r.ReadU32(&edge_slot_count)) {
-    return GraphErr::kCorruptData;
+};
+
+// Reads and validates the codec header, minimum payload size bounds, and edge slot extent.
+// Does not touch the target Graph; returns false on truncated or malformed header.
+bool ReadGraphHeader(gemini::BinReader* r, GraphCodecHeader* hdr) {
+  uint32_t magic = 0;
+  uint32_t version = 0;
+  if (!r->ReadU32(&magic) || !r->ReadU32(&version) || !r->ReadU32(&hdr->num_syms) || !r->ReadU32(&hdr->num_nodes) ||
+      !r->ReadU32(&hdr->num_edges) || !r->ReadU32(&hdr->edge_slot_count)) {
+    return false;
   }
   if (magic != kGraphCodecMagic || version != kGraphCodecVersion) {
-    return GraphErr::kCorruptData;
+    return false;
   }
-
   // Bound counts against remaining payload size before reserve() to prevent OOM abort.
   // Min bytes: symbol >= 4B, node >= 12B (ext_len+lbl_cnt+prop_cnt), edge >= 56B (eid+src+dst+type+w+3*ts+sup+prop_cnt).
-  if (4ULL * num_syms + 12ULL * num_nodes + 56ULL * num_edges > r.Remaining()) {
-    return GraphErr::kCorruptData;
+  if (4ULL * hdr->num_syms + 12ULL * hdr->num_nodes + 56ULL * hdr->num_edges > r->Remaining()) {
+    return false;
   }
   // RestoreEdge stores gaps sparsely. Validate the logical extent against
   // the ordered records below, independent of the ratio of dead to live IDs.
-  if (edge_slot_count < num_edges || (num_edges == 0 && edge_slot_count != 0)) {
-    return GraphErr::kCorruptData;
+  if (hdr->edge_slot_count < hdr->num_edges || (hdr->num_edges == 0 && hdr->edge_slot_count != 0)) {
+    return false;
   }
+  return true;
+}
 
-  out->RestoreBegin(num_syms, num_nodes);
+// Interns `num_syms` unique symbols into `out`; rejects duplicate symbols that shrink the table.
+bool DecodeGraphSymbols(gemini::BinReader* r, uint32_t num_syms, Graph* out) {
   for (uint32_t i = 0; i < num_syms; ++i) {
     std::string_view s;
-    if (!r.ReadBytes(&s)) return GraphErr::kCorruptData;
+    if (!r->ReadBytes(&s)) return false;
     out->Symbols().Intern(s);
   }
-  // Reject duplicate symbols that would shrink SymbolTable below num_syms.
-  if (out->Symbols().Size() != num_syms) return GraphErr::kCorruptData;
+  return out->Symbols().Size() == num_syms;
+}
 
+// Decodes `num_nodes` node records (ext_id, strictly ascending unique labels, properties) into `out`.
+GraphErr DecodeGraphNodes(gemini::BinReader* r, uint32_t num_syms, uint32_t num_nodes, Graph* out) {
   for (uint32_t i = 0; i < num_nodes; ++i) {
     std::string_view ext_id;
     uint32_t label_cnt = 0;
-    if (!r.ReadBytes(&ext_id) || !r.ReadU32(&label_cnt)) return GraphErr::kCorruptData;
-    if (label_cnt > r.Remaining() / 4) return GraphErr::kCorruptData;
+    if (!r->ReadBytes(&ext_id) || !r->ReadU32(&label_cnt)) return GraphErr::kCorruptData;
+    if (label_cnt > r->Remaining() / 4) return GraphErr::kCorruptData;
     RmVector<SymId> labels;
     labels.reserve(std::min(label_cnt, 256u));
     SymId prev_lid = 0;
     for (uint32_t j = 0; j < label_cnt; ++j) {
       SymId lid = kInvalidSymId;
-      if (!r.ReadU32(&lid) || lid >= num_syms) return GraphErr::kCorruptData;
+      if (!r->ReadU32(&lid) || lid >= num_syms) return GraphErr::kCorruptData;
       if (j > 0 && lid <= prev_lid) return GraphErr::kCorruptData;  // Enforce sorted unique labels.
       prev_lid = lid;
       labels.push_back(lid);
     }
     RmVector<PropEntry> props;
-    if (!ReadProps(&r, num_syms, &props)) return GraphErr::kCorruptData;
+    if (!ReadProps(r, num_syms, &props)) return GraphErr::kCorruptData;
     GraphErr err = out->RestoreNode(ext_id, labels, std::move(props));
     if (err != GraphErr::kOk) return err;
   }
+  return GraphErr::kOk;
+}
 
+// Decodes `hdr.num_edges` edge records with strictly ascending unique EdgeIds and validates
+// that the final EdgeId matches `hdr.edge_slot_count - 1`.
+GraphErr DecodeGraphEdges(gemini::BinReader* r, const GraphCodecHeader& hdr, Graph* out) {
   EdgeId prev_eid = 0;
-  for (uint32_t i = 0; i < num_edges; ++i) {
+  for (uint32_t i = 0; i < hdr.num_edges; ++i) {
     EdgeId eid = kInvalidEdgeId;
     NodeId src = kInvalidNodeId;
     NodeId dst = kInvalidNodeId;
@@ -264,23 +279,36 @@ GraphErr DecodeGraph(std::string_view data, Graph* out) {
     double weight = 1.0;
     TemporalSpan ts;
     EdgeId sup = kInvalidEdgeId;
-    if (!r.ReadU32(&eid) || !r.ReadU32(&src) || !r.ReadU32(&dst) || !r.ReadU32(&type_id) || !r.ReadDouble(&weight) ||
-        !r.ReadI64(&ts.valid_from_ms) || !r.ReadI64(&ts.valid_to_ms) || !r.ReadI64(&ts.created_ms) ||
-        !r.ReadU32(&sup)) {
+    if (!r->ReadU32(&eid) || !r->ReadU32(&src) || !r->ReadU32(&dst) || !r->ReadU32(&type_id) ||
+        !r->ReadDouble(&weight) || !r->ReadI64(&ts.valid_from_ms) || !r->ReadI64(&ts.valid_to_ms) ||
+        !r->ReadI64(&ts.created_ms) || !r->ReadU32(&sup)) {
       return GraphErr::kCorruptData;
     }
-    if (eid >= edge_slot_count) return GraphErr::kCorruptData;
+    if (eid >= hdr.edge_slot_count) return GraphErr::kCorruptData;
     if (i > 0 && eid <= prev_eid) return GraphErr::kCorruptData;  // Enforce strictly ascending unique EdgeIds.
     prev_eid = eid;
-    if (type_id >= num_syms) return GraphErr::kCorruptData;
-    if (sup != kInvalidEdgeId && (sup >= edge_slot_count || sup == eid)) return GraphErr::kCorruptData;
+    if (type_id >= hdr.num_syms) return GraphErr::kCorruptData;
+    if (sup != kInvalidEdgeId && (sup >= hdr.edge_slot_count || sup == eid)) return GraphErr::kCorruptData;
     RmVector<PropEntry> props;
-    if (!ReadProps(&r, num_syms, &props)) return GraphErr::kCorruptData;
+    if (!ReadProps(r, hdr.num_syms, &props)) return GraphErr::kCorruptData;
     GraphErr err = out->RestoreEdge(eid, src, dst, type_id, weight, ts, sup, std::move(props));
     if (err != GraphErr::kOk) return err;
   }
+  if (hdr.num_edges > 0 && prev_eid + 1 != hdr.edge_slot_count) return GraphErr::kCorruptData;
+  return GraphErr::kOk;
+}
 
-  if (num_edges > 0 && prev_eid + 1 != edge_slot_count) return GraphErr::kCorruptData;
+}  // namespace
+
+GraphErr DecodeGraph(std::string_view data, Graph* out) {
+  gemini::BinReader r(data);
+  GraphCodecHeader hdr;
+  if (!ReadGraphHeader(&r, &hdr)) return GraphErr::kCorruptData;
+
+  out->RestoreBegin(hdr.num_syms, hdr.num_nodes);
+  if (!DecodeGraphSymbols(&r, hdr.num_syms, out)) return GraphErr::kCorruptData;
+  if (GraphErr err = DecodeGraphNodes(&r, hdr.num_syms, hdr.num_nodes, out); err != GraphErr::kOk) return err;
+  if (GraphErr err = DecodeGraphEdges(&r, hdr, out); err != GraphErr::kOk) return err;
   if (!r.AtEnd()) return GraphErr::kCorruptData;
   return out->FinalizeRestore();
 }

@@ -209,84 +209,74 @@ SubgraphResult ExtractSubgraph(const Graph& g, const SubgraphQuery& q) {
   return res;
 }
 
-ShortestPathResult FindShortestPath(const Graph& g, const ShortestPathQuery& q) {
+namespace {
+
+// Unweighted BFS shortest path within `q.max_depth`; sets `weight_overflow` if edge sum overflows.
+ShortestPathResult FindShortestPathUnweighted(const Graph& g, const ShortestPathQuery& q) {
   ShortestPathResult res;
-  if (!g.GetNodeById(q.src_id) || !g.GetNodeById(q.dst_id)) return res;
+  struct ParentInfo {
+    NodeId parent = kInvalidNodeId;
+    EdgeId via_edge = kInvalidEdgeId;
+    uint32_t depth = 0;
+  };
+  std::unordered_map<NodeId, ParentInfo> visited;
+  visited.emplace(q.src_id, ParentInfo{kInvalidNodeId, kInvalidEdgeId, 0});
 
-  if (q.src_id == q.dst_id) {
-    res.found = true;
-    res.length = 0;
-    res.total_weight = 0.0;
-    res.nodes.push_back(q.src_id);
-    return res;
-  }
+  std::queue<NodeId> bfs;
+  bfs.push(q.src_id);
 
-  if (q.max_depth == 0) return res;
+  bool found = false;
+  while (!bfs.empty() && !found) {
+    NodeId u = bfs.front();
+    bfs.pop();
+    uint32_t d = visited[u].depth;
+    if (d >= q.max_depth) continue;
 
-  if (!q.weighted) {
-    // Unweighted BFS
-    struct ParentInfo {
-      NodeId parent = kInvalidNodeId;
-      EdgeId via_edge = kInvalidEdgeId;
-      uint32_t depth = 0;
-    };
-    std::unordered_map<NodeId, ParentInfo> visited;
-    visited.emplace(q.src_id, ParentInfo{kInvalidNodeId, kInvalidEdgeId, 0});
-
-    std::queue<NodeId> bfs;
-    bfs.push(q.src_id);
-
-    bool found = false;
-    while (!bfs.empty() && !found) {
-      NodeId u = bfs.front();
-      bfs.pop();
-      uint32_t d = visited[u].depth;
-      if (d >= q.max_depth) continue;
-
-      ForEachFilteredEdge(g, u, q.dir, q.type_filter, q.time_filter,
-                          [&](const AdjEntry& e, bool /*is_out*/) -> bool {
-                            if (visited.find(e.neighbor) != visited.end()) return true;
-                            visited.emplace(e.neighbor, ParentInfo{u, e.edge_id, d + 1});
-                            if (e.neighbor == q.dst_id) {
-                              found = true;
-                              return false;
-                            }
-                            if (d + 1 < q.max_depth) {
-                              bfs.push(e.neighbor);
-                            }
-                            return true;
-                          });
-    }
-
-    if (!found) return res;
-    res.found = true;
-    NodeId cur = q.dst_id;
-    double wsum = 0.0;
-    while (cur != kInvalidNodeId) {
-      res.nodes.push_back(cur);
-      const auto& p = visited[cur];
-      if (p.via_edge != kInvalidEdgeId) {
-        res.edges.push_back(p.via_edge);
-        if (const EdgeRecord* er = g.GetEdge(p.via_edge)) {
-          wsum += er->weight;
-        }
+    ForEachFilteredEdge(g, u, q.dir, q.type_filter, q.time_filter, [&](const AdjEntry& e, bool /*is_out*/) -> bool {
+      if (visited.find(e.neighbor) != visited.end()) return true;
+      visited.emplace(e.neighbor, ParentInfo{u, e.edge_id, d + 1});
+      if (e.neighbor == q.dst_id) {
+        found = true;
+        return false;
       }
-      cur = p.parent;
-    }
-    std::reverse(res.nodes.begin(), res.nodes.end());
-    std::reverse(res.edges.begin(), res.edges.end());
-    res.length = static_cast<uint32_t>(res.edges.size());
-    if (!std::isfinite(wsum)) {
-      res = {};
-      res.weight_overflow = true;
-      return res;
-    }
-    res.total_weight = wsum;
-    return res;
+      if (d + 1 < q.max_depth) {
+        bfs.push(e.neighbor);
+      }
+      return true;
+    });
   }
 
-  // Weighted Dijkstra with exact hop-constrained state (node, hops) to avoid pruning
-  // slightly heavier but shorter-hop paths that can reach dst within max_depth.
+  if (!found) return res;
+  res.found = true;
+  NodeId cur = q.dst_id;
+  double wsum = 0.0;
+  while (cur != kInvalidNodeId) {
+    res.nodes.push_back(cur);
+    const auto& p = visited[cur];
+    if (p.via_edge != kInvalidEdgeId) {
+      res.edges.push_back(p.via_edge);
+      if (const EdgeRecord* er = g.GetEdge(p.via_edge)) {
+        wsum += er->weight;
+      }
+    }
+    cur = p.parent;
+  }
+  std::reverse(res.nodes.begin(), res.nodes.end());
+  std::reverse(res.edges.begin(), res.edges.end());
+  res.length = static_cast<uint32_t>(res.edges.size());
+  if (!std::isfinite(wsum)) {
+    res = {};
+    res.weight_overflow = true;
+    return res;
+  }
+  res.total_weight = wsum;
+  return res;
+}
+
+// Weighted Dijkstra with exact hop-constrained state (node, hops) to avoid pruning
+// slightly heavier but shorter-hop paths that can reach dst within max_depth.
+ShortestPathResult FindShortestPathWeighted(const Graph& g, const ShortestPathQuery& q) {
+  ShortestPathResult res;
   struct State {
     double dist;
     uint32_t hops;
@@ -377,6 +367,24 @@ ShortestPathResult FindShortestPath(const Graph& g, const ShortestPathQuery& q) 
   }
 
   return res;
+}
+
+}  // namespace
+
+ShortestPathResult FindShortestPath(const Graph& g, const ShortestPathQuery& q) {
+  ShortestPathResult res;
+  if (!g.GetNodeById(q.src_id) || !g.GetNodeById(q.dst_id)) return res;
+
+  if (q.src_id == q.dst_id) {
+    res.found = true;
+    res.length = 0;
+    res.total_weight = 0.0;
+    res.nodes.push_back(q.src_id);
+    return res;
+  }
+
+  if (q.max_depth == 0) return res;
+  return q.weighted ? FindShortestPathWeighted(g, q) : FindShortestPathUnweighted(g, q);
 }
 
 }  // namespace gemini_graph

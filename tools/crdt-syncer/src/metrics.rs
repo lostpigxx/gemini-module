@@ -16,7 +16,7 @@ use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::metrics::histogram::{exponential_buckets, Histogram};
-use prometheus_client::registry::Registry;
+use prometheus_client::registry::{Metric, Registry};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -104,182 +104,165 @@ pub struct Metrics {
     ready: AtomicBool,
 }
 
+type HistogramCtor = fn() -> Histogram;
+
+fn reg<M: Clone + Metric>(registry: &mut Registry, name: &str, help: &str, metric: M) -> M {
+    registry.register(name, help, metric.clone());
+    metric
+}
+
+fn reg_hist<L>(
+    registry: &mut Registry,
+    name: &str,
+    help: &str,
+    ctor: HistogramCtor,
+) -> Family<L, Histogram>
+where
+    L: Clone + Eq + std::hash::Hash + std::fmt::Debug + EncodeLabelSet + Send + Sync + 'static,
+{
+    reg(registry, name, help, Family::new_with_constructor(ctor))
+}
+
+fn latency_histogram() -> Histogram {
+    Histogram::new(exponential_buckets(0.0005, 2.0, 14))
+}
+
+fn batch_size_histogram() -> Histogram {
+    Histogram::new(exponential_buckets(1.0, 2.0, 10))
+}
+
+fn rate_limit_histogram() -> Histogram {
+    Histogram::new(exponential_buckets(0.001, 2.0, 13))
+}
+
 impl Metrics {
     pub fn new() -> Arc<Self> {
-        let mut registry = Registry::default();
-
-        let pushes_total = Family::<PeerOutcomeLabels, Counter>::default();
-        registry.register(
-            "crdt_syncer_pushes",
-            "Total CRDT key sync push outcomes per peer",
-            pushes_total.clone(),
-        );
-
-        let delta_bytes_total = Family::<PeerDirLabels, Counter>::default();
-        registry.register(
-            "crdt_syncer_delta_bytes",
-            "Total uncompressed CRDT delta bytes transferred",
-            delta_bytes_total.clone(),
-        );
-
-        let wire_bytes_total = Family::<PeerDirLabels, Counter>::default();
-        registry.register(
-            "crdt_syncer_wire_bytes",
-            "Total wire bytes transferred after optional compression",
-            wire_bytes_total.clone(),
-        );
-
-        let push_duration_seconds = Family::<PeerLabels, Histogram>::new_with_constructor(|| {
-            Histogram::new(exponential_buckets(0.0005, 2.0, 14))
-        });
-        registry.register(
-            "crdt_syncer_push_duration_seconds",
-            "End-to-end batch sync duration in seconds",
-            push_duration_seconds.clone(),
-        );
-
-        let merge_rtt_seconds = Family::<PeerLabels, Histogram>::new_with_constructor(|| {
-            Histogram::new(exponential_buckets(0.0005, 2.0, 14))
-        });
-        registry.register(
-            "crdt_syncer_merge_rtt_seconds",
-            "Remote merge round-trip latency in seconds",
-            merge_rtt_seconds.clone(),
-        );
-
-        let batch_size = Family::<PeerLabels, Histogram>::new_with_constructor(|| {
-            Histogram::new(exponential_buckets(1.0, 2.0, 10))
-        });
-        registry.register(
-            "crdt_syncer_batch_size",
-            "Number of keys dispatched per merge batch",
-            batch_size.clone(),
-        );
-
-        let inflight_keys = Family::<PeerLabels, Gauge<i64, AtomicI64>>::default();
-        registry.register(
-            "crdt_syncer_inflight_keys",
-            "Current number of keys inflight to a peer",
-            inflight_keys.clone(),
-        );
-
-        let dirty_queue_depth = Family::<PeerLabels, Gauge<i64, AtomicI64>>::default();
-        registry.register(
-            "crdt_syncer_dirty_queue_depth",
-            "Current dirty key queue depth waiting to sync to a peer",
-            dirty_queue_depth.clone(),
-        );
-
-        let peer_up = Family::<PeerLabels, Gauge<i64, AtomicI64>>::default();
-        registry.register(
-            "crdt_syncer_peer_up",
-            "Remote peer health (1 = healthy, 0 = failing)",
-            peer_up.clone(),
-        );
-
-        let events_received_total = Family::<SourceLabels, Counter>::default();
-        registry.register(
-            "crdt_syncer_events_received",
-            "Total CRDT key notifications received from keyspace events or SCAN",
-            events_received_total.clone(),
-        );
-
-        let checkpoint_entries = Gauge::<i64, AtomicI64>::default();
-        registry.register(
-            "crdt_syncer_checkpoint_entries",
-            "Current number of persisted (peer, key) checkpoint entries",
-            checkpoint_entries.clone(),
-        );
-
-        let checkpoint_flushes_total = Family::<ResultLabels, Counter>::default();
-        registry.register(
-            "crdt_syncer_checkpoint_flushes",
-            "Total checkpoint batch flush attempts to redb",
-            checkpoint_flushes_total.clone(),
-        );
-
-        let http_requests_total = Family::<HttpLabels, Counter>::default();
-        registry.register(
-            "crdt_syncer_http_requests",
-            "Total HTTP receiver requests handled",
-            http_requests_total.clone(),
-        );
-
-        let mq_messages_total = Family::<MqMessageLabels, Counter>::default();
-        registry.register(
-            "crdt_syncer_mq_messages",
-            "Total message-queue delta items published or consumed",
-            mq_messages_total.clone(),
-        );
-
-        let mq_consumer_offset = Family::<MqOffsetLabels, Gauge<i64, AtomicI64>>::default();
-        registry.register(
-            "crdt_syncer_mq_consumer_offset",
-            "Latest applied message-queue consumer offset per topic and partition",
-            mq_consumer_offset.clone(),
-        );
-
-        let config_reloads_total = Family::<ResultLabels, Counter>::default();
-        registry.register(
-            "crdt_syncer_config_reloads",
-            "Total SIGHUP dynamic configuration reload attempts",
-            config_reloads_total.clone(),
-        );
-
-        let rate_limited_total = Family::<PeerKindLabels, Counter>::default();
-        registry.register(
-            "crdt_syncer_rate_limited",
-            "Total batches throttled by per-peer rate limiters",
-            rate_limited_total.clone(),
-        );
-
-        let rate_limit_wait_seconds = Family::<PeerKindLabels, Histogram>::new_with_constructor(|| {
-            Histogram::new(exponential_buckets(0.001, 2.0, 13))
-        });
-        registry.register(
-            "crdt_syncer_rate_limit_wait_seconds",
-            "Time spent waiting on per-peer token bucket rate limiters in seconds",
-            rate_limit_wait_seconds.clone(),
-        );
-
-        let checkpoint_pruned_total = Counter::default();
-        registry.register(
-            "crdt_syncer_checkpoint_pruned",
-            "Total expired checkpoint entries pruned by runtime TTL",
-            checkpoint_pruned_total.clone(),
-        );
-
-        let last_scan_timestamp_seconds = Gauge::<i64, AtomicI64>::default();
-        registry.register(
-            "crdt_syncer_last_scan_timestamp_seconds",
-            "Unix timestamp of the last completed full SCAN pass",
-            last_scan_timestamp_seconds.clone(),
-        );
-
-        Arc::new(Self {
-            registry,
-            pushes_total,
-            delta_bytes_total,
-            wire_bytes_total,
-            push_duration_seconds,
-            merge_rtt_seconds,
-            batch_size,
-            inflight_keys,
-            dirty_queue_depth,
-            peer_up,
-            events_received_total,
-            checkpoint_entries,
-            checkpoint_flushes_total,
-            http_requests_total,
-            mq_messages_total,
-            mq_consumer_offset,
-            config_reloads_total,
-            rate_limited_total,
-            rate_limit_wait_seconds,
-            checkpoint_pruned_total,
-            last_scan_timestamp_seconds,
+        let mut r = Registry::default();
+        let m = Self {
+            pushes_total: reg(
+                &mut r,
+                "crdt_syncer_pushes",
+                "Total CRDT key sync push outcomes per peer",
+                Family::default(),
+            ),
+            delta_bytes_total: reg(
+                &mut r,
+                "crdt_syncer_delta_bytes",
+                "Total uncompressed CRDT delta bytes transferred",
+                Family::default(),
+            ),
+            wire_bytes_total: reg(
+                &mut r,
+                "crdt_syncer_wire_bytes",
+                "Total wire bytes transferred after optional compression",
+                Family::default(),
+            ),
+            push_duration_seconds: reg_hist(
+                &mut r,
+                "crdt_syncer_push_duration_seconds",
+                "End-to-end batch sync duration in seconds",
+                latency_histogram,
+            ),
+            merge_rtt_seconds: reg_hist(
+                &mut r,
+                "crdt_syncer_merge_rtt_seconds",
+                "Remote merge round-trip latency in seconds",
+                latency_histogram,
+            ),
+            batch_size: reg_hist(
+                &mut r,
+                "crdt_syncer_batch_size",
+                "Number of keys dispatched per merge batch",
+                batch_size_histogram,
+            ),
+            inflight_keys: reg(
+                &mut r,
+                "crdt_syncer_inflight_keys",
+                "Current number of keys inflight to a peer",
+                Family::default(),
+            ),
+            dirty_queue_depth: reg(
+                &mut r,
+                "crdt_syncer_dirty_queue_depth",
+                "Current dirty key queue depth waiting to sync to a peer",
+                Family::default(),
+            ),
+            peer_up: reg(
+                &mut r,
+                "crdt_syncer_peer_up",
+                "Remote peer health (1 = healthy, 0 = failing)",
+                Family::default(),
+            ),
+            events_received_total: reg(
+                &mut r,
+                "crdt_syncer_events_received",
+                "Total CRDT key notifications received from keyspace events or SCAN",
+                Family::default(),
+            ),
+            checkpoint_entries: reg(
+                &mut r,
+                "crdt_syncer_checkpoint_entries",
+                "Current number of persisted (peer, key) checkpoint entries",
+                Gauge::default(),
+            ),
+            checkpoint_flushes_total: reg(
+                &mut r,
+                "crdt_syncer_checkpoint_flushes",
+                "Total checkpoint batch flush attempts to redb",
+                Family::default(),
+            ),
+            http_requests_total: reg(
+                &mut r,
+                "crdt_syncer_http_requests",
+                "Total HTTP receiver requests handled",
+                Family::default(),
+            ),
+            mq_messages_total: reg(
+                &mut r,
+                "crdt_syncer_mq_messages",
+                "Total message-queue delta items published or consumed",
+                Family::default(),
+            ),
+            mq_consumer_offset: reg(
+                &mut r,
+                "crdt_syncer_mq_consumer_offset",
+                "Latest applied message-queue consumer offset per topic and partition",
+                Family::default(),
+            ),
+            config_reloads_total: reg(
+                &mut r,
+                "crdt_syncer_config_reloads",
+                "Total SIGHUP dynamic configuration reload attempts",
+                Family::default(),
+            ),
+            rate_limited_total: reg(
+                &mut r,
+                "crdt_syncer_rate_limited",
+                "Total batches throttled by per-peer rate limiters",
+                Family::default(),
+            ),
+            rate_limit_wait_seconds: reg_hist(
+                &mut r,
+                "crdt_syncer_rate_limit_wait_seconds",
+                "Time spent waiting on per-peer token bucket rate limiters in seconds",
+                rate_limit_histogram,
+            ),
+            checkpoint_pruned_total: reg(
+                &mut r,
+                "crdt_syncer_checkpoint_pruned",
+                "Total expired checkpoint entries pruned by runtime TTL",
+                Counter::default(),
+            ),
+            last_scan_timestamp_seconds: reg(
+                &mut r,
+                "crdt_syncer_last_scan_timestamp_seconds",
+                "Unix timestamp of the last completed full SCAN pass",
+                Gauge::default(),
+            ),
+            registry: r,
             ready: AtomicBool::new(false),
-        })
+        };
+        Arc::new(m)
     }
 
     pub fn set_ready(&self, ready: bool) {

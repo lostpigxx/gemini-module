@@ -98,44 +98,85 @@ fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     }
 }
 
-/// Decode a GMCD v2 CONTEXT byte slice.
-pub fn decode_context(data: &[u8]) -> Result<DecodedContext, GmcdError> {
-    if data.len() < 8 || data[..8] != GMCD_CONTEXT_HEADER {
-        return Err(GmcdError::InvalidHeader);
-    }
+fn decode_sites(data: &[u8], pos: &mut usize) -> Result<Vec<Vec<u8>>, GmcdError> {
     let nbytes = data.len();
-    let mut pos = 8;
-
-    let ns = read_varint(data, &mut pos)? as usize;
+    let ns = read_varint(data, pos)? as usize;
     let mut sites = Vec::with_capacity(ns.min(1024));
     for _ in 0..ns {
-        let len = read_varint(data, &mut pos)? as usize;
-        if len > nbytes.saturating_sub(pos) {
+        let len = read_varint(data, pos)? as usize;
+        if len > nbytes.saturating_sub(*pos) {
             return Err(GmcdError::TruncatedSiteName);
         }
-        sites.push(data[pos..pos + len].to_vec());
-        pos += len;
+        sites.push(data[*pos..*pos + len].to_vec());
+        *pos += len;
     }
+    Ok(sites)
+}
 
-    let nw = read_varint(data, &mut pos)? as usize;
+fn decode_writers(
+    data: &[u8],
+    pos: &mut usize,
+    sites: &[Vec<u8>],
+) -> Result<Vec<WriterKey>, GmcdError> {
+    let nbytes = data.len();
+    let nw = read_varint(data, pos)? as usize;
     let mut writers = Vec::with_capacity(nw.min(4096));
     for _ in 0..nw {
-        let s = read_varint(data, &mut pos)? as usize;
+        let s = read_varint(data, pos)? as usize;
         if s >= sites.len() {
             return Err(GmcdError::SiteIndexOutOfRange);
         }
-        let gen = read_varint(data, &mut pos)?;
-        if 8 > nbytes.saturating_sub(pos) {
+        let gen = read_varint(data, pos)?;
+        if 8 > nbytes.saturating_sub(*pos) {
             return Err(GmcdError::TruncatedWriterId);
         }
-        let wid = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
-        pos += 8;
+        let wid = u64::from_le_bytes(data[*pos..*pos + 8].try_into().unwrap());
+        *pos += 8;
         writers.push(WriterKey {
             site: sites[s].clone(),
             gen,
             wid,
         });
     }
+    Ok(writers)
+}
+
+fn decode_context_entries(
+    data: &[u8],
+    pos: &mut usize,
+    writers: &[WriterKey],
+) -> Result<BTreeMap<WriterKey, Vec<(u64, u64)>>, GmcdError> {
+    let m = read_varint(data, pos)? as usize;
+    let mut entries = BTreeMap::new();
+    for _ in 0..m {
+        let w = read_varint(data, pos)? as usize;
+        if w >= writers.len() {
+            return Err(GmcdError::WriterIndexOutOfRange);
+        }
+        let k = read_varint(data, pos)? as usize;
+        let mut ivs = Vec::with_capacity(k.min(256));
+        for _ in 0..k {
+            let lo = read_varint(data, pos)?;
+            let hi = read_varint(data, pos)?;
+            if lo >= hi {
+                return Err(GmcdError::InvalidInterval { lo, hi });
+            }
+            ivs.push((lo, hi));
+        }
+        entries.insert(writers[w].clone(), ivs);
+    }
+    Ok(entries)
+}
+
+/// Decode a GMCD v2 CONTEXT byte slice.
+pub fn decode_context(data: &[u8]) -> Result<DecodedContext, GmcdError> {
+    if data.len() < 8 || data[..8] != GMCD_CONTEXT_HEADER {
+        return Err(GmcdError::InvalidHeader);
+    }
+    let mut pos = 8;
+
+    let sites = decode_sites(data, &mut pos)?;
+    let writers = decode_writers(data, &mut pos, &sites)?;
 
     let write_gen = read_varint(data, &mut pos)?;
     let folded_gen = read_varint(data, &mut pos)?;
@@ -146,27 +187,9 @@ pub fn decode_context(data: &[u8]) -> Result<DecodedContext, GmcdError> {
         });
     }
 
-    let m = read_varint(data, &mut pos)? as usize;
-    let mut entries = BTreeMap::new();
-    for _ in 0..m {
-        let w = read_varint(data, &mut pos)? as usize;
-        if w >= writers.len() {
-            return Err(GmcdError::WriterIndexOutOfRange);
-        }
-        let k = read_varint(data, &mut pos)? as usize;
-        let mut ivs = Vec::with_capacity(k.min(256));
-        for _ in 0..k {
-            let lo = read_varint(data, &mut pos)?;
-            let hi = read_varint(data, &mut pos)?;
-            if lo >= hi {
-                return Err(GmcdError::InvalidInterval { lo, hi });
-            }
-            ivs.push((lo, hi));
-        }
-        entries.insert(writers[w].clone(), ivs);
-    }
+    let entries = decode_context_entries(data, &mut pos, &writers)?;
 
-    if pos != nbytes {
+    if pos != data.len() {
         return Err(GmcdError::TrailingBytes);
     }
 
@@ -400,6 +423,60 @@ mod tests {
         // ns = 0 encoded non-minimally as 0x80 0x00
         bad.extend_from_slice(&[0x80, 0x00, 0, 0, 0, 0]);
         assert_eq!(decode_context(&bad), Err(GmcdError::NonMinimalVarint));
+    }
+
+    #[test]
+    fn decode_context_rejects_malformed_sections() {
+        assert_eq!(decode_context(b"short"), Err(GmcdError::InvalidHeader));
+
+        // Truncated site name (ns=1, len=5, only 2 bytes present).
+        let mut trunc_site = GMCD_CONTEXT_HEADER.to_vec();
+        trunc_site.extend_from_slice(&[1, 5, b'a', b'b']);
+        assert_eq!(decode_context(&trunc_site), Err(GmcdError::TruncatedSiteName));
+
+        // Site index out of range (ns=1 "a", nw=1, site_idx=1).
+        let mut bad_site = GMCD_CONTEXT_HEADER.to_vec();
+        bad_site.extend_from_slice(&[1, 1, b'a', 1, 1]);
+        assert_eq!(decode_context(&bad_site), Err(GmcdError::SiteIndexOutOfRange));
+
+        // Truncated 8-byte writer id (ns=1 "a", nw=1, site=0, gen=0, only 4 bytes).
+        let mut trunc_wid = GMCD_CONTEXT_HEADER.to_vec();
+        trunc_wid.extend_from_slice(&[1, 1, b'a', 1, 0, 0, 1, 2, 3, 4]);
+        assert_eq!(decode_context(&trunc_wid), Err(GmcdError::TruncatedWriterId));
+
+        // Invalid generation pair: folded_gen=2 with write_gen=2 (< folded_gen + 1).
+        let mut bad_gen = GMCD_CONTEXT_HEADER.to_vec();
+        bad_gen.extend_from_slice(&[0, 0, 2, 2, 0]);
+        assert_eq!(
+            decode_context(&bad_gen),
+            Err(GmcdError::InvalidGenerationPair {
+                write_gen: 2,
+                folded_gen: 2,
+            })
+        );
+
+        // Writer index out of range (ns=0, nw=0, wg=0, fg=0, m=1, w=0).
+        let mut bad_writer = GMCD_CONTEXT_HEADER.to_vec();
+        bad_writer.extend_from_slice(&[0, 0, 0, 0, 1, 0]);
+        assert_eq!(
+            decode_context(&bad_writer),
+            Err(GmcdError::WriterIndexOutOfRange)
+        );
+
+        // Invalid interval lo >= hi (ns=1 "a", nw=1, site=0, gen=0, wid=1, wg=0, fg=0, m=1, w=0, k=1, lo=5, hi=5).
+        let mut bad_iv = GMCD_CONTEXT_HEADER.to_vec();
+        bad_iv.extend_from_slice(&[1, 1, b'a', 1, 0, 0]);
+        bad_iv.extend_from_slice(&1u64.to_le_bytes());
+        bad_iv.extend_from_slice(&[0, 0, 1, 0, 1, 5, 5]);
+        assert_eq!(
+            decode_context(&bad_iv),
+            Err(GmcdError::InvalidInterval { lo: 5, hi: 5 })
+        );
+
+        // Trailing bytes after valid empty context.
+        let mut trailing = GMCD_CONTEXT_HEADER.to_vec();
+        trailing.extend_from_slice(&[0, 0, 0, 0, 0, 0xFF]);
+        assert_eq!(decode_context(&trailing), Err(GmcdError::TrailingBytes));
     }
 
     #[test]
