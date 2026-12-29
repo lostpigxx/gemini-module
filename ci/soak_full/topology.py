@@ -191,10 +191,10 @@ class RedisNode:
             "slowlog-log-slower-than 10000",
             "enable-debug-command local",
             # Primaries and their replicas are one logical CRDT site, including after promotion.
-            "GeminiCRDT.site-id soak",
+            *(["GeminiCRDT.site-id soak"] if "crdt" in self.cfg.modules else []),
             # The completed parent of the control DAG must outlive the 1h default TTL.
             # Each workload key holds at most one completed job.
-            "GeminiQueue.completed-ttl-ms 0",
+            *(["GeminiQueue.completed-ttl-ms 0"] if "queue" in self.cfg.modules else []),
             *(f'loadmodule "{path}"' for path in self.cfg.module_paths),
         ]
         if replicaof is not None:

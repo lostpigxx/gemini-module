@@ -20,6 +20,10 @@ All notable changes to `gemini-module` are documented in this file.
 - `include/gemini_chunk_staging.h`: Split `ChunkStagingTable::FeedImpl` (CCN 55 → 13, NLOC 128 → 35) into five private helpers (`ResolveKeyScopedInteractive`, `ValidateContinuationOrder`, `CheckInteractiveLimits`, `StartChunkSequence`, and `AppendContinuationChunk`) with documented input, ownership, and failure-state invariants, reducing `include/` CCN > 25 functions from 1 to 0 with unchanged behavior.
 - `tests/gemini_common_test.cc`: Add unit tests covering invalid chunk index/total bounds, 3-chunk transfers, `next_idx` out-of-order erasure, chunk-0 replacement vs continuation byte-budget enforcement and `max_entries` interaction, exact chunk-0 retry TTL refresh and single-chunk conflict semantics, replay vs interactive ownership/eviction isolation, and streaming callback failure cleanup.
 
+### Cluster outage diagnostics
+
+- Add opt-in [per-command traces and single-module controls](doc/soak/outage-evidence.md) for shard recovery. After failover, the probes observed rollback of JSON, BF, CMS, Bitmap and same-slot native counter writes that the former primary had reported as successful. Cluster acceptance remains blocked.
+
 ### JSON command regression coverage
 
 - The SDK suite now checks 321 JSON command cases over both RESP2 and RESP3. It verifies replies, errors and the stored document after each command, including failed writes.

@@ -82,6 +82,8 @@ class SoakConfig:
     hnsw_max_mem_bloat_ratio: float = 2.5
     large_key_unlink_max_ms: float = 250.0
     build_dir: str = "build"
+    modules: tuple[str, ...] = MODULES
+    trace_outage: bool = False
     sanitizer: str = "auto"  # "auto" | "none" | "asan" | "tsan"
     redis_server: str = dataclasses.field(
         default_factory=lambda: os.environ.get("VALKEY_SERVER_BIN")
@@ -112,7 +114,7 @@ class SoakConfig:
 
     @property
     def module_paths(self) -> List[str]:
-        return [os.path.abspath(os.path.join(self.build_dir, f"gemini_{name}.so")) for name in MODULES]
+        return [os.path.abspath(os.path.join(self.build_dir, f"gemini_{name}.so")) for name in self.modules]
 
 
 def preset_config(mode: str) -> SoakConfig:

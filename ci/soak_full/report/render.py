@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 from typing import Dict, List, Optional, Tuple
 
 from ..config import SoakConfig
@@ -48,12 +49,16 @@ def render_report(
     ]
 
     if failure_reason:
+        args = ["python3", "-m", "ci.soak_full.orchestrator", "--mode", cfg.mode, "--profile", cfg.profile,
+                "--seed", str(cfg.seed), "--build-dir", cfg.build_dir, "--phases", ",".join(cfg.phases)]
+        if cfg.trace_outage:
+            args.append("--trace-outage")
         lines += [
             "## Failure Details",
             "",
             f"```text\n{failure_reason}\n```",
             "",
-            f"Reproduce: `python3 -m ci.soak_full.orchestrator --mode {cfg.mode} --profile {cfg.profile} --seed {cfg.seed} --build-dir {cfg.build_dir}`",
+            f"Reproduce: `{shlex.join(args)}`",
             "",
         ]
 

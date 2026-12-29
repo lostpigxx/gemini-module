@@ -82,6 +82,7 @@ def parse_args(argv: Optional[List[str]] = None) -> SoakConfig:
         or "valkey-server",
     )
     p.add_argument("--report-dir", type=str, default="")
+    p.add_argument("--trace-outage", action="store_true", help="Single-attempt diagnostics for cluster smoke")
     p.add_argument("--keep-on-fail", action="store_true", help="Keep workdir on failure for triage")
     args = p.parse_args(argv)
 
@@ -108,6 +109,13 @@ def parse_args(argv: Optional[List[str]] = None) -> SoakConfig:
     cfg.sanitizer = args.sanitizer
     cfg.redis_server = args.redis_server
     cfg.keep_on_fail = args.keep_on_fail
+    if args.trace_outage:
+        import redis
+        from .outage_trace import REDIS_PY
+        if (cfg.mode != "smoke" or cfg.profile != "cluster-failover" or "P_cluster_outage" not in cfg.phases
+                or redis.__version__ != REDIS_PY):
+            p.error(f"--trace-outage requires cluster-failover smoke with P_cluster_outage and redis-py=={REDIS_PY}")
+        cfg.trace_outage = True
 
     if args.report_dir:
         cfg.report_dir = os.path.abspath(args.report_dir)
@@ -418,6 +426,12 @@ def run_soak(cfg: SoakConfig) -> int:
     finally:
         if pool is not None:
             pool.stop()
+            if pool.outage_trace:
+                # A phase may fail before the checkpoint, with nodes still unavailable.
+                try:
+                    pool.outage_trace.finish("interrupted", interrupted=True)
+                except Exception as exc:
+                    print(f"[soak] failed to save partial outage trace: {exc}", file=sys.stderr)
         sampler.stop()
         _, slope = (True, 0.0)
         try:

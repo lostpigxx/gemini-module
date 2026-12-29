@@ -17,6 +17,7 @@ import redis
 
 from ..cluster_topology import ClusterTopology
 from ..config import SoakConfig
+from ..outage_trace import OutageTrace
 from ..shadow.model import OpJournal, ShadowModel, digest_obj, make_json_doc, make_vec_bytes
 from ..topology import BaseTopology, MasterReplicaTopology, RedisNode, find_free_port
 from ..workload.runner import WorkerPool
@@ -1109,13 +1110,15 @@ class ChaosEngine(
                 shutil.rmtree(tmp_dir, ignore_errors=True)
 
     # ── Cluster Profile Phases (MIGRATE, Failover, Outage, Expire/Evict) ──
-    def _start_cluster_disruption(self):
+    def _start_cluster_disruption(self, outage_shard=None):
         # Drain multi-command cycles and replicate their results before the first
         # cut. Workers then continue on separate pressure keys throughout the fault.
         self.pool.pause()
         try:
             if not self.topo.wait_converged(timeout_sec=30.0):
                 raise AssertionError("Replicas did not catch up before cluster disruption")
+            if outage_shard is not None and self.cfg.trace_outage:
+                self.pool.outage_trace = OutageTrace(self.topo, self.shadow, outage_shard)
             self.pool.allow_transient_disconnect = True
         finally:
             self.pool.resume()
@@ -1427,7 +1430,7 @@ class ChaosEngine(
 
     def _p_cluster_outage(self, round_idx: int) -> str:
         assert isinstance(self.topo, ClusterTopology)
-        self._start_cluster_disruption()
+        self._start_cluster_disruption(outage_shard=round_idx % 3)
         try:
             max_outages = 1 if self.cfg.mode == "smoke" else 3
             deadline = time.monotonic() + float(self.cfg.phase_sec)
@@ -1438,7 +1441,8 @@ class ChaosEngine(
                     break
                 shard_idx = (round_idx + step_i) % 3
                 self.journal.record("chaos", "CLUSTER_OUTAGE", f"shard:{shard_idx}")
-                cd_seen, _ = self.topo.outage_shard(shard_idx, hold_sec=6.0)
+                trace = self.pool.outage_trace
+                cd_seen, _ = self.topo.outage_shard(shard_idx, hold_sec=6.0, event=trace.event if trace else None)
                 outages += 1
                 if cd_seen:
                     cd_hits += 1
