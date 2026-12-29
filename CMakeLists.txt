@@ -248,7 +248,9 @@ if(GEMINI_MODULE_GIT_SHA STREQUAL "")
     # A commit or checkout changes the HEAD reflog in this worktree, even on a branch.
     execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse --git-path logs/HEAD
       WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" OUTPUT_VARIABLE _head_log OUTPUT_STRIP_TRAILING_WHITESPACE)
-    if(EXISTS "${_head_log}")
+    # Git may return .git/logs/HEAD. Ninja reruns CMake from the build directory.
+    get_filename_component(_head_log "${_head_log}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
+    if(EXISTS "${_head_log}" AND NOT IS_DIRECTORY "${_head_log}")
       set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_head_log}")
     endif()
   elseif("$ENV{GITHUB_ACTIONS}" STREQUAL "true" AND DEFINED ENV{GITHUB_SHA})

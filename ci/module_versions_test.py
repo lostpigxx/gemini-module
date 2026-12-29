@@ -1,4 +1,4 @@
-"""Cross-check all nine linked modules. --rebuild also exercises a disposable source tree."""
+"""Cross-check all nine linked modules, including disposable incremental builds."""
 import csv
 import hashlib
 import json
@@ -72,13 +72,44 @@ def check_runtime(build, source=ROOT):
             server.stop()
 
 
-def check_rebuild(source):
+def prepare_source(source):
     for item in ("CMakeLists.txt", "cmake", "modules", "include", "tests"):
         (source / item).symlink_to(ROOT / item)
     path = source / SOURCE
     path.parent.mkdir()
-    original = (ROOT / SOURCE).read_text()
-    path.write_text(original)
+    path.write_text((ROOT / SOURCE).read_text())
+    return path
+
+
+def check_git_head(source):
+    prepare_source(source)
+    build = source / "build"
+    # Keep Git commands, including those run by Ninja, independent of the caller's checkout and config.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, HOME=str(source), XDG_CONFIG_HOME=str(source))
+
+    def git(*args):
+        command = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args]
+        return subprocess.check_output(command, cwd=source, env=env, text=True).strip()
+
+    git("init", "--quiet", "--template=")
+    git("add", SOURCE)
+    for step in range(3):
+        git("commit", "--quiet", "--allow-empty", "-m", f"Build {step}")
+        head = git("rev-parse", "HEAD")
+        if step == 0:
+            subprocess.run(["cmake", "-G", "Ninja", "-B", build], cwd=source, env=env, check=True)
+        # Ninja regenerates from the build directory after each HEAD change.
+        subprocess.run(["cmake", "--build", ".", "-j3"], cwd=build, env=env, check=True)
+        for name, (manifest, _, _) in check_runtime(build, source).items():
+            assert manifest["git_sha"] == head, (step, name, head, manifest["git_sha"])
+            header = build / "modules" / f"gemini-{name}" / "generated" / "gemini_version.h"
+            assert head in header.read_text(), (step, header, head)
+
+
+def check_rebuild(source):
+    path = prepare_source(source)
+    original = path.read_text()
     build = source / "build"
     sha = "abcdef01" * 5
     configure = ["cmake", "-S", source, "-B", build, "-G", "Ninja", "-DGEMINI_MODULE_GIT_SHA=" + sha]
@@ -115,8 +146,11 @@ def check_rebuild(source):
 if __name__ == "__main__":
     if not __debug__:
         sys.exit("Python assertions are disabled")
-    if sys.argv[1:] == ["--rebuild"]:
+    if len(sys.argv) != 2:
+        sys.exit("Usage: module_versions_test.py BUILD_DIR | --rebuild | --git-head")
+    checks = {"--rebuild": check_rebuild, "--git-head": check_git_head}
+    if sys.argv[1] in checks:
         with tempfile.TemporaryDirectory() as directory:
-            check_rebuild(Path(directory))
+            checks[sys.argv[1]](Path(directory))
     else:
         check_runtime(Path(sys.argv[1]).resolve())

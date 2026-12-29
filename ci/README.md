@@ -25,6 +25,11 @@ Git metadata, pass the full commit as `-DGEMINI_MODULE_GIT_SHA=<sha>` or use
 `--build-arg GEMINI_MODULE_GIT_SHA=<sha>` with Docker. The wrapper `ci/run_all_envs.sh`
 passes HEAD automatically. A build with an unknown SHA is for development only.
 
+Run `python3 ci/module_versions_test.py --git-head` with Git and Ninja to check automatic
+SHA updates. It creates an isolated Git repository, configures once and makes two empty
+commits. Both incremental builds must report the new HEAD in all nine generated headers,
+build manifests, module `INFO` fields and load logs.
+
 ## Test runner limits and diagnostics
 
 Runtime tests, full-stack soak and head-to-head benchmarks verify the exact server version in [valkey_runtime.py](valkey_runtime.py). They reject stale images even if `EXPECTED_SERVER` is unset. GTest-only builds do not need a server. Run the full benchmark after upgrading, before using any `--only-*` flags. This keeps results from different Valkey versions out of the same report.

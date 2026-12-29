@@ -57,6 +57,7 @@
 
 - [九库回归](../ci/module_versions_test.py) 核对了 `MODULE LIST`、模块 `INFO`、加载日志、构建清单和动态库 SHA256。导出符号、smoke（含 RESP2/3 SDK 和 Tcl 重启）及临时 JSON 兼容模式验证通过。临时篡改 JSON 的清单摘要后测试失败。
 - [干净和增量构建](../ci/README.md#module-build-identity) 在同一目录只改 JSON，依次验证 `1.99.99`、`2.0.0`、`214748.36.47`。其余八库的版本、状态、修改时间和摘要不变，九库的编码版本不变。14 个无效输入均被拒绝，含分量溢出、整数冲突和预发布后缀。
+- 2026-12-29，[#215 复审回归](https://github.com/lostpigxx/gemini-module/pull/215#issuecomment-8180930613)。在上述 Linux ARM64 环境用 Git 2.47.3、Ninja 1.12.1 运行 `--git-head`，`7aa81c8` 在普通仓库第二次提交后仍报告上次 SHA。修复后，临时仓库从 `f1faafd` 经 `d6cb62c` 到 `dcacaa0` 的两次增量构建中，九库版本头、构建清单、`INFO` 和日志均与各次 HEAD 一致。另核对了从构建目录配置和独立工作树的 HEAD 依赖。
 - V2 读取与库同目录的 `gemini_<模块>.so.json`，复核动态库 SHA256、完整提交 SHA 和模块身份，再补归档所需的平台、工具和格式证据。`acceptance_eligible` 仅允许参加验收，不能授权发布。`unknown` SHA 仅适用开发诊断。未验 x86_64 或最终归档，发布工作流未改。
 
 ### V2 单模块归档和发布保护
