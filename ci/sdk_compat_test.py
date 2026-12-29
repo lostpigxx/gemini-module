@@ -229,6 +229,36 @@ def as_json_val(v):
     return v
 
 
+def test_json_commands(r: redis.Redis, protocol: int) -> None:
+    """Replay independent commands before r.json() installs response decoders."""
+    fixture = os.path.join(os.path.dirname(__file__), "fixtures", "json_commands.jsonl")
+    with open(fixture, encoding="utf-8") as f:
+        cases = [json.loads(line) for line in f]
+    case_count = 321
+    if [case["id"] for case in cases] != list(range(1, case_count + 1)):
+        raise AssertionError(f"{fixture}: expected consecutive case IDs 1 through {case_count}")
+    if len({(case["initial"], tuple(case["argv"])) for case in cases}) != len(cases):
+        raise AssertionError(f"{fixture}: duplicate command input")
+
+    for case in cases:
+        argv = case["argv"]
+        label = f"RESP{protocol} JSON case {case['id']} {argv!r}"
+        if r.execute_command("JSON.SET", "k", "$", case["initial"]) != "OK":
+            raise AssertionError(f"{label}: failed to set initial document")
+        try:
+            actual = {"reply": r.execute_command(*argv)}
+        except redis.ResponseError as exc:
+            actual = {"error": str(exc)}
+        # Failed writes must also leave the expected document behind.
+        actual["after"] = r.execute_command("JSON.GET", "k")
+        expected = case["expected"]
+        # Python equates False with 0 and True with 1, even inside a list.
+        if json.dumps(actual, sort_keys=True) != json.dumps(expected, sort_keys=True):
+            raise AssertionError(f"{label}: expected {expected!r}, got {actual!r}")
+        r.delete("k")
+    print(f"  PASS: {len(cases)} gemini-json command cases [RESP{protocol}]")
+
+
 def test_json_sdk(r: redis.Redis) -> None:
     j = r.json()
     doc = {
@@ -761,6 +791,7 @@ def run_protocol(port: int, protocol: int) -> None:
         test_bloom_sdk(r)
         test_tdigest_reads(r_raw, protocol)
         print(f"  PASS: gemini-bloom SDK (BF/CF/CMS/TopK/T-Digest) [RESP{protocol}]")
+        test_json_commands(r, protocol)
         test_json_sdk(r)
         print(f"  PASS: gemini-json SDK (JSON.*) [RESP{protocol}]")
         test_search_sdk(r)
