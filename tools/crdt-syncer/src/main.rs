@@ -335,25 +335,13 @@ async fn scan_peers(
     Ok(())
 }
 
-async fn cmd_run(cfg: ResolvedRunConfig) -> Result<()> {
-    let metrics = Metrics::new();
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let (flusher_shutdown_tx, flusher_shutdown_rx) = watch::channel(false);
-
-    let sig_tx = shutdown_tx.clone();
-    tokio::spawn(async move {
-        wait_shutdown_signal().await;
-        info!("shutdown signal received; draining inflight batches and flushing checkpoints");
-        let _ = sig_tx.send(true);
-    });
-
-    // Optional SIGHUP hot-reload channel (Unix).
-    let (reload_tx, mut reload_rx) = mpsc::channel::<()>(4);
+fn spawn_reload_listener(shutdown_rx: watch::Receiver<bool>) -> mpsc::Receiver<()> {
+    let (reload_tx, reload_rx) = mpsc::channel::<()>(4);
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
         let mut sighup = signal(SignalKind::hangup()).expect("failed to register SIGHUP");
-        let mut sd = shutdown_rx.clone();
+        let mut sd = shutdown_rx;
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -367,7 +355,281 @@ async fn cmd_run(cfg: ResolvedRunConfig) -> Result<()> {
         });
     }
     #[cfg(not(unix))]
-    let _ = reload_tx;
+    let _ = (reload_tx, shutdown_rx);
+    reload_rx
+}
+
+async fn connect_local_client(
+    cfg: &ResolvedRunConfig,
+    deadline: Duration,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<Option<Arc<ValkeyClient>>> {
+    if cfg.once > 0 {
+        let client = tokio::time::timeout(
+            deadline,
+            ValkeyClient::connect(cfg.local.clone(), cfg.cluster, &cfg.tls),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("--once local connection timed out"))?
+        .map(Arc::new)?;
+        Ok(Some(client))
+    } else {
+        connect_local_with_retry(&cfg.local, cfg.cluster, &cfg.tls, shutdown_rx).await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_scan_loop(
+    cfg: &ResolvedRunConfig,
+    local: &Arc<ValkeyClient>,
+    peers_lock: &Arc<RwLock<Vec<Arc<PeerWorker>>>>,
+    worker_handles: &mut HashMap<String, tokio::task::JoinHandle<()>>,
+    checkpoints: &Arc<CheckpointStore>,
+    metrics: &Arc<Metrics>,
+    ttl_secs: &Arc<AtomicU64>,
+    refresh_interval_ms: &Arc<AtomicU64>,
+    coalesce_window: Duration,
+    deadline: Duration,
+    mut sd_loop: watch::Receiver<bool>,
+    reload_rx: &mut mpsc::Receiver<()>,
+) -> (u64, Vec<String>) {
+    let scan_interval = Duration::from_secs_f64(cfg.scan_interval.max(0.01));
+    let mut passes = 0u64;
+    let mut failures = Vec::new();
+
+    loop {
+        if *sd_loop.borrow() {
+            break;
+        }
+        let snapshot = peers_lock.read().clone();
+        let scan = scan_peers(
+            local,
+            &snapshot,
+            metrics,
+            cfg.scan_count,
+            scan_interval,
+            cfg.once > 0,
+        );
+
+        // A reload or shutdown must also interrupt a scan blocked on capacity.
+        tokio::select! {
+            _ = sd_loop.changed() => break,
+            Some(()) = reload_rx.recv(), if cfg.once == 0 => {
+                apply_hot_reload(
+                    cfg, local, peers_lock, worker_handles, checkpoints,
+                    metrics, ttl_secs, refresh_interval_ms, coalesce_window,
+                );
+            }
+            _ = tokio::time::sleep(deadline), if cfg.once > 0 => {
+                failures.push(format!("--once pass {} timed out after {deadline:?}", passes + 1));
+                break;
+            }
+            result = scan => match result {
+                Ok(()) => {
+                    passes += 1;
+                    if passes >= cfg.once {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    failures.push(format!("SCAN failed: {e}"));
+                    break;
+                }
+            }
+        }
+    }
+    (passes, failures)
+}
+
+async fn drain_workers_and_check(
+    cfg: &ResolvedRunConfig,
+    peers_lock: &Arc<RwLock<Vec<Arc<PeerWorker>>>>,
+    worker_handles: HashMap<String, tokio::task::JoinHandle<()>>,
+    passes: u64,
+    failures: &mut Vec<String>,
+) {
+    let final_peers = peers_lock.read().clone();
+    for p in &final_peers {
+        p.coalescer.close();
+    }
+    let interrupted = cfg.once > 0 && passes < cfg.once;
+    if interrupted && failures.is_empty() {
+        failures.push("--once interrupted before completing all passes".into());
+    }
+    let drain_until = tokio::time::Instant::now() + Duration::from_secs(10);
+    for (site, mut handle) in worker_handles {
+        if interrupted {
+            handle.abort();
+            let _ = handle.await;
+            continue;
+        }
+        match tokio::time::timeout_at(drain_until, &mut handle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => failures.push(format!("peer {site} worker failed: {e}")),
+            Err(_) => {
+                handle.abort();
+                let _ = handle.await;
+                if cfg.once > 0 {
+                    failures.push(format!("peer {site} drain timed out"));
+                } else {
+                    warn!(peer = %site, "peer worker drain timed out on daemon shutdown; aborting");
+                }
+            }
+        }
+    }
+    if cfg.once > 0 {
+        for p in final_peers {
+            let failed = p.failed_keys();
+            let pending = p.coalescer.len() + p.coalescer.inflight();
+            if failed > 0 || pending > 0 {
+                failures.push(format!(
+                    "peer {}: {failed} failed keys, {pending} unfinished",
+                    p.site
+                ));
+            }
+        }
+    } else {
+        for p in final_peers {
+            let pending = p.coalescer.len() + p.coalescer.inflight();
+            if pending > 0 {
+                warn!(peer = %p.site, pending, "daemon stopping with unsent keys (will resume on next start)");
+            }
+        }
+    }
+}
+
+struct InboundServerHandles {
+    admin: Option<tokio::task::JoinHandle<()>>,
+    receiver: Option<tokio::task::JoinHandle<()>>,
+    mq_receivers: Vec<tokio::task::JoinHandle<()>>,
+}
+
+struct ObserverHandles {
+    event: Option<tokio::task::JoinHandle<()>>,
+    reporter: tokio::task::JoinHandle<()>,
+}
+
+async fn start_inbound_servers(
+    cfg: &ResolvedRunConfig,
+    local: &Arc<ValkeyClient>,
+    checkpoints: &Arc<CheckpointStore>,
+    metrics: &Arc<Metrics>,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> Result<InboundServerHandles> {
+    let admin = if let Some(ref addr) = cfg.metrics_listen {
+        let (_bound, h) =
+            start_admin_server(addr, metrics.clone(), Some(local.clone()), shutdown_rx.clone())
+                .await?;
+        Some(h)
+    } else {
+        None
+    };
+
+    let receiver = if let Some(ref addr) = cfg.listen {
+        let (_bound, h) = start_http_receiver(
+            addr,
+            cfg.listen_tls,
+            &cfg.tls,
+            local.clone(),
+            metrics.clone(),
+            shutdown_rx.clone(),
+        )
+        .await?;
+        Some(h)
+    } else {
+        None
+    };
+
+    let mq_receivers = start_mq_receivers(
+        &cfg.mq_listen,
+        Some(cfg.site.clone()),
+        &cfg.tls,
+        local,
+        checkpoints,
+        metrics,
+        shutdown_rx,
+    )
+    .await?;
+
+    Ok(InboundServerHandles {
+        admin,
+        receiver,
+        mq_receivers,
+    })
+}
+
+fn spawn_background_observers(
+    cfg: &ResolvedRunConfig,
+    local: &Arc<ValkeyClient>,
+    checkpoints: &Arc<CheckpointStore>,
+    metrics: &Arc<Metrics>,
+    peers_lock: &Arc<RwLock<Vec<Arc<PeerWorker>>>>,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> ObserverHandles {
+    let event = if cfg.events {
+        let peers_ev = peers_lock.clone();
+        let metrics_ev = metrics.clone();
+        Some(spawn_keyspace_listener(
+            local.clone(),
+            shutdown_rx.clone(),
+            Arc::new(move |key: Vec<u8>| {
+                metrics_ev.inc_event("keyspace", 1);
+                let snapshot = peers_ev.read().clone();
+                for p in &snapshot {
+                    p.coalescer.push(key.clone());
+                    metrics_ev
+                        .dirty_queue_depth
+                        .get_or_create(&PeerLabels {
+                            peer: p.site.clone(),
+                        })
+                        .set(p.coalescer.len() as i64);
+                }
+            }),
+        ))
+    } else {
+        None
+    };
+
+    let reporter = spawn_stats_reporter(
+        cfg.site.clone(),
+        metrics.clone(),
+        checkpoints.clone(),
+        Duration::from_secs_f64(cfg.report_interval.max(0.0)),
+        shutdown_rx.clone(),
+    );
+
+    ObserverHandles { event, reporter }
+}
+
+async fn stop_runtime_services(inbound: InboundServerHandles, observers: ObserverHandles) {
+    if let Some(h) = observers.event {
+        let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+    }
+    if let Some(h) = inbound.receiver {
+        let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+    }
+    for h in inbound.mq_receivers {
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+    }
+    if let Some(h) = inbound.admin {
+        let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+    }
+    let _ = observers.reporter.await;
+}
+
+async fn cmd_run(cfg: ResolvedRunConfig) -> Result<()> {
+    let metrics = Metrics::new();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (flusher_shutdown_tx, flusher_shutdown_rx) = watch::channel(false);
+
+    let sig_tx = shutdown_tx.clone();
+    tokio::spawn(async move {
+        wait_shutdown_signal().await;
+        info!("shutdown signal received; draining inflight batches and flushing checkpoints");
+        let _ = sig_tx.send(true);
+    });
+
+    let mut reload_rx = spawn_reload_listener(shutdown_rx.clone());
 
     let checkpoints = Arc::new(match &cfg.checkpoint_path {
         Some(path) => CheckpointStore::open(path, cfg.checkpoint_max_entries)?,
@@ -399,55 +661,13 @@ async fn cmd_run(cfg: ResolvedRunConfig) -> Result<()> {
     );
 
     let deadline = Duration::from_secs(cfg.once_timeout_secs);
-    let local = if cfg.once > 0 {
-        tokio::time::timeout(deadline, ValkeyClient::connect(cfg.local.clone(), cfg.cluster, &cfg.tls))
-            .await.map_err(|_| anyhow::anyhow!("--once local connection timed out"))?
-            .map(Arc::new)?
-    } else {
-        let Some(client) =
-            connect_local_with_retry(&cfg.local, cfg.cluster, &cfg.tls, shutdown_rx.clone()).await?
-        else {
-            let _ = flusher_shutdown_tx.send(true);
-            flusher_handle.await??;
-            return Ok(());
-        };
-        client
+    let Some(local) = connect_local_client(&cfg, deadline, shutdown_rx.clone()).await? else {
+        let _ = flusher_shutdown_tx.send(true);
+        flusher_handle.await??;
+        return Ok(());
     };
 
-    let admin_handle = if let Some(ref addr) = cfg.metrics_listen {
-        let (_bound, h) =
-            start_admin_server(addr, metrics.clone(), Some(local.clone()), shutdown_rx.clone())
-                .await?;
-        Some(h)
-    } else {
-        None
-    };
-
-    let receiver_handle = if let Some(ref addr) = cfg.listen {
-        let (_bound, h) = start_http_receiver(
-            addr,
-            cfg.listen_tls,
-            &cfg.tls,
-            local.clone(),
-            metrics.clone(),
-            shutdown_rx.clone(),
-        )
-        .await?;
-        Some(h)
-    } else {
-        None
-    };
-
-    let mq_receiver_handles = start_mq_receivers(
-        &cfg.mq_listen,
-        Some(cfg.site.clone()),
-        &cfg.tls,
-        &local,
-        &checkpoints,
-        &metrics,
-        &shutdown_rx,
-    )
-    .await?;
+    let inbound = start_inbound_servers(&cfg, &local, &checkpoints, &metrics, &shutdown_rx).await?;
 
     let initial_peers = PeerWorker::build_all(&cfg, &metrics)?;
     let peer_names: Vec<&str> = initial_peers.iter().map(|p| p.site.as_str()).collect();
@@ -487,146 +707,33 @@ async fn cmd_run(cfg: ResolvedRunConfig) -> Result<()> {
     }
 
     let peers_lock: Arc<RwLock<Vec<Arc<PeerWorker>>>> = Arc::new(RwLock::new(initial_peers));
-
-    let event_handle = if cfg.events {
-        let peers_ev = peers_lock.clone();
-        let metrics_ev = metrics.clone();
-        Some(spawn_keyspace_listener(
-            local.clone(),
-            shutdown_rx.clone(),
-            Arc::new(move |key: Vec<u8>| {
-                metrics_ev.inc_event("keyspace", 1);
-                let snapshot = peers_ev.read().clone();
-                for p in &snapshot {
-                    p.coalescer.push(key.clone());
-                    metrics_ev
-                        .dirty_queue_depth
-                        .get_or_create(&PeerLabels {
-                            peer: p.site.clone(),
-                        })
-                        .set(p.coalescer.len() as i64);
-                }
-            }),
-        ))
-    } else {
-        None
-    };
-
-    let reporter_handle = spawn_stats_reporter(
-        cfg.site.clone(),
-        metrics.clone(),
-        checkpoints.clone(),
-        Duration::from_secs_f64(cfg.report_interval.max(0.0)),
-        shutdown_rx.clone(),
-    );
+    let observers =
+        spawn_background_observers(&cfg, &local, &checkpoints, &metrics, &peers_lock, &shutdown_rx);
 
     metrics.set_ready(true);
 
-    // Main periodic SCAN + SIGHUP hot-reload loop.
-    let scan_interval = Duration::from_secs_f64(cfg.scan_interval.max(0.01));
-    let mut passes = 0u64;
-    let mut sd_loop = shutdown_rx.clone();
-    let mut failures = Vec::new();
-
-    loop {
-        if *sd_loop.borrow() {
-            break;
-        }
-        let snapshot = peers_lock.read().clone();
-        let scan = scan_peers(
-            &local, &snapshot, &metrics, cfg.scan_count, scan_interval, cfg.once > 0,
-        );
-
-        // A reload or shutdown must also interrupt a scan blocked on capacity.
-        tokio::select! {
-            _ = sd_loop.changed() => break,
-            Some(()) = reload_rx.recv(), if cfg.once == 0 => {
-                apply_hot_reload(
-                    &cfg, &local, &peers_lock, &mut worker_handles, &checkpoints,
-                    &metrics, &ttl_secs, &refresh_interval_ms, coalesce_window,
-                );
-            }
-            _ = tokio::time::sleep(deadline), if cfg.once > 0 => {
-                failures.push(format!("--once pass {} timed out after {deadline:?}", passes + 1));
-                break;
-            }
-            result = scan => match result {
-                Ok(()) => {
-                    passes += 1;
-                    if passes >= cfg.once {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    failures.push(format!("SCAN failed: {e}"));
-                    break;
-                }
-            }
-        }
-    }
+    let (passes, mut failures) = run_scan_loop(
+        &cfg,
+        &local,
+        &peers_lock,
+        &mut worker_handles,
+        &checkpoints,
+        &metrics,
+        &ttl_secs,
+        &refresh_interval_ms,
+        coalesce_window,
+        deadline,
+        shutdown_rx.clone(),
+        &mut reload_rx,
+    )
+    .await;
 
     // Graceful shutdown sequence: close coalescers -> drain workers -> stop servers -> flush redb.
     metrics.set_ready(false);
-    let final_peers = peers_lock.read().clone();
-    for p in &final_peers {
-        p.coalescer.close();
-    }
-    let interrupted = cfg.once > 0 && passes < cfg.once;
-    if interrupted && failures.is_empty() {
-        failures.push("--once interrupted before completing all passes".into());
-    }
-    let drain_until = tokio::time::Instant::now() + Duration::from_secs(10);
-    for (site, mut handle) in worker_handles {
-        if interrupted {
-            handle.abort();
-            let _ = handle.await;
-        } else {
-            match tokio::time::timeout_at(drain_until, &mut handle).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => failures.push(format!("peer {site} worker failed: {e}")),
-                Err(_) => {
-                    handle.abort();
-                    let _ = handle.await;
-                    if cfg.once > 0 {
-                        failures.push(format!("peer {site} drain timed out"));
-                    } else {
-                        warn!(peer = %site, "peer worker drain timed out on daemon shutdown; aborting");
-                    }
-                }
-            }
-        }
-    }
-    if cfg.once > 0 {
-        for p in final_peers {
-            let failed = p.failed_keys();
-            let pending = p.coalescer.len() + p.coalescer.inflight();
-            if failed > 0 || pending > 0 {
-                failures.push(format!("peer {}: {failed} failed keys, {pending} unfinished", p.site));
-            }
-        }
-    } else {
-        for p in final_peers {
-            let pending = p.coalescer.len() + p.coalescer.inflight();
-            if pending > 0 {
-                warn!(peer = %p.site, pending, "daemon stopping with unsent keys (will resume on next start)");
-            }
-        }
-    }
+    drain_workers_and_check(&cfg, &peers_lock, worker_handles, passes, &mut failures).await;
 
     let _ = shutdown_tx.send(true);
-    if let Some(h) = event_handle {
-        let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
-    }
-    if let Some(h) = receiver_handle {
-        let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
-    }
-    for h in mq_receiver_handles {
-        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
-    }
-    if let Some(h) = admin_handle {
-        let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
-    }
-    let _ = reporter_handle.await;
+    stop_runtime_services(inbound, observers).await;
     // Flush checkpoints ONLY after all peer workers have drained inflight batches.
     let _ = flusher_shutdown_tx.send(true);
     flusher_handle.await??;

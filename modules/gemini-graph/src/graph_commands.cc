@@ -369,7 +369,7 @@ void ReplicateWithConcreteTs(ValkeyModuleCtx* ctx, const char* cmd, ValkeyModule
   }
   std::vector<ValkeyModuleString*> args;
   std::vector<ValkeyModuleString*> created;
-  args.reserve(static_cast<size_t>(argc - 1));
+  args.reserve(static_cast<size_t>(argc - 1) + extra.size() * 2);
   for (int i = 1; i < argc; ++i) {
     ValkeyModuleString* s = argv[i];
     for (const auto& [idx, val] : replacements) {
@@ -601,6 +601,96 @@ int CmdNodes(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   return VALKEYMODULE_OK;
 }
 
+bool ParseCountedStrings(ValkeyModuleString** argv, int argc, int& i, bool require_non_empty,
+                         std::vector<std::string_view>* out) {
+  uint32_t cnt = 0;
+  if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &cnt) || (require_non_empty && cnt == 0) ||
+      !HasRemainingArgs(i + 2, argc, cnt, 1)) {
+    return false;
+  }
+  i += 2;
+  for (uint32_t j = 0; j < cnt; ++j) out->push_back(StrView(argv[i++]));
+  return true;
+}
+
+// Tries to parse shared DIR / TYPES / AT query filter options at `i`.
+// Returns true if the token matched (advancing `i` on success or writing `*err_out` on error).
+bool TryParseCommonFilterOption(ValkeyModuleString** argv, int argc, int& i, Direction* dir,
+                                std::vector<std::string_view>* type_names, TimeFilter* tf, const char** err_out) {
+  std::string_view tok = StrView(argv[i]);
+  if (EqIgnoreCase(tok, "DIR")) {
+    if (i + 1 >= argc || !ParseDirection(StrView(argv[i + 1]), dir)) {
+      *err_out = "ERR invalid DIR";
+      return true;
+    }
+    i += 2;
+    return true;
+  }
+  if (EqIgnoreCase(tok, "TYPES")) {
+    if (!ParseCountedStrings(argv, argc, i, false, type_names)) *err_out = "ERR invalid TYPES";
+    return true;
+  }
+  if (EqIgnoreCase(tok, "AT")) {
+    if (i + 1 >= argc || !ParseTimeFilter(StrView(argv[i + 1]), tf)) {
+      *err_out = "ERR invalid AT filter";
+      return true;
+    }
+    i += 2;
+    return true;
+  }
+  return false;
+}
+
+const char* ParseTimestampArg(ValkeyModuleString** argv, int argc, int& i, int64_t now_ms, int64_t* out,
+                              std::vector<std::pair<int, int64_t>>* ts_replacements, const char* missing_err,
+                              const char* invalid_err) {
+  if (i + 1 >= argc) return missing_err;
+  std::string_view v = StrView(argv[i + 1]);
+  if (v == "*") {
+    *out = now_ms;
+    ts_replacements->emplace_back(i + 1, now_ms);
+  } else if (!ParseInt64(v, out)) {
+    return invalid_err;
+  }
+  i += 2;
+  return nullptr;
+}
+
+const char* ParseEdgeAddOptions(ValkeyModuleString** argv, int argc, int64_t now_ms, EdgeAddOptions* opts,
+                                bool* has_created_at, std::vector<std::pair<int, int64_t>>* ts_replacements) {
+  int i = 5;
+  while (i < argc) {
+    std::string_view tok = StrView(argv[i]);
+    if (EqIgnoreCase(tok, "WEIGHT")) {
+      if (i + 1 >= argc || !ParseDouble(StrView(argv[i + 1]), &opts->weight)) return "ERR invalid WEIGHT";
+      i += 2;
+    } else if (EqIgnoreCase(tok, "VALID_FROM")) {
+      const char* err = ParseTimestampArg(argv, argc, i, now_ms, &opts->temporal.valid_from_ms, ts_replacements,
+                                          "ERR syntax error: VALID_FROM requires value", "ERR invalid VALID_FROM");
+      if (err) return err;
+    } else if (EqIgnoreCase(tok, "VALID_TO")) {
+      const char* err = ParseTimestampArg(argv, argc, i, now_ms, &opts->temporal.valid_to_ms, ts_replacements,
+                                          "ERR syntax error: VALID_TO requires value", "ERR invalid VALID_TO");
+      if (err) return err;
+    } else if (EqIgnoreCase(tok, "CREATED_AT")) {
+      const char* err = ParseTimestampArg(argv, argc, i, now_ms, &opts->temporal.created_ms, ts_replacements,
+                                          "ERR syntax error: CREATED_AT requires value", "ERR invalid CREATED_AT");
+      if (err) return err;
+      *has_created_at = true;
+    } else if (EqIgnoreCase(tok, "PROPS") || EqIgnoreCase(tok, "STRING_PROPS")) {
+      if (!ParseProps(argv, argc, i, EqIgnoreCase(tok, "STRING_PROPS"), opts->props)) {
+        return "ERR syntax error: invalid PROPS count";
+      }
+    } else if (EqIgnoreCase(tok, "AUTOCREATE")) {
+      opts->autocreate = true;
+      ++i;
+    } else {
+      return "ERR syntax error";
+    }
+  }
+  return nullptr;
+}
+
 // ---------------------------------------------------------------------------
 // 6. G.EDGE.ADD key src dst type [WEIGHT w] [VALID_FROM ts|*] [VALID_TO ts|*] [CREATED_AT ts|*]
 //    [PROPS n k v ...] [AUTOCREATE]
@@ -616,57 +706,10 @@ int CmdEdgeAdd(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   int64_t now_ms = ValkeyModule_Milliseconds();
   opts.temporal.created_ms = now_ms;
   bool has_created_at = false;
-
   std::vector<std::pair<int, int64_t>> ts_replacements;
-  int i = 5;
-  while (i < argc) {
-    std::string_view tok = StrView(argv[i]);
-    if (EqIgnoreCase(tok, "WEIGHT")) {
-      if (i + 1 >= argc || !ParseDouble(StrView(argv[i + 1]), &opts.weight)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid WEIGHT");
-      }
-      i += 2;
-    } else if (EqIgnoreCase(tok, "VALID_FROM")) {
-      if (i + 1 >= argc) return ValkeyModule_ReplyWithError(ctx, "ERR syntax error: VALID_FROM requires value");
-      std::string_view v = StrView(argv[i + 1]);
-      if (v == "*") {
-        opts.temporal.valid_from_ms = now_ms;
-        ts_replacements.emplace_back(i + 1, now_ms);
-      } else if (!ParseInt64(v, &opts.temporal.valid_from_ms)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid VALID_FROM");
-      }
-      i += 2;
-    } else if (EqIgnoreCase(tok, "VALID_TO")) {
-      if (i + 1 >= argc) return ValkeyModule_ReplyWithError(ctx, "ERR syntax error: VALID_TO requires value");
-      std::string_view v = StrView(argv[i + 1]);
-      if (v == "*") {
-        opts.temporal.valid_to_ms = now_ms;
-        ts_replacements.emplace_back(i + 1, now_ms);
-      } else if (!ParseInt64(v, &opts.temporal.valid_to_ms)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid VALID_TO");
-      }
-      i += 2;
-    } else if (EqIgnoreCase(tok, "CREATED_AT")) {
-      if (i + 1 >= argc) return ValkeyModule_ReplyWithError(ctx, "ERR syntax error: CREATED_AT requires value");
-      has_created_at = true;
-      std::string_view v = StrView(argv[i + 1]);
-      if (v == "*") {
-        opts.temporal.created_ms = now_ms;
-        ts_replacements.emplace_back(i + 1, now_ms);
-      } else if (!ParseInt64(v, &opts.temporal.created_ms)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid CREATED_AT");
-      }
-      i += 2;
-    } else if (EqIgnoreCase(tok, "PROPS") || EqIgnoreCase(tok, "STRING_PROPS")) {
-      if (!ParseProps(argv, argc, i, EqIgnoreCase(tok, "STRING_PROPS"), opts.props)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR syntax error: invalid PROPS count");
-      }
-    } else if (EqIgnoreCase(tok, "AUTOCREATE")) {
-      opts.autocreate = true;
-      ++i;
-    } else {
-      return ValkeyModule_ReplyWithError(ctx, "ERR syntax error");
-    }
+
+  if (const char* err = ParseEdgeAddOptions(argv, argc, now_ms, &opts, &has_created_at, &ts_replacements)) {
+    return ValkeyModule_ReplyWithError(ctx, err);
   }
 
   ValkeyModuleKey* key = nullptr;
@@ -690,33 +733,12 @@ int CmdEdgeAdd(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 
   ValkeyModule_SignalModifiedKey(ctx, argv[1]);
   GetGraphMetrics().edge_adds.fetch_add(1, std::memory_order_relaxed);
+  std::vector<std::pair<std::string_view, int64_t>> extra;
   if (!has_created_at) {
     // Always replicate explicit CREATED_AT <created_ms> so replicas produce identical DEBUG DIGEST.
-    std::vector<ValkeyModuleString*> args;
-    std::vector<ValkeyModuleString*> created;
-    args.reserve(static_cast<size_t>(argc + 1));
-    for (int k = 1; k < argc; ++k) {
-      ValkeyModuleString* s = argv[k];
-      for (const auto& [idx, val] : ts_replacements) {
-        if (idx == k) {
-          s = ValkeyModule_CreateStringFromLongLong(ctx, val);
-          created.push_back(s);
-          break;
-        }
-      }
-      args.push_back(s);
-    }
-    ValkeyModuleString* kw = ValkeyModule_CreateString(ctx, "CREATED_AT", 10);
-    ValkeyModuleString* val = ValkeyModule_CreateStringFromLongLong(ctx, opts.temporal.created_ms);
-    args.push_back(kw);
-    args.push_back(val);
-    ValkeyModule_Replicate(ctx, "G.EDGE.ADD", "v", args.data(), static_cast<size_t>(args.size()));
-    ValkeyModule_FreeString(ctx, kw);
-    ValkeyModule_FreeString(ctx, val);
-    for (auto* s : created) ValkeyModule_FreeString(ctx, s);
-  } else {
-    ReplicateWithConcreteTs(ctx, "G.EDGE.ADD", argv, argc, ts_replacements);
+    extra.emplace_back("CREATED_AT", opts.temporal.created_ms);
   }
+  ReplicateWithConcreteTs(ctx, "G.EDGE.ADD", argv, argc, ts_replacements, extra);
   return ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(eid));
 }
 
@@ -1001,6 +1023,60 @@ int CmdEdgeSupersede(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) 
   return ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(new_eid));
 }
 
+struct NeighborsArgs {
+  Direction dir = Direction::kOut;
+  std::vector<std::string_view> type_names;
+  TimeFilter tf = TimeFilter::Current();
+  uint32_t limit = 100;
+  bool with_props = false;
+};
+
+const char* ParseNeighborsOptions(ValkeyModuleString** argv, int argc, NeighborsArgs* out) {
+  int i = 3;
+  while (i < argc) {
+    const char* err = nullptr;
+    if (TryParseCommonFilterOption(argv, argc, i, &out->dir, &out->type_names, &out->tf, &err)) {
+      if (err) return err;
+      continue;
+    }
+    std::string_view tok = StrView(argv[i]);
+    if (EqIgnoreCase(tok, "LIMIT")) {
+      if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &out->limit)) return "ERR invalid LIMIT";
+      i += 2;
+    } else if (EqIgnoreCase(tok, "WITH_PROPS")) {
+      out->with_props = true;
+      ++i;
+    } else {
+      return "ERR syntax error";
+    }
+  }
+  return nullptr;
+}
+
+void ReplyNeighborItems(ValkeyModuleCtx* ctx, const Graph& g, const std::vector<NeighborItem>& items, bool with_props) {
+  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(items.size()));
+  for (const auto& item : items) {
+    const NodeRecord* nbr = g.GetNodeById(item.neighbor_id);
+    const EdgeRecord* er = g.GetEdge(item.edge_id);
+    ValkeyModule_ReplyWithMap(ctx, with_props ? 6 : 5);
+    ValkeyModule_ReplyWithSimpleString(ctx, "node");
+    ValkeyModule_ReplyWithStringBuffer(ctx, nbr->ext_id.data(), nbr->ext_id.size());
+    ValkeyModule_ReplyWithSimpleString(ctx, "edge_id");
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(item.edge_id));
+    ValkeyModule_ReplyWithSimpleString(ctx, "type");
+    auto tsv = g.Symbols().Resolve(er->type_id);
+    ValkeyModule_ReplyWithStringBuffer(ctx, tsv.data(), tsv.size());
+    ValkeyModule_ReplyWithSimpleString(ctx, "dir");
+    ValkeyModule_ReplyWithSimpleString(ctx, item.is_outgoing ? "OUT" : "IN");
+    ValkeyModule_ReplyWithSimpleString(ctx, "weight");
+    ValkeyModule_ReplyWithDouble(ctx, er->weight);
+    if (with_props) {
+      ValkeyModule_ReplyWithSimpleString(ctx, "edge_props");
+      ReplyPropsMap(ctx, g, er->props.View());
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 12. G.NEIGHBORS key ext_id [DIR OUT|IN|BOTH] [TYPES n t1 ...] [AT ts|ALL|CURRENT] [LIMIT n] [WITH_PROPS]
 // ---------------------------------------------------------------------------
@@ -1008,43 +1084,9 @@ int CmdNeighbors(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc < 3) return ValkeyModule_WrongArity(ctx);
 
   std::string_view ext_id = StrView(argv[2]);
-  Direction dir = Direction::kOut;
-  std::vector<std::string_view> type_names;
-  TimeFilter tf = TimeFilter::Current();
-  uint32_t limit = 100;
-  bool with_props = false;
-
-  int i = 3;
-  while (i < argc) {
-    std::string_view tok = StrView(argv[i]);
-    if (EqIgnoreCase(tok, "DIR")) {
-      if (i + 1 >= argc || !ParseDirection(StrView(argv[i + 1]), &dir)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid DIR");
-      }
-      i += 2;
-    } else if (EqIgnoreCase(tok, "TYPES")) {
-      uint32_t cnt = 0;
-      if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &cnt) || !HasRemainingArgs(i + 2, argc, cnt, 1)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid TYPES");
-      }
-      i += 2;
-      for (uint32_t j = 0; j < cnt; ++j) type_names.push_back(StrView(argv[i++]));
-    } else if (EqIgnoreCase(tok, "AT")) {
-      if (i + 1 >= argc || !ParseTimeFilter(StrView(argv[i + 1]), &tf)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid AT filter");
-      }
-      i += 2;
-    } else if (EqIgnoreCase(tok, "LIMIT")) {
-      if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &limit)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid LIMIT");
-      }
-      i += 2;
-    } else if (EqIgnoreCase(tok, "WITH_PROPS")) {
-      with_props = true;
-      ++i;
-    } else {
-      return ValkeyModule_ReplyWithError(ctx, "ERR syntax error");
-    }
+  NeighborsArgs args;
+  if (const char* err = ParseNeighborsOptions(argv, argc, &args)) {
+    return ValkeyModule_ReplyWithError(ctx, err);
   }
 
   ValkeyModuleKey* key = nullptr;
@@ -1058,36 +1100,15 @@ int CmdNeighbors(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 
   NodeId nid = g->FindNodeId(ext_id);
   std::vector<SymId> type_ids;
-  if (nid == kInvalidNodeId || !ResolveTypeFilter(*g, type_names, &type_ids)) {
+  if (nid == kInvalidNodeId || !ResolveTypeFilter(*g, args.type_names, &type_ids)) {
     ValkeyModule_CloseKey(key);
     return ValkeyModule_ReplyWithArray(ctx, 0);
   }
 
-  NeighborQuery q{nid, dir, std::move(type_ids), tf, limit};
+  NeighborQuery q{nid, args.dir, std::move(type_ids), args.tf, args.limit};
   auto items = QueryNeighbors(*g, q);
   GetGraphMetrics().neighbors_queries.fetch_add(1, std::memory_order_relaxed);
-
-  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(items.size()));
-  for (const auto& item : items) {
-    const NodeRecord* nbr = g->GetNodeById(item.neighbor_id);
-    const EdgeRecord* er = g->GetEdge(item.edge_id);
-    ValkeyModule_ReplyWithMap(ctx, with_props ? 6 : 5);
-    ValkeyModule_ReplyWithSimpleString(ctx, "node");
-    ValkeyModule_ReplyWithStringBuffer(ctx, nbr->ext_id.data(), nbr->ext_id.size());
-    ValkeyModule_ReplyWithSimpleString(ctx, "edge_id");
-    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(item.edge_id));
-    ValkeyModule_ReplyWithSimpleString(ctx, "type");
-    auto tsv = g->Symbols().Resolve(er->type_id);
-    ValkeyModule_ReplyWithStringBuffer(ctx, tsv.data(), tsv.size());
-    ValkeyModule_ReplyWithSimpleString(ctx, "dir");
-    ValkeyModule_ReplyWithSimpleString(ctx, item.is_outgoing ? "OUT" : "IN");
-    ValkeyModule_ReplyWithSimpleString(ctx, "weight");
-    ValkeyModule_ReplyWithDouble(ctx, er->weight);
-    if (with_props) {
-      ValkeyModule_ReplyWithSimpleString(ctx, "edge_props");
-      ReplyPropsMap(ctx, *g, er->props.View());
-    }
-  }
+  ReplyNeighborItems(ctx, *g, items, args.with_props);
   ValkeyModule_CloseKey(key);
   return VALKEYMODULE_OK;
 }
@@ -1121,13 +1142,7 @@ void ReplySubgraph(ValkeyModuleCtx* ctx, const Graph& graph, const SubgraphResul
   ValkeyModule_ReplyWithBool(ctx, res.truncated ? 1 : 0);
 }
 
-// ---------------------------------------------------------------------------
-// 13. G.SUBGRAPH key SEEDS n s1 ... [DEPTH k] [DIR ...] [TYPES n ...] [LABELS n ...]
-//     [AT ...] [MAX_NODES m] [MAX_EDGES e] [WITH_PROPS] [COMPACT]
-// ---------------------------------------------------------------------------
-int CmdSubgraph(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  if (argc < 4) return ValkeyModule_WrongArity(ctx);
-
+struct SubgraphArgs {
   std::vector<std::string_view> seed_names;
   uint32_t depth = 2;
   bool depth_explicit = false;
@@ -1135,82 +1150,90 @@ int CmdSubgraph(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   std::vector<std::string_view> type_names;
   std::vector<std::string_view> label_names;
   TimeFilter tf = TimeFilter::Current();
-  uint32_t max_nodes = GetGraphConfig().default_max_nodes.load(std::memory_order_relaxed);
-  uint32_t max_edges = GetGraphConfig().default_max_edges.load(std::memory_order_relaxed);
+  uint32_t max_nodes = 0;
+  uint32_t max_edges = 0;
   bool with_props = false;
   bool compact = false;
+};
 
-  int i = 2;
-  while (i < argc) {
-    std::string_view tok = StrView(argv[i]);
-    if (EqIgnoreCase(tok, "SEEDS")) {
-      uint32_t cnt = 0;
-      if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &cnt) || cnt == 0 ||
-          !HasRemainingArgs(i + 2, argc, cnt, 1)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid SEEDS");
-      }
-      i += 2;
-      for (uint32_t j = 0; j < cnt; ++j) seed_names.push_back(StrView(argv[i++]));
-    } else if (EqIgnoreCase(tok, "DEPTH")) {
-      if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &depth)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid DEPTH");
-      }
-      depth_explicit = true;
-      i += 2;
-    } else if (EqIgnoreCase(tok, "DIR")) {
-      if (i + 1 >= argc || !ParseDirection(StrView(argv[i + 1]), &dir)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid DIR");
-      }
-      i += 2;
-    } else if (EqIgnoreCase(tok, "TYPES")) {
-      uint32_t cnt = 0;
-      if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &cnt) || !HasRemainingArgs(i + 2, argc, cnt, 1)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid TYPES");
-      }
-      i += 2;
-      for (uint32_t j = 0; j < cnt; ++j) type_names.push_back(StrView(argv[i++]));
-    } else if (EqIgnoreCase(tok, "LABELS")) {
-      uint32_t cnt = 0;
-      if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &cnt) || !HasRemainingArgs(i + 2, argc, cnt, 1)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid LABELS");
-      }
-      i += 2;
-      for (uint32_t j = 0; j < cnt; ++j) label_names.push_back(StrView(argv[i++]));
-    } else if (EqIgnoreCase(tok, "AT")) {
-      if (i + 1 >= argc || !ParseTimeFilter(StrView(argv[i + 1]), &tf)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid AT filter");
-      }
-      i += 2;
-    } else if (EqIgnoreCase(tok, "MAX_NODES")) {
-      if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &max_nodes)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid MAX_NODES");
-      }
-      i += 2;
-    } else if (EqIgnoreCase(tok, "MAX_EDGES")) {
-      if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &max_edges)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid MAX_EDGES");
-      }
-      i += 2;
-    } else if (EqIgnoreCase(tok, "WITH_PROPS")) {
-      with_props = true;
-      ++i;
-    } else if (EqIgnoreCase(tok, "COMPACT")) {
-      compact = true;
-      ++i;
-    } else {
-      return ValkeyModule_ReplyWithError(ctx, "ERR syntax error");
+// Parses one `G.SUBGRAPH` option token starting at `i`; returns an error string on invalid input.
+const char* ParseSubgraphOption(ValkeyModuleString** argv, int argc, int& i, SubgraphArgs* out) {
+  const char* err = nullptr;
+  if (TryParseCommonFilterOption(argv, argc, i, &out->dir, &out->type_names, &out->tf, &err)) {
+    return err;
+  }
+  std::string_view tok = StrView(argv[i]);
+  if (EqIgnoreCase(tok, "SEEDS")) {
+    return ParseCountedStrings(argv, argc, i, true, &out->seed_names) ? nullptr : "ERR invalid SEEDS";
+  }
+  if (EqIgnoreCase(tok, "DEPTH")) {
+    if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &out->depth)) return "ERR invalid DEPTH";
+    out->depth_explicit = true;
+    i += 2;
+    return nullptr;
+  }
+  if (EqIgnoreCase(tok, "LABELS")) {
+    return ParseCountedStrings(argv, argc, i, false, &out->label_names) ? nullptr : "ERR invalid LABELS";
+  }
+  if (EqIgnoreCase(tok, "MAX_NODES")) {
+    if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &out->max_nodes)) return "ERR invalid MAX_NODES";
+    i += 2;
+    return nullptr;
+  }
+  if (EqIgnoreCase(tok, "MAX_EDGES")) {
+    if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &out->max_edges)) return "ERR invalid MAX_EDGES";
+    i += 2;
+    return nullptr;
+  }
+  if (EqIgnoreCase(tok, "WITH_PROPS")) {
+    out->with_props = true;
+    ++i;
+    return nullptr;
+  }
+  if (EqIgnoreCase(tok, "COMPACT")) {
+    out->compact = true;
+    ++i;
+    return nullptr;
+  }
+  return "ERR syntax error";
+}
+
+int ReplyEmptySubgraph(ValkeyModuleCtx* ctx) {
+  ValkeyModule_ReplyWithMap(ctx, 3);
+  ValkeyModule_ReplyWithSimpleString(ctx, "nodes");
+  ValkeyModule_ReplyWithArray(ctx, 0);
+  ValkeyModule_ReplyWithSimpleString(ctx, "edges");
+  ValkeyModule_ReplyWithArray(ctx, 0);
+  ValkeyModule_ReplyWithSimpleString(ctx, "truncated");
+  return ValkeyModule_ReplyWithBool(ctx, 0);
+}
+
+// ---------------------------------------------------------------------------
+// 13. G.SUBGRAPH key SEEDS n s1 ... [DEPTH k] [DIR ...] [TYPES n ...] [LABELS n ...]
+//     [AT ...] [MAX_NODES m] [MAX_EDGES e] [WITH_PROPS] [COMPACT]
+// ---------------------------------------------------------------------------
+int CmdSubgraph(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 4) return ValkeyModule_WrongArity(ctx);
+
+  SubgraphArgs args;
+  args.max_nodes = GetGraphConfig().default_max_nodes.load(std::memory_order_relaxed);
+  args.max_edges = GetGraphConfig().default_max_edges.load(std::memory_order_relaxed);
+
+  for (int i = 2; i < argc;) {
+    if (const char* err = ParseSubgraphOption(argv, argc, i, &args)) {
+      return ValkeyModule_ReplyWithError(ctx, err);
     }
   }
 
   uint32_t depth_cap = GetGraphConfig().max_depth.load(std::memory_order_relaxed);
-  if (depth > depth_cap) {
-    if (depth_explicit) {
+  if (args.depth > depth_cap) {
+    if (args.depth_explicit) {
       return ValkeyModule_ReplyWithError(ctx, "GDEPTHLIMIT DEPTH exceeds configured GeminiGraph.max-depth");
     }
-    depth = depth_cap;
+    args.depth = depth_cap;
   }
 
-  if (seed_names.empty()) {
+  if (args.seed_names.empty()) {
     return ValkeyModule_ReplyWithError(ctx, "ERR SEEDS is required");
   }
 
@@ -1220,28 +1243,21 @@ int CmdSubgraph(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (replied_err) return VALKEYMODULE_OK;
   if (!g) {
     if (key) ValkeyModule_CloseKey(key);
-    ValkeyModule_ReplyWithMap(ctx, 3);
-    ValkeyModule_ReplyWithSimpleString(ctx, "nodes");
-    ValkeyModule_ReplyWithArray(ctx, 0);
-    ValkeyModule_ReplyWithSimpleString(ctx, "edges");
-    ValkeyModule_ReplyWithArray(ctx, 0);
-    ValkeyModule_ReplyWithSimpleString(ctx, "truncated");
-    ValkeyModule_ReplyWithBool(ctx, 0);
-    return VALKEYMODULE_OK;
+    return ReplyEmptySubgraph(ctx);
   }
 
   SubgraphQuery q;
-  q.max_depth = depth;
-  q.dir = dir;
-  q.time_filter = tf;
-  q.max_nodes = max_nodes;
-  q.max_edges = max_edges;
-  for (auto s : seed_names) {
+  q.max_depth = args.depth;
+  q.dir = args.dir;
+  q.time_filter = args.tf;
+  q.max_nodes = args.max_nodes;
+  q.max_edges = args.max_edges;
+  for (auto s : args.seed_names) {
     NodeId nid = g->FindNodeId(s);
     if (nid != kInvalidNodeId) q.seeds.push_back(nid);
   }
-  bool types_ok = ResolveTypeFilter(*g, type_names, &q.type_filter);
-  bool labels_ok = ResolveLabelFilter(*g, label_names, &q.label_filter);
+  bool types_ok = ResolveTypeFilter(*g, args.type_names, &q.type_filter);
+  bool labels_ok = ResolveLabelFilter(*g, args.label_names, &q.label_filter);
 
   SubgraphResult res;
   if (!q.seeds.empty()) {
@@ -1252,11 +1268,54 @@ int CmdSubgraph(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     res = ExtractSubgraph(*g, q);
   }
   GetGraphMetrics().subgraph_queries.fetch_add(1, std::memory_order_relaxed);
-
-  ReplySubgraph(ctx, *g, res, with_props, compact);
-
+  ReplySubgraph(ctx, *g, res, args.with_props, args.compact);
   ValkeyModule_CloseKey(key);
   return VALKEYMODULE_OK;
+}
+
+const char* ParseShortestPathOptions(ValkeyModuleString** argv, int argc, ShortestPathQuery* q,
+                                     bool* max_depth_explicit, std::vector<std::string_view>* type_names) {
+  int i = 4;
+  while (i < argc) {
+    const char* err = nullptr;
+    if (TryParseCommonFilterOption(argv, argc, i, &q->dir, type_names, &q->time_filter, &err)) {
+      if (err) return err;
+      continue;
+    }
+    std::string_view tok = StrView(argv[i]);
+    if (EqIgnoreCase(tok, "MAX_DEPTH")) {
+      if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &q->max_depth)) return "ERR invalid MAX_DEPTH";
+      *max_depth_explicit = true;
+      i += 2;
+    } else if (EqIgnoreCase(tok, "WEIGHTED")) {
+      q->weighted = true;
+      ++i;
+    } else {
+      return "ERR syntax error";
+    }
+  }
+  return nullptr;
+}
+
+void ReplyShortestPath(ValkeyModuleCtx* ctx, const Graph* g, const ShortestPathResult& res) {
+  ValkeyModule_ReplyWithMap(ctx, 5);
+  ValkeyModule_ReplyWithSimpleString(ctx, "found");
+  ValkeyModule_ReplyWithBool(ctx, res.found ? 1 : 0);
+  ValkeyModule_ReplyWithSimpleString(ctx, "length");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(res.length));
+  ValkeyModule_ReplyWithSimpleString(ctx, "total_weight");
+  ValkeyModule_ReplyWithDouble(ctx, res.total_weight);
+  ValkeyModule_ReplyWithSimpleString(ctx, "nodes");
+  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(res.nodes.size()));
+  for (NodeId nid : res.nodes) {
+    const NodeRecord* nr = g->GetNodeById(nid);
+    ValkeyModule_ReplyWithStringBuffer(ctx, nr->ext_id.data(), nr->ext_id.size());
+  }
+  ValkeyModule_ReplyWithSimpleString(ctx, "edges");
+  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(res.edges.size()));
+  for (EdgeId eid : res.edges) {
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(eid));
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1274,38 +1333,8 @@ int CmdShortestPath(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   bool max_depth_explicit = false;
   std::vector<std::string_view> type_names;
 
-  int i = 4;
-  while (i < argc) {
-    std::string_view tok = StrView(argv[i]);
-    if (EqIgnoreCase(tok, "DIR")) {
-      if (i + 1 >= argc || !ParseDirection(StrView(argv[i + 1]), &q.dir)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid DIR");
-      }
-      i += 2;
-    } else if (EqIgnoreCase(tok, "TYPES")) {
-      uint32_t cnt = 0;
-      if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &cnt) || !HasRemainingArgs(i + 2, argc, cnt, 1)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid TYPES");
-      }
-      i += 2;
-      for (uint32_t j = 0; j < cnt; ++j) type_names.push_back(StrView(argv[i++]));
-    } else if (EqIgnoreCase(tok, "MAX_DEPTH")) {
-      if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &q.max_depth)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid MAX_DEPTH");
-      }
-      max_depth_explicit = true;
-      i += 2;
-    } else if (EqIgnoreCase(tok, "WEIGHTED")) {
-      q.weighted = true;
-      ++i;
-    } else if (EqIgnoreCase(tok, "AT")) {
-      if (i + 1 >= argc || !ParseTimeFilter(StrView(argv[i + 1]), &q.time_filter)) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid AT filter");
-      }
-      i += 2;
-    } else {
-      return ValkeyModule_ReplyWithError(ctx, "ERR syntax error");
-    }
+  if (const char* err = ParseShortestPathOptions(argv, argc, &q, &max_depth_explicit, &type_names)) {
+    return ValkeyModule_ReplyWithError(ctx, err);
   }
 
   if (q.max_depth > sp_depth_cap) {
@@ -1336,25 +1365,7 @@ int CmdShortestPath(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     return ValkeyModule_ReplyWithError(ctx, "GOVERFLOW shortest path total weight overflow");
   }
 
-  ValkeyModule_ReplyWithMap(ctx, 5);
-  ValkeyModule_ReplyWithSimpleString(ctx, "found");
-  ValkeyModule_ReplyWithBool(ctx, res.found ? 1 : 0);
-  ValkeyModule_ReplyWithSimpleString(ctx, "length");
-  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(res.length));
-  ValkeyModule_ReplyWithSimpleString(ctx, "total_weight");
-  ValkeyModule_ReplyWithDouble(ctx, res.total_weight);
-  ValkeyModule_ReplyWithSimpleString(ctx, "nodes");
-  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(res.nodes.size()));
-  for (NodeId nid : res.nodes) {
-    const NodeRecord* nr = g->GetNodeById(nid);
-    ValkeyModule_ReplyWithStringBuffer(ctx, nr->ext_id.data(), nr->ext_id.size());
-  }
-  ValkeyModule_ReplyWithSimpleString(ctx, "edges");
-  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(res.edges.size()));
-  for (EdgeId eid : res.edges) {
-    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(eid));
-  }
-
+  ReplyShortestPath(ctx, g, res);
   if (key) ValkeyModule_CloseKey(key);
   return VALKEYMODULE_OK;
 }
@@ -1370,80 +1381,82 @@ struct PprArgs {
   bool weighted = false;
 };
 
+const char* ParsePprSeeds(ValkeyModuleString** argv, int argc, int& i, bool use_weighted,
+                          std::vector<std::pair<std::string_view, double>>* seed_specs) {
+  uint32_t cnt = 0;
+  if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &cnt) || cnt == 0) {
+    return "ERR invalid SEEDS";
+  }
+  if (!seed_specs->empty()) return "ERR repeated SEEDS";
+  uint32_t stride = use_weighted ? 2u : 1u;
+  if (!HasRemainingArgs(i + 2, argc, cnt, stride)) {
+    return "ERR invalid SEEDS";
+  }
+  i += 2;
+  for (uint32_t j = 0; j < cnt; ++j) {
+    std::string_view s = StrView(argv[i++]);
+    double w = 1.0;
+    if (use_weighted) {
+      if (!ParseDouble(StrView(argv[i++]), &w) || w <= 0.0) {
+        return "ERR invalid seed weight";
+      }
+    }
+    seed_specs->emplace_back(s, w);
+  }
+  return nullptr;
+}
+
+const char* ParsePprOption(ValkeyModuleString** argv, int argc, int& i, bool use_weighted, PprArgs& args) {
+  auto& q = args.query;
+  const char* err = nullptr;
+  if (TryParseCommonFilterOption(argv, argc, i, &q.dir, &args.type_names, &q.time_filter, &err)) {
+    return err;
+  }
+  std::string_view tok = StrView(argv[i]);
+  if (EqIgnoreCase(tok, "SEEDS")) {
+    return ParsePprSeeds(argv, argc, i, use_weighted, &args.seed_specs);
+  }
+  if (EqIgnoreCase(tok, "WEIGHTED_SEEDS")) {
+    args.weighted = true;
+    ++i;
+    return nullptr;
+  }
+  if (EqIgnoreCase(tok, "ALPHA")) {
+    if (i + 1 >= argc || !ParseDouble(StrView(argv[i + 1]), &q.alpha) || q.alpha <= 0.0 || q.alpha >= 1.0) {
+      return "ERR invalid ALPHA (must be in (0, 1))";
+    }
+    i += 2;
+    return nullptr;
+  }
+  if (EqIgnoreCase(tok, "ITER")) {
+    if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &q.iterations) || q.iterations == 0) {
+      return "ERR invalid ITER";
+    }
+    i += 2;
+    return nullptr;
+  }
+  if (EqIgnoreCase(tok, "TOPK")) {
+    if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &q.top_k)) return "ERR invalid TOPK";
+    i += 2;
+    return nullptr;
+  }
+  if (EqIgnoreCase(tok, "EXCLUDE_SEEDS")) {
+    q.exclude_seeds = true;
+    ++i;
+    return nullptr;
+  }
+  return "ERR syntax error";
+}
+
 // Validate each complete grammar independently. An option name inside a
 // counted seed or type list is always data in that interpretation.
 const char* ParsePpr(ValkeyModuleString** argv, int argc, bool use_weighted, PprArgs& args) {
-  auto& seed_specs = args.seed_specs;
-  auto& q = args.query;
-  auto& type_names = args.type_names;
-  int i = 2;
-  while (i < argc) {
-    std::string_view tok = StrView(argv[i]);
-    if (EqIgnoreCase(tok, "SEEDS")) {
-      uint32_t cnt = 0;
-      if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &cnt) || cnt == 0) {
-        return "ERR invalid SEEDS";
-      }
-      if (!seed_specs.empty()) return "ERR repeated SEEDS";
-      uint32_t stride = use_weighted ? 2u : 1u;
-      if (!HasRemainingArgs(i + 2, argc, cnt, stride)) {
-        return "ERR invalid SEEDS";
-      }
-      i += 2;
-      for (uint32_t j = 0; j < cnt; ++j) {
-        std::string_view s = StrView(argv[i++]);
-        double w = 1.0;
-        if (use_weighted) {
-          if (!ParseDouble(StrView(argv[i++]), &w) || w <= 0.0) {
-            return "ERR invalid seed weight";
-          }
-        }
-        seed_specs.emplace_back(s, w);
-      }
-    } else if (EqIgnoreCase(tok, "WEIGHTED_SEEDS")) {
-      args.weighted = true;
-      ++i;
-    } else if (EqIgnoreCase(tok, "DIR")) {
-      if (i + 1 >= argc || !ParseDirection(StrView(argv[i + 1]), &q.dir)) {
-        return "ERR invalid DIR";
-      }
-      i += 2;
-    } else if (EqIgnoreCase(tok, "TYPES")) {
-      uint32_t cnt = 0;
-      if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &cnt) || !HasRemainingArgs(i + 2, argc, cnt, 1)) {
-        return "ERR invalid TYPES";
-      }
-      i += 2;
-      for (uint32_t j = 0; j < cnt; ++j) type_names.push_back(StrView(argv[i++]));
-    } else if (EqIgnoreCase(tok, "AT")) {
-      if (i + 1 >= argc || !ParseTimeFilter(StrView(argv[i + 1]), &q.time_filter)) {
-        return "ERR invalid AT filter";
-      }
-      i += 2;
-    } else if (EqIgnoreCase(tok, "ALPHA")) {
-      if (i + 1 >= argc || !ParseDouble(StrView(argv[i + 1]), &q.alpha) || q.alpha <= 0.0 || q.alpha >= 1.0) {
-        return "ERR invalid ALPHA (must be in (0, 1))";
-      }
-      i += 2;
-    } else if (EqIgnoreCase(tok, "ITER")) {
-      if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &q.iterations) || q.iterations == 0) {
-        return "ERR invalid ITER";
-      }
-      i += 2;
-    } else if (EqIgnoreCase(tok, "TOPK")) {
-      if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &q.top_k)) {
-        return "ERR invalid TOPK";
-      }
-      i += 2;
-    } else if (EqIgnoreCase(tok, "EXCLUDE_SEEDS")) {
-      q.exclude_seeds = true;
-      ++i;
-    } else {
-      return "ERR syntax error";
+  for (int i = 2; i < argc;) {
+    if (const char* err = ParsePprOption(argv, argc, i, use_weighted, args)) {
+      return err;
     }
   }
-
-  if (seed_specs.empty()) return "ERR SEEDS is required";
+  if (args.seed_specs.empty()) return "ERR SEEDS is required";
   if (use_weighted != args.weighted) return "ERR invalid SEEDS or missing WEIGHTED_SEEDS";
   return nullptr;
 }
@@ -1600,6 +1613,78 @@ int CmdInfo(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   return VALKEYMODULE_OK;
 }
 
+// Replies for all non-complete staging outcomes of `G.LOADCHUNK`.
+int ReplyLoadChunkStageStatus(ValkeyModuleCtx* ctx, gemini::ChunkStageStatus status) {
+  switch (status) {
+    case gemini::ChunkStageStatus::kPrecheckFailed:
+      return VALKEYMODULE_OK;
+    case gemini::ChunkStageStatus::kOwnedByOther:
+      return ValkeyModule_ReplyWithError(ctx, "ERR G.LOADCHUNK transfer owned by another client");
+    case gemini::ChunkStageStatus::kDuplicateRetry:
+    case gemini::ChunkStageStatus::kIncomplete:
+      return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+    case gemini::ChunkStageStatus::kConflict:
+      return ValkeyModule_ReplyWithError(ctx, "ERR conflicting G.LOADCHUNK start, restart transfer");
+    case gemini::ChunkStageStatus::kBudgetExceeded:
+      return ValkeyModule_ReplyWithError(ctx, "ERR G.LOADCHUNK staging memory limit exceeded");
+    case gemini::ChunkStageStatus::kOutOfOrder:
+    case gemini::ChunkStageStatus::kTooManyKeys:
+    case gemini::ChunkStageStatus::kCallbackFailed:
+      return ValkeyModule_ReplyWithError(ctx, "ERR out-of-order G.LOADCHUNK");
+    case gemini::ChunkStageStatus::kComplete:
+      return VALKEYMODULE_OK;
+  }
+  return ValkeyModule_ReplyWithError(ctx, "ERR out-of-order G.LOADCHUNK");
+}
+
+// Decodes a completed `G.LOADCHUNK` payload, installs the Graph into `key_arg`, and atomically
+// replicates all chunks outside `LOADING`. Leaves existing key untouched on decode/WRONGTYPE errors.
+int InstallAndReplicateLoadedGraph(ValkeyModuleCtx* ctx, ValkeyModuleString* key_arg, std::string_view full_payload,
+                                   bool replay) {
+  void* raw = RMAlloc(sizeof(Graph));
+  if (!raw) std::abort();
+  auto* g = new (raw) Graph();
+  GraphErr err = DecodeGraph(full_payload, g);
+  if (err != GraphErr::kOk) {
+    g->~Graph();
+    RMFree(g);
+    return ReplyGraphErr(ctx, err);
+  }
+  ValkeyModuleKey* key =
+      static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, key_arg, VALKEYMODULE_READ | VALKEYMODULE_WRITE));
+  const bool foreign = ValkeyModule_KeyType(key) != VALKEYMODULE_KEYTYPE_EMPTY &&
+                       ValkeyModule_ModuleTypeGetType(key) != GraphModuleType;
+  if (foreign && !replay) {
+    ValkeyModule_CloseKey(key);
+    FreeGraph(g);
+    return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
+  }
+  if (ValkeyModule_ModuleTypeSetValue(key, GraphModuleType, g) != VALKEYMODULE_OK) {
+    ValkeyModule_CloseKey(key);
+    FreeGraph(g);
+    return ValkeyModule_ReplyWithError(ctx, "ERR G.LOADCHUNK failed to replace key");
+  }
+  ValkeyModule_CloseKey(key);
+  ValkeyModule_SignalModifiedKey(ctx, key_arg);
+  // Older logs can replace a different type. Let indexes discard the
+  // previous document once the new value is installed.
+  if (foreign) ValkeyModule_NotifyKeyspaceEvent(ctx, VALKEYMODULE_NOTIFY_GENERIC, "del", key_arg);
+
+  if (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_LOADING) {
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+  }
+
+  // Atomic replication: emit all chunks only after decode succeeds so failed transfers never leak.
+  auto chunks = SplitIntoChunks(full_payload, kDefaultAofChunkSize);
+  uint64_t nchunks = chunks.size();
+  for (uint64_t idx = 0; idx < nchunks; ++idx) {
+    ValkeyModule_Replicate(ctx, "G.LOADCHUNK", "sllb", key_arg, static_cast<long long>(idx),
+                           static_cast<long long>(nchunks), chunks[static_cast<size_t>(idx)].data(),
+                           chunks[static_cast<size_t>(idx)].size());
+  }
+  return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
 // ---------------------------------------------------------------------------
 // 18. G.LOADCHUNK key chunk_idx total_chunks payload
 // ---------------------------------------------------------------------------
@@ -1643,69 +1728,12 @@ int CmdLoadChunk(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     if (key) ValkeyModule_CloseKey(key);
     return !replied_err;
   });
-  switch (res.status) {
-    case gemini::ChunkStageStatus::kPrecheckFailed:
-      return VALKEYMODULE_OK;
-    case gemini::ChunkStageStatus::kOwnedByOther:
-      return ValkeyModule_ReplyWithError(ctx, "ERR G.LOADCHUNK transfer owned by another client");
-    case gemini::ChunkStageStatus::kDuplicateRetry:
-    case gemini::ChunkStageStatus::kIncomplete:
-      return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
-    case gemini::ChunkStageStatus::kConflict:
-      return ValkeyModule_ReplyWithError(ctx, "ERR conflicting G.LOADCHUNK start, restart transfer");
-    case gemini::ChunkStageStatus::kBudgetExceeded:
-      return ValkeyModule_ReplyWithError(ctx, "ERR G.LOADCHUNK staging memory limit exceeded");
-    case gemini::ChunkStageStatus::kOutOfOrder:
-    case gemini::ChunkStageStatus::kTooManyKeys:
-    case gemini::ChunkStageStatus::kCallbackFailed:
-      return ValkeyModule_ReplyWithError(ctx, "ERR out-of-order G.LOADCHUNK");
-    case gemini::ChunkStageStatus::kComplete:
-      break;
+  if (res.status != gemini::ChunkStageStatus::kComplete) {
+    return ReplyLoadChunkStageStatus(ctx, res.status);
   }
 
   std::string_view full_payload(res.completed.buffer.data(), res.completed.buffer.size());
-  void* raw = RMAlloc(sizeof(Graph));
-  if (!raw) std::abort();
-  auto* g = new (raw) Graph();
-  GraphErr err = DecodeGraph(full_payload, g);
-  if (err != GraphErr::kOk) {
-    g->~Graph();
-    RMFree(g);
-    return ReplyGraphErr(ctx, err);
-  }
-  ValkeyModuleKey* key =
-      static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
-  const bool foreign = ValkeyModule_KeyType(key) != VALKEYMODULE_KEYTYPE_EMPTY &&
-                       ValkeyModule_ModuleTypeGetType(key) != GraphModuleType;
-  if (foreign && !replay) {
-    ValkeyModule_CloseKey(key);
-    FreeGraph(g);
-    return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-  }
-  if (ValkeyModule_ModuleTypeSetValue(key, GraphModuleType, g) != VALKEYMODULE_OK) {
-    ValkeyModule_CloseKey(key);
-    FreeGraph(g);
-    return ValkeyModule_ReplyWithError(ctx, "ERR G.LOADCHUNK failed to replace key");
-  }
-  ValkeyModule_CloseKey(key);
-  ValkeyModule_SignalModifiedKey(ctx, argv[1]);
-  // Older logs can replace a different type. Let indexes discard the
-  // previous document once the new value is installed.
-  if (foreign) ValkeyModule_NotifyKeyspaceEvent(ctx, VALKEYMODULE_NOTIFY_GENERIC, "del", argv[1]);
-
-  if (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_LOADING) {
-    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
-  }
-
-  // Atomic replication: emit all chunks only after decode succeeds so failed transfers never leak.
-  auto chunks = SplitIntoChunks(full_payload, kDefaultAofChunkSize);
-  uint64_t nchunks = chunks.size();
-  for (uint64_t idx = 0; idx < nchunks; ++idx) {
-    ValkeyModule_Replicate(ctx, "G.LOADCHUNK", "sllb", argv[1], static_cast<long long>(idx),
-                           static_cast<long long>(nchunks), chunks[static_cast<size_t>(idx)].data(),
-                           chunks[static_cast<size_t>(idx)].size());
-  }
-  return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+  return InstallAndReplicateLoadedGraph(ctx, argv[1], full_payload, replay);
 }
 
 // Helper to register a single-key command with Redis 7 / Valkey 9 KeySpecs.

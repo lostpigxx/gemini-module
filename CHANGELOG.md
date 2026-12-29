@@ -14,10 +14,19 @@ All notable changes to `gemini-module` are documented in this file.
 
 - The SDK suite checks Bitmap replies against Python sets over RESP2 and RESP3, including unsigned ID types, pagination, cursor termination and the effects of `RB.OP` on contents, TTLs and keyspace notifications.
 
+### `crdt-syncer` and `gemini-graph` complexity decomposition
+
+- `crdt-syncer`: Split all remaining `CCN > 25` and `NLOC > 150` functions (`gmcd::decode_context` CCN 27 → 11, `syncer::process_peer_batch` CCN 36 → 9 / NLOC 262 → 78, `main::cmd_run` CCN 48 → 14 / NLOC 274 → 108, and `Metrics::new` NLOC 155 → 128) into cohesive stage/service helpers, clearing all `NLOC > 150` and `CCN > 25` violations in `crdt-syncer`, and added malformed-section unit tests for `decode_context`.
+- `gemini-graph`: Decompose all 8 remaining `CCN > 25` functions — `DecodeGraph` (CCN 49 → 6), `FindShortestPath` (CCN 33 → 6), `CmdEdgeAdd` (CCN 32 → 9, reusing `ReplicateWithConcreteTs`), `CmdNeighbors` (CCN 27 → 8), `CmdSubgraph` (CCN 47 → 15), `CmdShortestPath` (CCN 31 → 13), `ParsePpr` (CCN 40 → 5), and `CmdLoadChunk` (CCN 31 → 13) — sharing `ParseCountedStrings`, `TryParseCommonFilterOption`, and `ParseTimestampArg`, clearing all `CCN > 25` violations in `gemini-graph` while reducing repeated 15-line windows repo-wide (59 → 52), and added `DecodeGraph` boundary unit tests.
+
 ### CRDT merge, delta extraction, and compaction decomposition
 
 - `gemini-crdt`: Decompose the last three `CCN > 25` functions in the module — `CrdtState::Merge` (CCN 178 → 15, NLOC 426 → 48), `CrdtState::ExtractDelta` (CCN 61 → 12, NLOC 139 → 26), and `CmdCompact` (CCN 66 → 16, NLOC 172 → 30) — into single-responsibility helpers with shared writer-reclamation checks (`WriterReclaimedIn`), clearing all `NLOC > 150` and `CCN > 25` violations in `gemini-crdt` with unchanged behavior.
 - `modules/gemini-crdt/tests/crdt_object_test.cc`: Add boundary unit tests covering tombstone conflict generation filtering, peer-only merge `data_changed` semantics, `ExtractDelta` upgrade to `full` on reclaimed requester writers, and `FULL` delta writer reclamation with `remap_out` and `kMaxWriters` crediting/atomic rejection.
+
+### Reference workloads and recovery budgets
+
+- Added [Q1 inputs](ci/fixtures/q1_workload.py) and [proposed acceptance budgets](doc/release-readiness.md#q1-参考负载) for Bitmap, Bloom and JSON. A standalone [CF reproduction](doc/release-readiness.md#q1-单机抽查) shows a false negative after deleting an inserted item from a scaled filter. Bloom B2 remains blocked.
 
 ### Chunk staging decomposition
 
