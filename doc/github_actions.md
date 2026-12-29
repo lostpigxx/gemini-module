@@ -75,13 +75,9 @@ CI_MODE=smoke SKIP_BUILD=1 EXPECTED_SERVER="Valkey server v=9.1.5 " bash ci/run_
 
 ## 3. Release 流水线详解（`.github/workflows/release.yml`）
 
-> **当前状态**：仓库目前处于**初期迭代的 `unstable` 阶段，暂不计划发布任何 Release**。本流水线仅作为预留基础设施保留（按需使用 `workflow_dispatch` 演练），待项目进入稳定阶段后再启用正式打标发版。
+> **当前限制**　下文描述现有的九库打包流程，尚不支持[按模块独立验收与发布](release-readiness.md)。不要推送全局标签进行测试。手动演练不会发布，也不能替代独立成品验收。
 
-- **触发方式**：确保根目录 `CMakeLists.txt` 的 `project(gemini_modules VERSION X.Y.Z ...)` 与 tag 一致后推送 `v*` 标签：
-  ```bash
-  git tag -a v1.5.0 -m "Release v1.5.0: ..."
-  git push origin v1.5.0
-  ```
+- **触发方式**　现有流程监听 `v*` 标签推送，并与根目录 `CMakeLists.txt` 的项目版本比对。
 - **手动演练** 在 Actions → Release → Run workflow 选择分支。流程使用 `v<项目版本>-dry-run` 打包，运行只读的 `dry-run` 任务下载并检查两个归档和 SHA256 校验和。演练不会创建标签或发布 Release。
 - **preflight** 只校验一次版本号，去掉标签的 `v` 前缀与预发布后缀后须与 CMake 版本相同。校验失败会跳过全部 CI 和打包。
 - **ci** 复用同一提交的 `ci.yml`，失败或取消时跳过构建和发布。

@@ -4,11 +4,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 ## [Unreleased]
 
-> **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
+> All modules currently remain **unstable**. Commands, configuration and internal RDB/AOF/AUX/RPC formats can change on `main` without compatibility with historical snapshots.
 
 ### Release readiness tracking
 
-- Added a [shared tracker](doc/release-readiness.md) for module scope, outstanding risks, test evidence and next steps. The project remains unstable.
+- Updated the [shared tracker](doc/release-readiness.md) with independent 1.0.0 acceptance plans for Bitmap, Bloom and JSON, including all three deployment topologies and all five Bloom data structures. No release or version change was made.
 
 ### CRDT merge, delta extraction, and compaction decomposition
 

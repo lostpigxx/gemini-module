@@ -1,6 +1,6 @@
 # gemini-module
 
-> **Status: Early Iteration / Unstable (No Releases Planned Yet)** — The repository is under active early-stage iteration on `main`. Commands, configuration keys, and internal RDB/AOF/AUX/RPC binary formats may change incompatibly between commits without legacy upgrade shims. Always run the same commit build across all nodes in a replication or cluster deployment.
+> **Status: Unstable** — The repository is under active early-stage iteration on `main`. Commands, configuration keys, and internal RDB/AOF/AUX/RPC binary formats may change incompatibly between commits without legacy upgrade shims. Always run the same commit build across all nodes in a replication or cluster deployment.
 >
 > **Target: Valkey 9.1.5** · [Upgrading asynchronous Search pipelines](modules/gemini-search/README.md#async-search-pipelines) · C++20 · [Changelog](CHANGELOG.md) · [Module release readiness](doc/release-readiness.md) · *(Need Redis 7 support? See archive branch `archive/redis7-valkey9`)*
 
