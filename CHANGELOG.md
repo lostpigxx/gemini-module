@@ -6,6 +6,10 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### JSON command regression coverage
+
+- The SDK suite now checks 321 JSON command cases over both RESP2 and RESP3. It verifies replies, errors and the stored document after each command, including failed writes.
+
 ### Maintainability gate and quality rules refinement
 
 - `ci/maintainability.py`: Exclude confirmed pure Rust `#[cfg(test)]` `mod`/`fn` blocks while preserving production line numbers (failing closed to preserve source on unsupported or unclosed syntax), exclude `include/mock_valkeymodule_io.h` and `include/gemini_fuzz_env.h` without filtering unrelated `fuzzy*` headers, and scope Lizard suppression checks (`GENERATED CODE` / `#lizard forgive`) strictly to comment tokens instead of raw substring matches.

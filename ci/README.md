@@ -91,6 +91,25 @@ stopped child using disposable instances. Run `python3 ci/runner_test.py` on Lin
 including fragmented INFO and HELLO, invalid RESP lengths and stale RDB or AOF counters. See the
 [investigation and validation report](../doc/ci-stability-2026-12-16.md).
 
+## JSON command regression cases
+
+Run `python3 ci/sdk_compat_test.py` with all nine modules built in `build/` and Valkey 9.1.5 on PATH.
+Both the integration and ARM64 smoke jobs replay [321 cases](fixtures/json_commands.jsonl) over RESP2 and RESP3.
+Each case sets key `k` to `initial`, sends `argv` and checks the reply or error plus the document read back
+by `JSON.GET k`, including after failed writes. A JSONL `null` denotes a missing reply or key. The string
+`"null"` denotes JSON text. Error strings follow redis-py, which strips the leading `ERR `.
+
+The inputs come from [PR #109](https://github.com/lostpigxx/gemini-module/pull/109#issuecomment-7756421215).
+The original comparison used Redis 8.12.2 with ReJSON 81200 and `json-auto-create-deep-paths=no`.
+312 cases use those reference results. Nine pin the following GeminiJSON behavior explicitly.
+
+- 204 and 205 update a repeated path target once. The numeric reply still includes both matches.
+- 206 and 209 return object fields in request order.
+- 208, 210, 211, 213 and 215 name the missing legacy path in the error.
+
+CI needs no reference server. Keep case IDs stable and append new inputs with independently checked
+expectations. Update the case count in `test_json_commands` when extending the fixture.
+
 ## Script Reference
 
 | Script / Directory | Category | Description | Standalone Usage |
