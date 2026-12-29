@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string_view>
 #include <utility>
 #include <variant>
@@ -275,6 +276,149 @@ class ChunkStagingTable {
     return ChunkStageKey{db, opts_.client_scoped_keys ? owner : 0, RmString(key.data(), key.size())};
   }
 
+  // Checks key-scoped interactive ownership, idempotent chunk-0 retry, and conflict abort.
+  // Inputs: `req` (caller request), `interactive` (`req.owner != 0`), `it` (lookup result in `entries_`).
+  // Ownership: borrows `entries_` entry at `it`; on conflict calls `EraseEntry(it)` and updates byte accounting.
+  // Returns `std::nullopt` to continue processing, or a terminal status:
+  //   - `kOwnedByOther`: entry left intact.
+  //   - `kDuplicateRetry`: `last_update_ms` refreshed, entry left intact.
+  //   - `kConflict`: existing owned entry erased.
+  std::optional<ChunkStageStatus> ResolveKeyScopedInteractive(const ChunkStageRequest& req, bool interactive,
+                                                              typename Map::iterator it) {
+    if (!interactive || opts_.client_scoped_keys || it == entries_.end()) {
+      return std::nullopt;
+    }
+    if (it->second.owner != req.owner) {
+      return ChunkStageStatus::kOwnedByOther;
+    }
+    if (req.chunk_idx == 0 && opts_.allow_exact_chunk0_retry) {
+      auto& st = it->second;
+      if (st.next_idx == 1 && st.total == req.total_chunks &&
+          std::string_view(st.buffer.data(), st.buffer.size()) == req.payload) {
+        st.last_update_ms = req.now_ms;
+        return ChunkStageStatus::kDuplicateRetry;
+      }
+      EraseEntry(it);
+      return ChunkStageStatus::kConflict;
+    }
+    return std::nullopt;
+  }
+
+  // Validates continuation chunk ordering (`chunk_idx > 0`) against the staged entry.
+  // Inputs: `req`, `it` (lookup result in `entries_`).
+  // Failure state: if `opts_.erase_on_out_of_order` is true and `it` is owned by `req.owner`,
+  // erases `it` (and updates interactive byte accounting); foreign entries are never erased.
+  bool ValidateContinuationOrder(const ChunkStageRequest& req, typename Map::iterator it) {
+    if (req.chunk_idx == 0) {
+      return true;
+    }
+    if (it == entries_.end() || it->second.owner != req.owner || it->second.total != req.total_chunks ||
+        it->second.next_idx != req.chunk_idx) {
+      if (opts_.erase_on_out_of_order && it != entries_.end() && it->second.owner == req.owner) {
+        EraseEntry(it);
+      }
+      return false;
+    }
+    return true;
+  }
+
+  // Enforces interactive total byte budget (buffered mode) and concurrent entry cap.
+  // Inputs: `req` (must have `req.owner != 0`), `it` (lookup result in `entries_`).
+  // Failure state: on `kBudgetExceeded`, erases `it` if owned by `req.owner`;
+  // on `kTooManyKeys`, leaves `entries_` unchanged.
+  std::optional<ChunkStageStatus> CheckInteractiveLimits(const ChunkStageRequest& req, typename Map::iterator it) {
+    if (req.buffer_payload && opts_.max_total_bytes > 0) {
+      size_t staged = total_interactive_bytes_;
+      if (req.chunk_idx == 0 && it != entries_.end() && it->second.owner != 0) {
+        staged -= it->second.buffer.size();
+      }
+      if (req.payload.size() > opts_.max_total_bytes || staged > opts_.max_total_bytes - req.payload.size()) {
+        if (it != entries_.end() && it->second.owner == req.owner) {
+          EraseEntry(it);
+        }
+        return ChunkStageStatus::kBudgetExceeded;
+      }
+    }
+    if (req.chunk_idx == 0 && opts_.max_entries > 0 && it == entries_.end() && entries_.size() >= opts_.max_entries) {
+      return ChunkStageStatus::kTooManyKeys;
+    }
+    return std::nullopt;
+  }
+
+  // Handles `chunk_idx == 0` for both single-chunk completion and multi-chunk start.
+  // Ownership: consumes `sk` only when inserting a multi-chunk entry into `entries_`;
+  // returns the completed `Entry` by value on single-chunk fast path without touching `entries_`
+  // or `total_interactive_bytes_`.
+  // Failure state: any prior entry at `it` is erased before buffering or invoking `on_chunk`;
+  // if `on_chunk` returns false, returns `kCallbackFailed` with no new entry inserted.
+  template <typename OnChunkFn>
+  ChunkStageResult<Extra> StartChunkSequence(ChunkStageKey&& sk, typename Map::iterator it,
+                                             const ChunkStageRequest& req, OnChunkFn&& on_chunk) {
+    ChunkStageResult<Extra> res;
+    if (it != entries_.end()) {
+      EraseEntry(it);
+    }
+    Entry entry;
+    entry.owner = req.owner;
+    entry.total = req.total_chunks;
+    entry.next_idx = 1;
+    entry.last_update_ms = req.now_ms;
+    if (req.buffer_payload) {
+      entry.buffer.assign(req.payload.data(), req.payload.size());
+    } else if (!on_chunk(entry.extra, req.payload)) {
+      res.status = ChunkStageStatus::kCallbackFailed;
+      return res;
+    }
+    if (req.total_chunks == 1) {
+      res.status = ChunkStageStatus::kComplete;
+      res.completed = std::move(entry);
+      return res;
+    }
+    const size_t added_bytes = entry.buffer.size();
+    entries_.emplace(std::move(sk), std::move(entry));
+    if (req.owner != 0) {
+      total_interactive_bytes_ += added_bytes;
+    }
+    res.status = ChunkStageStatus::kIncomplete;
+    return res;
+  }
+
+  // Appends a validated continuation chunk (`chunk_idx > 0`) to the entry at `it`.
+  // Ownership: moves the entry out and erases `it` (releasing interactive bytes) on the final chunk.
+  // Failure state: if `on_chunk` returns false, erases `it` (releasing interactive bytes) and
+  // returns `kCallbackFailed`.
+  template <typename OnChunkFn>
+  ChunkStageResult<Extra> AppendContinuationChunk(typename Map::iterator it, const ChunkStageRequest& req,
+                                                  OnChunkFn&& on_chunk) {
+    ChunkStageResult<Extra> res;
+    auto& stage = it->second;
+    if (req.buffer_payload) {
+      stage.buffer.append(req.payload.data(), req.payload.size());
+      if (req.owner != 0) {
+        total_interactive_bytes_ += req.payload.size();
+      }
+    } else if (!on_chunk(stage.extra, req.payload)) {
+      EraseEntry(it);
+      res.status = ChunkStageStatus::kCallbackFailed;
+      return res;
+    }
+    stage.next_idx = req.chunk_idx + 1;
+    stage.last_update_ms = req.now_ms;
+
+    if (stage.next_idx < req.total_chunks) {
+      res.status = ChunkStageStatus::kIncomplete;
+      return res;
+    }
+
+    res.completed = std::move(stage);
+    if (req.owner != 0) {
+      total_interactive_bytes_ -= res.completed.buffer.size();
+    }
+    entries_.erase(it);
+    res.status = ChunkStageStatus::kComplete;
+    return res;
+  }
+
   template <typename OnChunkFn, typename BeforeStartFn>
   ChunkStageResult<Extra> FeedImpl(const ChunkStageRequest& req, OnChunkFn&& on_chunk, BeforeStartFn&& before_start) {
     ChunkStageResult<Extra> res;
@@ -291,37 +435,16 @@ class ChunkStagingTable {
     ChunkStageKey sk = MakeKey(req.db, req.owner, req.key);
     auto it = entries_.find(sk);
 
-    // Key-scoped interactive ownership checks (conflict / duplicate retry / foreign owner).
-    if (interactive && !opts_.client_scoped_keys && it != entries_.end()) {
-      if (it->second.owner != req.owner) {
-        res.status = ChunkStageStatus::kOwnedByOther;
-        return res;
-      }
-      if (req.chunk_idx == 0 && opts_.allow_exact_chunk0_retry) {
-        auto& st = it->second;
-        if (st.next_idx == 1 && st.total == req.total_chunks &&
-            std::string_view(st.buffer.data(), st.buffer.size()) == req.payload) {
-          st.last_update_ms = req.now_ms;
-          res.status = ChunkStageStatus::kDuplicateRetry;
-          return res;
-        }
-        EraseEntry(it);
-        res.status = ChunkStageStatus::kConflict;
-        return res;
-      }
+    if (auto status = ResolveKeyScopedInteractive(req, interactive, it)) {
+      res.status = *status;
+      return res;
     }
 
     // Validate continuation order before checking byte budgets so an out-of-order chunk
     // cannot trigger budget eviction of a recoverable transfer when erase_on_out_of_order is false.
-    if (req.chunk_idx > 0) {
-      if (it == entries_.end() || it->second.owner != req.owner || it->second.total != req.total_chunks ||
-          it->second.next_idx != req.chunk_idx) {
-        if (opts_.erase_on_out_of_order && it != entries_.end() && it->second.owner == req.owner) {
-          EraseEntry(it);
-        }
-        res.status = ChunkStageStatus::kOutOfOrder;
-        return res;
-      }
+    if (!ValidateContinuationOrder(req, it)) {
+      res.status = ChunkStageStatus::kOutOfOrder;
+      return res;
     }
 
     // Precheck for fresh multi-chunk starts (after ownership/retry/conflict resolution).
@@ -330,101 +453,17 @@ class ChunkStagingTable {
       return res;
     }
 
-    // Interactive total byte budget enforcement.
-    if (interactive && req.buffer_payload && opts_.max_total_bytes > 0) {
-      size_t staged = total_interactive_bytes_;
-      if (req.chunk_idx == 0 && it != entries_.end() && it->second.owner != 0) {
-        staged -= it->second.buffer.size();
-      }
-      if (req.payload.size() > opts_.max_total_bytes || staged > opts_.max_total_bytes - req.payload.size()) {
-        if (it != entries_.end() && it->second.owner == req.owner) {
-          EraseEntry(it);
-        }
-        res.status = ChunkStageStatus::kBudgetExceeded;
-        return res;
-      }
-    }
-
-    // Interactive max concurrent entry cap (only when inserting a new entry).
-    if (interactive && req.chunk_idx == 0 && opts_.max_entries > 0 && it == entries_.end() &&
-        entries_.size() >= opts_.max_entries) {
-      res.status = ChunkStageStatus::kTooManyKeys;
-      return res;
-    }
-
-    // Fast path: single-chunk transfer completes immediately without touching the map.
-    if (req.total_chunks == 1 && req.chunk_idx == 0) {
-      if (it != entries_.end()) {
-        EraseEntry(it);
-      }
-      Entry entry;
-      entry.owner = req.owner;
-      entry.total = 1;
-      entry.next_idx = 1;
-      entry.last_update_ms = req.now_ms;
-      if (req.buffer_payload) {
-        entry.buffer.assign(req.payload.data(), req.payload.size());
-      } else if (!on_chunk(entry.extra, req.payload)) {
-        res.status = ChunkStageStatus::kCallbackFailed;
-        return res;
-      }
-      res.status = ChunkStageStatus::kComplete;
-      res.completed = std::move(entry);
-      return res;
-    }
-
-    // Start of a multi-chunk sequence.
-    if (req.chunk_idx == 0) {
-      if (it != entries_.end()) {
-        EraseEntry(it);
-      }
-      Entry entry;
-      entry.owner = req.owner;
-      entry.total = req.total_chunks;
-      entry.next_idx = 1;
-      entry.last_update_ms = req.now_ms;
-      if (req.buffer_payload) {
-        entry.buffer.assign(req.payload.data(), req.payload.size());
-      } else if (!on_chunk(entry.extra, req.payload)) {
-        res.status = ChunkStageStatus::kCallbackFailed;
-        return res;
-      }
-      if (interactive) {
-        total_interactive_bytes_ += entry.buffer.size();
-      }
-      entries_.emplace(std::move(sk), std::move(entry));
-      res.status = ChunkStageStatus::kIncomplete;
-      return res;
-    }
-
-    // Continuation chunk (chunk_idx > 0): order and ownership already validated above.
-    auto& stage = it->second;
-    if (req.buffer_payload) {
-      stage.buffer.append(req.payload.data(), req.payload.size());
-      if (interactive) {
-        total_interactive_bytes_ += req.payload.size();
-      }
-    } else if (!on_chunk(stage.extra, req.payload)) {
-      EraseEntry(it);
-      res.status = ChunkStageStatus::kCallbackFailed;
-      return res;
-    }
-    stage.next_idx = req.chunk_idx + 1;
-    stage.last_update_ms = req.now_ms;
-
-    if (stage.next_idx < req.total_chunks) {
-      res.status = ChunkStageStatus::kIncomplete;
-      return res;
-    }
-
-    // Final chunk: move completed entry out and release its map slot and byte accounting.
-    res.completed = std::move(stage);
     if (interactive) {
-      total_interactive_bytes_ -= res.completed.buffer.size();
+      if (auto status = CheckInteractiveLimits(req, it)) {
+        res.status = *status;
+        return res;
+      }
     }
-    entries_.erase(it);
-    res.status = ChunkStageStatus::kComplete;
-    return res;
+
+    if (req.chunk_idx == 0) {
+      return StartChunkSequence(std::move(sk), it, req, std::forward<OnChunkFn>(on_chunk));
+    }
+    return AppendContinuationChunk(it, req, std::forward<OnChunkFn>(on_chunk));
   }
 
   ChunkStagingOptions opts_;

@@ -510,6 +510,165 @@ TEST(GeminiChunkStagingTest, ConflictCancelsStageEvenWhenPrecheckWouldFail) {
   EXPECT_EQ(tbl.Size(), 0u);
 }
 
+TEST(GeminiChunkStagingTest, BoundsAndThreeChunkSequence) {
+  gemini::ChunkStagingOptions opts;
+  opts.max_total_bytes = 100;
+  opts.ttl_ms = 1000;
+  opts.erase_on_out_of_order = true;
+  gemini::ChunkStagingTable<> tbl(opts);
+
+  EXPECT_EQ(tbl.Feed({0, 1, "k", 0, 2, "ab", 100}).status, gemini::ChunkStageStatus::kIncomplete);
+
+  // Invalid bounds return kOutOfOrder without evicting existing stages or invoking precheck.
+  int precheck_calls = 0;
+  auto precheck = [&]() {
+    ++precheck_calls;
+    return false;
+  };
+  EXPECT_EQ(tbl.FeedWithPrecheck({0, 1, "k", 0, 0, "x", 2000}, precheck).status, gemini::ChunkStageStatus::kOutOfOrder);
+  EXPECT_EQ(tbl.FeedWithPrecheck({0, 1, "k", -1, 2, "x", 2000}, precheck).status,
+            gemini::ChunkStageStatus::kOutOfOrder);
+  EXPECT_EQ(tbl.FeedWithPrecheck({0, 1, "k", 2, 2, "x", 2000}, precheck).status, gemini::ChunkStageStatus::kOutOfOrder);
+  EXPECT_EQ(precheck_calls, 0);
+  EXPECT_EQ(tbl.Size(), 1u);
+  EXPECT_EQ(tbl.TotalInteractiveBytes(), 2u);
+
+  // Single-chunk transfer does not invoke precheck.
+  auto single = tbl.FeedWithPrecheck({0, 1, "solo", 0, 1, "ok", 101}, precheck);
+  EXPECT_EQ(single.status, gemini::ChunkStageStatus::kComplete);
+  EXPECT_EQ(single.completed.buffer, "ok");
+  EXPECT_EQ(precheck_calls, 0);
+
+  // Three-chunk sequence completes only on chunk 2 and frees all bytes.
+  EXPECT_EQ(tbl.Feed({0, 2, "m", 0, 3, "aa", 100}).status, gemini::ChunkStageStatus::kIncomplete);
+  EXPECT_EQ(tbl.Feed({0, 2, "m", 1, 3, "bbb", 101}).status, gemini::ChunkStageStatus::kIncomplete);
+  EXPECT_EQ(tbl.TotalInteractiveBytes(), 7u);
+  auto done = tbl.Feed({0, 2, "m", 2, 3, "cccc", 102});
+  EXPECT_EQ(done.status, gemini::ChunkStageStatus::kComplete);
+  EXPECT_EQ(done.completed.buffer, "aabbbcccc");
+  EXPECT_EQ(tbl.Size(), 1u);
+  EXPECT_EQ(tbl.TotalInteractiveBytes(), 2u);
+}
+
+TEST(GeminiChunkStagingTest, Chunk0ReplacementAndExactRetryBoundaries) {
+  // Without allow_exact_chunk0_retry, chunk 0 replaces the owned entry and credits its old bytes.
+  {
+    gemini::ChunkStagingOptions opts;
+    opts.max_total_bytes = 8;
+    opts.max_entries = 1;
+    opts.ttl_ms = 1000;
+    opts.client_scoped_keys = false;
+    opts.allow_exact_chunk0_retry = false;
+    gemini::ChunkStagingTable<> tbl(opts);
+
+    EXPECT_EQ(tbl.Feed({0, 5, "k", 0, 2, "123456", 100}).status, gemini::ChunkStageStatus::kIncomplete);
+    EXPECT_EQ(tbl.TotalInteractiveBytes(), 6u);
+
+    // Fits only after subtracting the replaced 6-byte entry, and does not trip max_entries=1.
+    EXPECT_EQ(tbl.Feed({0, 5, "k", 0, 2, "ABCDEFGH", 101}).status, gemini::ChunkStageStatus::kIncomplete);
+    EXPECT_EQ(tbl.Size(), 1u);
+    EXPECT_EQ(tbl.TotalInteractiveBytes(), 8u);
+
+    // Single-chunk replacement completes and clears the prior multi-chunk stage.
+    auto replaced = tbl.Feed({0, 5, "k", 0, 1, "done", 102});
+    EXPECT_EQ(replaced.status, gemini::ChunkStageStatus::kComplete);
+    EXPECT_EQ(replaced.completed.buffer, "done");
+    EXPECT_EQ(tbl.Size(), 0u);
+    EXPECT_EQ(tbl.TotalInteractiveBytes(), 0u);
+
+    // Replacing chunk 0 with an oversized payload erases the existing stage and returns kBudgetExceeded.
+    EXPECT_EQ(tbl.Feed({0, 5, "k", 0, 2, "1234", 103}).status, gemini::ChunkStageStatus::kIncomplete);
+    EXPECT_EQ(tbl.Feed({0, 5, "k", 0, 2, "123456789", 104}).status, gemini::ChunkStageStatus::kBudgetExceeded);
+    EXPECT_EQ(tbl.Size(), 0u);
+    EXPECT_EQ(tbl.TotalInteractiveBytes(), 0u);
+  }
+
+  // With allow_exact_chunk0_retry, exact retry refreshes TTL without invoking precheck,
+  // and a single-chunk chunk 0 conflicts with an in-flight multi-chunk transfer.
+  {
+    gemini::ChunkStagingOptions opts;
+    opts.max_total_bytes = 100;
+    opts.ttl_ms = 1000;
+    opts.client_scoped_keys = false;
+    opts.allow_exact_chunk0_retry = true;
+    gemini::ChunkStagingTable<> tbl(opts);
+
+    int precheck_calls = 0;
+    auto precheck = [&]() {
+      ++precheck_calls;
+      return false;
+    };
+
+    EXPECT_EQ(tbl.Feed({0, 7, "k", 0, 2, "head", 1000}).status, gemini::ChunkStageStatus::kIncomplete);
+    EXPECT_EQ(tbl.FeedWithPrecheck({0, 7, "k", 0, 2, "head", 1800}, precheck).status,
+              gemini::ChunkStageStatus::kDuplicateRetry);
+    EXPECT_EQ(precheck_calls, 0);
+
+    // Exact ttl_ms boundary survives; ttl_ms + 1 from refreshed timestamp (1800) evicts.
+    EXPECT_EQ(tbl.EvictExpired(2800, true), 0u);
+    EXPECT_EQ(tbl.Size(), 1u);
+
+    // Single-chunk arriving during an owned multi-chunk transfer returns kConflict and erases it.
+    EXPECT_EQ(tbl.Feed({0, 7, "k", 0, 1, "solo", 2000}).status, gemini::ChunkStageStatus::kConflict);
+    EXPECT_EQ(tbl.Size(), 0u);
+    EXPECT_EQ(tbl.TotalInteractiveBytes(), 0u);
+
+    // Fresh stage evicted only after age > ttl_ms when an interactive request arrives.
+    EXPECT_EQ(tbl.Feed({0, 7, "k", 0, 2, "head", 1000}).status, gemini::ChunkStageStatus::kIncomplete);
+    EXPECT_EQ(tbl.Feed({0, 0, "r", 0, 2, "rep", 5000}).status, gemini::ChunkStageStatus::kIncomplete);
+    EXPECT_EQ(tbl.Size(), 2u);  // Replay feed does not evict stale interactive entries.
+    EXPECT_EQ(tbl.Feed({0, 8, "other", 0, 1, "ok", 2001}).status, gemini::ChunkStageStatus::kComplete);
+    EXPECT_EQ(tbl.Size(), 1u);
+    EXPECT_EQ(tbl.ReplayCount(), 1u);
+    EXPECT_EQ(tbl.TotalInteractiveBytes(), 0u);
+  }
+}
+
+TEST(GeminiChunkStagingTest, ReplayAndStreamingFailureBoundaries) {
+  gemini::ChunkStagingOptions opts;
+  opts.max_total_bytes = 4;
+  opts.max_entries = 1;
+  opts.ttl_ms = 0;
+  opts.client_scoped_keys = false;
+  opts.erase_on_out_of_order = true;
+  gemini::ChunkStagingTable<> tbl(opts);
+
+  // Interactive entry cannot be erased by a replay out-of-order continuation.
+  EXPECT_EQ(tbl.Feed({0, 10, "k", 0, 2, "ab", 100}).status, gemini::ChunkStageStatus::kIncomplete);
+  EXPECT_EQ(tbl.Feed({0, 0, "k", 1, 2, "cd", 101}).status, gemini::ChunkStageStatus::kOutOfOrder);
+  EXPECT_EQ(tbl.Size(), 1u);
+  EXPECT_EQ(tbl.TotalInteractiveBytes(), 2u);
+
+  // Replay chunk 0 replaces the interactive entry and releases its interactive byte count.
+  EXPECT_EQ(tbl.Feed({0, 0, "k", 0, 2, "replay-data", 102}).status, gemini::ChunkStageStatus::kIncomplete);
+  EXPECT_EQ(tbl.TotalInteractiveBytes(), 0u);
+  EXPECT_EQ(tbl.ReplayCount(), 1u);
+
+  // Interactive request cannot hijack a replay entry.
+  EXPECT_EQ(tbl.Feed({0, 10, "k", 0, 2, "ab", 103}).status, gemini::ChunkStageStatus::kOwnedByOther);
+  EXPECT_EQ(tbl.ReplayCount(), 1u);
+
+  // Streaming callback failure on single-chunk erases the prior entry.
+  auto fail_cb = [](std::monostate&, std::string_view) { return false; };
+  EXPECT_EQ(tbl.Feed({0, 0, "k", 0, 1, "bad", 104, /*buffer_payload=*/false}, fail_cb).status,
+            gemini::ChunkStageStatus::kCallbackFailed);
+  EXPECT_EQ(tbl.Size(), 0u);
+
+  // Streaming callback failure on multi-chunk chunk 0 does not insert or account bytes.
+  EXPECT_EQ(tbl.Feed({0, 10, "s", 0, 2, "toolarge", 105, /*buffer_payload=*/false}, fail_cb).status,
+            gemini::ChunkStageStatus::kCallbackFailed);
+  EXPECT_EQ(tbl.Size(), 0u);
+  EXPECT_EQ(tbl.TotalInteractiveBytes(), 0u);
+
+  // Interactive streaming mode bypasses byte budget (still checks max_entries).
+  auto ok_cb = [](std::monostate&, std::string_view) { return true; };
+  EXPECT_EQ(tbl.Feed({0, 10, "s", 0, 2, "exceeds-4-bytes", 106, /*buffer_payload=*/false}, ok_cb).status,
+            gemini::ChunkStageStatus::kIncomplete);
+  EXPECT_EQ(tbl.TotalInteractiveBytes(), 0u);
+  EXPECT_EQ(tbl.Feed({0, 11, "s2", 0, 2, "x", 107, /*buffer_payload=*/false}, ok_cb).status,
+            gemini::ChunkStageStatus::kTooManyKeys);
+}
+
 // ---------------------------------------------------------------------------
 // gemini_fuzz_env.h
 // ---------------------------------------------------------------------------
