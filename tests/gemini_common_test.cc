@@ -548,6 +548,15 @@ TEST(GeminiChunkStagingTest, BoundsAndThreeChunkSequence) {
   EXPECT_EQ(done.completed.buffer, "aabbbcccc");
   EXPECT_EQ(tbl.Size(), 1u);
   EXPECT_EQ(tbl.TotalInteractiveBytes(), 2u);
+
+  // With erase_on_out_of_order=true, a next_idx mismatch from the same owner with matching
+  // total_chunks erases the owned entry and releases its interactive bytes.
+  EXPECT_EQ(tbl.Feed({0, 3, "ooo", 0, 3, "head", 103}).status, gemini::ChunkStageStatus::kIncomplete);
+  EXPECT_EQ(tbl.Size(), 2u);
+  EXPECT_EQ(tbl.TotalInteractiveBytes(), 6u);
+  EXPECT_EQ(tbl.Feed({0, 3, "ooo", 2, 3, "skip", 104}).status, gemini::ChunkStageStatus::kOutOfOrder);
+  EXPECT_EQ(tbl.Size(), 1u);
+  EXPECT_EQ(tbl.TotalInteractiveBytes(), 2u);
 }
 
 TEST(GeminiChunkStagingTest, Chunk0ReplacementAndExactRetryBoundaries) {
@@ -581,6 +590,15 @@ TEST(GeminiChunkStagingTest, Chunk0ReplacementAndExactRetryBoundaries) {
     EXPECT_EQ(tbl.Feed({0, 5, "k", 0, 2, "123456789", 104}).status, gemini::ChunkStageStatus::kBudgetExceeded);
     EXPECT_EQ(tbl.Size(), 0u);
     EXPECT_EQ(tbl.TotalInteractiveBytes(), 0u);
+
+    // An in-order continuation chunk whose payload fits individually (5 <= 8) but pushes
+    // staged + payload (6 + 5 > 8) over max_total_bytes must NOT credit old bytes; it returns
+    // kBudgetExceeded and erases the owned stage.
+    EXPECT_EQ(tbl.Feed({0, 5, "k", 0, 2, "123456", 105}).status, gemini::ChunkStageStatus::kIncomplete);
+    EXPECT_EQ(tbl.TotalInteractiveBytes(), 6u);
+    EXPECT_EQ(tbl.Feed({0, 5, "k", 1, 2, "abcde", 106}).status, gemini::ChunkStageStatus::kBudgetExceeded);
+    EXPECT_EQ(tbl.Size(), 0u);
+    EXPECT_EQ(tbl.TotalInteractiveBytes(), 0u);
   }
 
   // With allow_exact_chunk0_retry, exact retry refreshes TTL without invoking precheck,
@@ -604,11 +622,15 @@ TEST(GeminiChunkStagingTest, Chunk0ReplacementAndExactRetryBoundaries) {
               gemini::ChunkStageStatus::kDuplicateRetry);
     EXPECT_EQ(precheck_calls, 0);
 
-    // Exact ttl_ms boundary survives; ttl_ms + 1 from refreshed timestamp (1800) evicts.
+    // Exact ttl_ms boundary from refreshed timestamp (1800) survives (would have expired from 1000).
     EXPECT_EQ(tbl.EvictExpired(2800, true), 0u);
     EXPECT_EQ(tbl.Size(), 1u);
+    EXPECT_EQ(tbl.EvictExpired(2801, true), 1u);
+    EXPECT_EQ(tbl.Size(), 0u);
+    EXPECT_EQ(tbl.TotalInteractiveBytes(), 0u);
 
     // Single-chunk arriving during an owned multi-chunk transfer returns kConflict and erases it.
+    EXPECT_EQ(tbl.Feed({0, 7, "k", 0, 2, "head", 1900}).status, gemini::ChunkStageStatus::kIncomplete);
     EXPECT_EQ(tbl.Feed({0, 7, "k", 0, 1, "solo", 2000}).status, gemini::ChunkStageStatus::kConflict);
     EXPECT_EQ(tbl.Size(), 0u);
     EXPECT_EQ(tbl.TotalInteractiveBytes(), 0u);

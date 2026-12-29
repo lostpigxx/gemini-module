@@ -277,15 +277,14 @@ class ChunkStagingTable {
   }
 
   // Checks key-scoped interactive ownership, idempotent chunk-0 retry, and conflict abort.
-  // Inputs: `req` (caller request), `interactive` (`req.owner != 0`), `it` (lookup result in `entries_`).
+  // Inputs: `req` (caller request), `it` (lookup result in `entries_`).
   // Ownership: borrows `entries_` entry at `it`; on conflict calls `EraseEntry(it)` and updates byte accounting.
   // Returns `std::nullopt` to continue processing, or a terminal status:
   //   - `kOwnedByOther`: entry left intact.
   //   - `kDuplicateRetry`: `last_update_ms` refreshed, entry left intact.
   //   - `kConflict`: existing owned entry erased.
-  std::optional<ChunkStageStatus> ResolveKeyScopedInteractive(const ChunkStageRequest& req, bool interactive,
-                                                              typename Map::iterator it) {
-    if (!interactive || opts_.client_scoped_keys || it == entries_.end()) {
+  std::optional<ChunkStageStatus> ResolveKeyScopedInteractive(const ChunkStageRequest& req, typename Map::iterator it) {
+    if (req.owner == 0 || opts_.client_scoped_keys || it == entries_.end()) {
       return std::nullopt;
     }
     if (it->second.owner != req.owner) {
@@ -347,8 +346,8 @@ class ChunkStagingTable {
 
   // Handles `chunk_idx == 0` for both single-chunk completion and multi-chunk start.
   // Ownership: consumes `sk` only when inserting a multi-chunk entry into `entries_`;
-  // returns the completed `Entry` by value on single-chunk fast path without touching `entries_`
-  // or `total_interactive_bytes_`.
+  // returns the completed `Entry` by value on the single-chunk fast path without inserting into
+  // `entries_` or charging `total_interactive_bytes_` (any prior entry at `it` is still erased first).
   // Failure state: any prior entry at `it` is erased before buffering or invoking `on_chunk`;
   // if `on_chunk` returns false, returns `kCallbackFailed` with no new entry inserted.
   template <typename OnChunkFn>
@@ -435,7 +434,7 @@ class ChunkStagingTable {
     ChunkStageKey sk = MakeKey(req.db, req.owner, req.key);
     auto it = entries_.find(sk);
 
-    if (auto status = ResolveKeyScopedInteractive(req, interactive, it)) {
+    if (auto status = ResolveKeyScopedInteractive(req, it)) {
       res.status = *status;
       return res;
     }

@@ -9,7 +9,7 @@ All notable changes to `gemini-module` are documented in this file.
 ### Chunk staging decomposition
 
 - `include/gemini_chunk_staging.h`: Split `ChunkStagingTable::FeedImpl` (CCN 55 → 13, NLOC 128 → 35) into five private helpers (`ResolveKeyScopedInteractive`, `ValidateContinuationOrder`, `CheckInteractiveLimits`, `StartChunkSequence`, and `AppendContinuationChunk`) with documented input, ownership, and failure-state invariants, reducing `include/` CCN > 25 functions from 1 to 0 with unchanged behavior.
-- `tests/gemini_common_test.cc`: Add unit tests covering invalid chunk index/total bounds, 3-chunk transfers, chunk-0 replacement byte accounting and `max_entries` interaction, exact chunk-0 retry TTL refresh and single-chunk conflict semantics, replay vs interactive ownership/eviction isolation, and streaming callback failure cleanup.
+- `tests/gemini_common_test.cc`: Add unit tests covering invalid chunk index/total bounds, 3-chunk transfers, `next_idx` out-of-order erasure, chunk-0 replacement vs continuation byte-budget enforcement and `max_entries` interaction, exact chunk-0 retry TTL refresh and single-chunk conflict semantics, replay vs interactive ownership/eviction isolation, and streaming callback failure cleanup.
 
 ### Maintainability gate and quality rules refinement
 
