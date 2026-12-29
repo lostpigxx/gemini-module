@@ -10,6 +10,10 @@ All notable changes to `gemini-module` are documented in this file.
 
 - Updated the [shared tracker](doc/release-readiness.md) with independent 1.0.0 acceptance plans for Bitmap, Bloom and JSON, including all three deployment topologies and all five Bloom data structures. No release or version change was made.
 
+### Bitmap command regression coverage
+
+- The SDK suite checks Bitmap replies against Python sets over RESP2 and RESP3, including unsigned ID types, pagination, cursor termination and the effects of `RB.OP` on contents, TTLs and keyspace notifications.
+
 ### `crdt-syncer` and `gemini-graph` complexity decomposition
 
 - `crdt-syncer`: Split all remaining `CCN > 25` and `NLOC > 150` functions (`gmcd::decode_context` CCN 27 → 11, `syncer::process_peer_batch` CCN 36 → 9 / NLOC 262 → 78, `main::cmd_run` CCN 48 → 14 / NLOC 274 → 108, and `Metrics::new` NLOC 155 → 128) into cohesive stage/service helpers, clearing all `NLOC > 150` and `CCN > 25` violations in `crdt-syncer`, and added malformed-section unit tests for `decode_context`.

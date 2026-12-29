@@ -38,6 +38,8 @@ from redis.commands.search.index_definition import IndexDefinition, IndexType
 from redis.commands.search.query import Query
 from redis.commands.search.suggestion import Suggestion
 
+from bitmap_commands import check_bitmap_commands
+
 
 def find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -414,6 +416,8 @@ def test_bitmap_sdk(r: redis.Redis, r_raw: redis.Redis, protocol: int) -> None:
     i64_max = (1 << 63) - 1
     i64_over = 1 << 63
 
+    check_bitmap_commands(r)
+
     # 32-bit + 64-bit writes & unsigned 64-bit RESP boundary
     assert r.execute_command("RB.ADD", "sdk:rb:a", 1, 42, 1 << 32, i64_max, i64_over, u64_max) == 6
     assert r.execute_command("RB.CARD", "sdk:rb:a") == 6
@@ -421,9 +425,9 @@ def test_bitmap_sdk(r: redis.Redis, r_raw: redis.Redis, protocol: int) -> None:
     assert r.execute_command("RB.GET", "sdk:rb:a", 99) == 0
     assert r.execute_command("RB.MGET", "sdk:rb:a", 1, 99, u64_max) == [1, 0, 1]
     assert r.execute_command("RB.MIN", "sdk:rb:a") == 1
-    assert str(r.execute_command("RB.MAX", "sdk:rb:a")) == str(u64_max)
+    assert r.execute_command("RB.MAX", "sdk:rb:a") == str(u64_max)
     assert r.execute_command("RB.SELECT", "sdk:rb:a", 3) == i64_max
-    assert str(r.execute_command("RB.SELECT", "sdk:rb:a", 4)) == str(i64_over)
+    assert r.execute_command("RB.SELECT", "sdk:rb:a", 4) == str(i64_over)
     assert r.execute_command("RB.RANK", "sdk:rb:a", i64_max) == 4
 
     # Range container + pagination + scan
@@ -432,7 +436,7 @@ def test_bitmap_sdk(r: redis.Redis, r_raw: redis.Redis, protocol: int) -> None:
     rng = r.execute_command("RB.RANGE", "sdk:rb:b", 40, 50, "LIMIT", 0, 5)
     assert rng == [40, 41, 42, 43, 44]
     cur, vals = r.execute_command("RB.SCAN", "sdk:rb:b", 40, "COUNT", 3)
-    assert vals == [40, 41, 42] and int(cur) == 43
+    assert vals == [40, 41, 42] and cur == "43"
 
     # Zero-materialization SIMD analytics
     assert r.execute_command("RB.INTERSECTS", "sdk:rb:a", "sdk:rb:b") == 1
