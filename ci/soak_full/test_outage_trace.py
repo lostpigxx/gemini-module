@@ -13,6 +13,7 @@ from .outage_probe import KEYS, check, control, issue
 from .outage_trace import OutageTrace, outcome
 from .shadow.model import OpJournal, ShadowModel, digest_obj, make_json_doc
 from .workload.json_wl import step_json
+from .workload.search_wl import step_search_write
 
 
 class OutageTests(unittest.TestCase):
@@ -185,3 +186,19 @@ class OutageTests(unittest.TestCase):
         data[cms] = 5
         data[bf] = [1]
         self.assertEqual(check([bf, cms], rows, data), ["BF missing items [1]", "CMS 5 < 6"])
+
+    def test_hash_overwrite_keeps_zero_reply_and_new_version(self):
+        key = "hidx:gold:12"
+        self.shadow.put(key, "hash_idx", "gold", 13)
+        self.client.parse_response.side_effect = [0, 17, {"role": "master"}]
+        rng = Mock()
+        rng.randrange.side_effect = [0, 3]
+        with self.trace.request(self.cluster, 0) as trace:
+            step_search_write(self.cluster, preset_config("smoke"), self.shadow, OpJournal(), rng, 0, 4, trace=trace)
+        row, = self.trace.rows
+        self.assertEqual(row["key"], key)
+        self.assertEqual(row["before"]["version"], 13)
+        self.assertEqual(row["after"]["version"], 14)
+        self.assertEqual(row["batches"][0]["commands"], [
+            {"cmd": "HSET", "reply": 0, "outcome": "success", "version": 14}
+        ])

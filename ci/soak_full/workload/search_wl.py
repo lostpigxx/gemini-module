@@ -176,6 +176,7 @@ def step_search_write(
     worker_id: int,
     num_workers: int,
     read_conn: redis.Redis | None = None,
+    trace=None,
 ) -> str:
     b = cfg.budget
     choice = rng.randrange(10)
@@ -192,7 +193,7 @@ def step_search_write(
         key = f"hidx:{kclass}:{idx}"
         rec = shadow.get(key)
         ver = (rec.version + 1) if rec else 1
-        _write_hash_doc(r, shadow, rng, idx, b.hash_idx_keys, ver)
+        _write_hash_doc(trace.bind(key) if trace else r, shadow, rng, idx, b.hash_idx_keys, ver)
         journal.record(f"w{worker_id}", "HSET", key, f"v={ver}")
         return "search.hset"
 
@@ -202,7 +203,7 @@ def step_search_write(
         if idx >= b.hash_idx_keys // 4:
             kclass = "vol" if idx < (b.hash_idx_keys * 3) // 4 else "evc"
             key = f"hidx:{kclass}:{idx}"
-            r.unlink(key)
+            (trace.bind(key) if trace else r).unlink(key)
             shadow.delete(key)
             journal.record(f"w{worker_id}", "UNLINK", key)
         return "search.unlink_hash"

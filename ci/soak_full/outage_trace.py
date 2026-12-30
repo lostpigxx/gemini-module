@@ -16,7 +16,7 @@ REDIS_PY = "6.1.0"
 
 def compact(info):
     fields = ("role", "master_replid", "master_replid2", "master_repl_offset", "second_repl_offset",
-              "master_link_status", "slave_repl_offset", "slave0")
+              "master_link_status", "slave_repl_offset", "connected_slaves", "slave0")
     return {k: info[k] for k in fields if k in info}
 
 
@@ -60,9 +60,9 @@ def outcome(name, reply):
         return "rejected"
     if isinstance(reply, Exception):
         return "unknown"
-    if name == "INCR" and type(reply) is not int:
+    if name in ("HSET", "INCR") and (type(reply) is not int or reply < 0):
         return "unexpected"
-    if name == "RB.ADD" and reply != 1:  # The control adds a fresh, unique ID.
+    if name == "RB.ADD" and (type(reply) is not int or reply != 1):  # The control adds a fresh, unique ID.
         return "unexpected"
     if name == "BF.ADD":
         return {0: "positive", 1: "inserted"}.get(reply, "unexpected") if type(reply) is int else "unexpected"
@@ -83,7 +83,9 @@ def model(rec):
 def describe(cmd, reply):
     name = cmd[0]
     data = {"cmd": name, "outcome": outcome(name, reply), "reply": reply}
-    if name in ("JSON.MERGE", "EVAL") or (name == "JSON.SET" and cmd[2] == "$"):
+    if name == "HSET":
+        data["version"] = int(dict(zip(cmd[2::2], cmd[3::2], strict=True))["_v"])
+    elif name in ("JSON.MERGE", "EVAL") or (name == "JSON.SET" and cmd[2] == "$"):
         data["version"] = json.loads(cmd[-1])["_v"]
     elif name == "JSON.GET" and isinstance(reply, bytes):
         doc = json.loads(reply)[0]
@@ -94,7 +96,7 @@ def describe(cmd, reply):
 
 
 class Request:
-    """Only the single-key operations used in step_json and the BF/CMS branches of step_bloom."""
+    """Single-key JSON, BF, CMS and indexed HASH operations on the paused shard."""
 
     def __init__(self, trace, cluster, worker):
         self.trace = trace
@@ -158,6 +160,10 @@ class Request:
     def eval(self, *args):
         return self.execute_command("EVAL", *args)
 
+    def hset(self, key, mapping):
+        pairs = tuple(itertools.chain.from_iterable(mapping.items()))
+        return self.execute_command("HSET", key, *pairs)
+
     def exists(self, key):
         return self.execute_command("EXISTS", key)
 
@@ -183,7 +189,7 @@ class OutageTrace:
         self.generation = {}
         self.dropped = 0
         with topo.connect_cluster() as client:
-            keys = {rec.key for module in ("json", "json_idx", "bf", "cms")
+            keys = {rec.key for module in ("json", "json_idx", "bf", "cms", "hash_idx")
                     for rec in shadow.snapshot_by_module(module)
                     if client.get_node_from_key(rec.key).port in self.ports}
         self.before = self.snapshot(keys)
@@ -245,6 +251,8 @@ class OutageTrace:
                         entry["card"] = client.execute_command("BF.CARD", key)
                         if items:
                             entry["hits"] = client.execute_command("BF.MEXISTS", key, *items)
+                    elif key.startswith("hidx:"):
+                        entry["version"] = client.hget(key, "_v")
                     elif key.startswith("cms:"):
                         entry["hot"] = client.execute_command("CMS.QUERY", key, "hot")
                     else:

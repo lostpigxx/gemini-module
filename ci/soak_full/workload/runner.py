@@ -297,6 +297,9 @@ class WorkerPool:
         args = (conn, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
         if module in ("search", "timeseries"):
             read_conn = rng.choice(primaries) if primaries else None
+            if self.outage_trace and module == "search":
+                with self.outage_trace.request(conn, wid) as request:
+                    return step_search_write(*args, read_conn=read_conn, trace=request)
             step = step_search_write if module == "search" else step_timeseries
             return step(*args, read_conn=read_conn)
         if module == "noise":
