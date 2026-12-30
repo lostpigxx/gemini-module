@@ -129,6 +129,7 @@
 - 加 `--wait` 后，JSON 一次确认至第 3 批，版本 4 → 3。Bitmap 和 HASH 各一次确认至第 2 批，3 → 2。Bloom 一次确认至第 2 批，第 3 项未命中、CMS 9 → 6。以上最后一批均先成功再收到 WAIT 返回 0。所有已确认前缀均符合读回条件。另一次 Bloom 无切主，401 批全部收到 1 且保留。不能把返回 0 的写入预先判为失败，也不能推断已落盘。
 - 单独加 `--no-promotion` 只用于排查选主影响。三库和原生 HASH 各一次均观察到失效并恢复，未切主，种子后 400 批全部保留。此对照不能替代正常选主验收。
 - `probe.json` 的 `recovery` 对照端口和复制 ID，`confirmation` 区分未请求、未确认、收到副本确认、断连及 WAIT 后断连。仅信任同一连接、同一原主复制 ID 和唯一目标副本下的确认。分别检查两个节点的 `strict_errors` 和 `wait_prefix_errors`。已知成功仍须保留，未知结果不得重试或记为通过。
+- `wait_prefix` 只推进到连续、逐条成功且确认完整的批次。收到 WAIT 返回 1 时，仍逐条验证模块和同槽计数器回复。意外拒绝（`unexpected_rejection`）直接判本轮失败。只有明确的 CLUSTERDOWN 和正常选主下指向本分片原副本、槽号匹配的 MOVED 可作为故障终止（`outage_rejection`）。它们不推进整批前缀，尾批其余成功写入仍须在两端保留。故障窗口至少要有一批完整成功，使用 `--wait` 时还须获得副本确认。
 
 ```bash
 python3 -m unittest ci.soak_full.test_outage_regression ci.soak_full.test_outage_trace \
@@ -424,6 +425,8 @@ bash ci/run_full_soak.sh smoke --profile cluster-failover --seed 20261229 --keep
 **2026-12-29 · C1 · [#216](https://github.com/lostpigxx/gemini-module/pull/216) 复审**　同一 Linux ARM64 构建下，在实际 Valkey 连接上分别注入批末 `INFO` 超时与 `CLIENT ID` 断连。修复后两次 `json:gold:0` 根写各执行一次，服务端和模型版本均从 1 更新到 2，后续批次换连接读回，摘要一致。本次只验证可选诊断路径。单库对照中的换主回退仍由 C2 跟进。
 
 **2026-12-30 · C2 · `codex/c2-failover-regression`**　从 `823c405` 验证分片恢复后的 JSON、BF、CMS、Bitmap 和原生 HASH。[Linux ARM64 结果、摘要和未验证项](#c2-分片恢复回归)。固定回归及误确认反例已验证，真实故障仍复现回退，三库 Cluster 继续阻塞。
+
+**2026-12-30 · C2 · [#220 复审修复](https://github.com/lostpigxx/gemini-module/pull/220#issuecomment-8207474696)**　Linux ARM64、Valkey 9.1.5、redis-py 6.1.0，复用上文九库构建中的单库。基于 `77d4c4d` 的临时副本在三主三从 `json --no-promotion --wait` 的第 3 批只把 JSON.SET 值改为 `[`。旧版收到解析错误、INCR 3、WAIT 1，双端 JSON 2、计数 3，却确认到 3 并退出 0。修复后相同回复只确认到 2，保留拒绝原因并退出 1。反向让 INCR 参数错误时，JSON 3、计数 2。Bloom 同批返回 BF 新增、其 INCR 报错、CMS 9、其 INCR 3。这两组也停在前缀 2 并退出 1。正常对照 401 批全部确认。实测副本明确拒绝 WAIT，发生 CLUSTERDOWN 时主节点仍可返回 WAIT 1，均不能确认已被拒绝的写。合法重定向也不能掩盖非法 WAIT 值或其他 WAIT 错误。真实换主复验仍触发 JSON、BF、CMS、Bitmap 和原生 HASH 回退，三库 Cluster 继续阻塞。未重跑九库混合、其他架构及成品验收。
 
 按发生顺序追加。每行填入日期、任务编号与模块、PR 或提交、环境与产物摘要、结果、未验证项及下一步。验收报告按架构、拓扑、协议及数据结构给出明细。后续决策以最新记录为准。
 

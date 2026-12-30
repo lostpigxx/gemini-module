@@ -42,6 +42,7 @@ All notable changes to `gemini-module` are documented in this file.
 
 - JSON mutations now check the document against the expected version and digest before modifying it. A shard recovery fails when replicas do not catch up. Optional traces now include indexed HASH writes.
 - [C2](doc/release-readiness.md#c2-分片恢复回归) checks acknowledged writes and the full set of successful replies on both nodes. It also detects repeated increments, substituted Bitmap members and elections back to the original port. Rollbacks after successful replies still block Cluster acceptance for Bitmap, Bloom and JSON.
+- The single-writer probe now fails on unexpected command rejections, including when another write in the same batch receives a replica acknowledgement. Only fully successful batches with a verified acknowledgement extend the confirmed prefix. Both nodes must still retain every successful write in a partial batch.
 
 ### Cluster outage diagnostics
 

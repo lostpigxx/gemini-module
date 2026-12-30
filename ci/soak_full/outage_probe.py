@@ -113,15 +113,14 @@ def readback(node, keys, rows):
         return data
 
 
-def reply_errors(key, replies):
+def reply_errors(key, seq, reply, counter):
     """The first error ends this single-writer stream, so each returned increment has a fixed rank."""
-    for seq, reply, counter in replies:
-        if type(counter) is int and counter != seq:
-            yield f"INCR {control(key)} batch {seq}: got {counter}, expected {seq}"
-        if key.startswith("cms:") and outcome("CMS.INCRBY", reply) == "success" and reply != [3 * seq]:
-            yield f"CMS.INCRBY batch {seq}: got {reply}, expected {[3 * seq]}"
-        if key.startswith("hidx:") and type(reply) is int and reply != int(seq == 1):
-            yield f"HSET batch {seq}: unexpected number of new fields {reply}"
+    if type(counter) is int and counter != seq:
+        yield f"INCR {control(key)} batch {seq}: got {counter}, expected {seq}"
+    if key.startswith("cms:") and outcome("CMS.INCRBY", reply) == "success" and reply != [3 * seq]:
+        yield f"CMS.INCRBY batch {seq}: got {reply}, expected {[3 * seq]}"
+    if key.startswith("hidx:") and type(reply) is int and reply != int(seq == 1):
+        yield f"HSET batch {seq}: unexpected number of new fields {reply}"
 
 
 def check(keys, rows, data, *, through=None):
@@ -139,7 +138,8 @@ def check(keys, rows, data, *, through=None):
     for i, key in enumerate(keys):
         replies = [(r["seq"], r["replies"][2 * i], r["replies"][2 * i + 1])
                    for r in rows if through is None or r["seq"] <= through]
-        errors.extend(reply_errors(key, replies))
+        for reply in replies:
+            errors.extend(reply_errors(key, *reply))
         native = max(seq for seq, _, n in replies if type(n) is int)
         uncertain = any(outcome("INCR", n) == "unknown" for _, _, n in replies)
         compare(control(key), data[control(key)], native, uncertain)
@@ -167,26 +167,58 @@ def check(keys, rows, data, *, through=None):
     return errors
 
 
-def confirmation(row, seed, replica_port):
+def expected_outage_error(command, reply, replica_port):
+    """Only this shard can take over. This probe never migrates a slot or follows a redirect."""
+    if type(reply) is redis.exceptions.ClusterDownError:
+        return True
+    return (isinstance(reply, redis.exceptions.MovedError)
+            and reply.slot_id == key_slot(command[1].encode())
+            and reply.node_addr == ("127.0.0.1", replica_port))
+
+
+def write_error(row, redirect_port):
+    """WAIT may acknowledge an INCR even when the preceding module command failed, or vice versa."""
+    writes = row["commands"][1:1 + len(row["replies"])]
+    for cmd, reply, status in zip(writes, row["replies"], row["outcomes"], strict=True):
+        if status == "rejected" and not expected_outage_error(cmd, reply, redirect_port):
+            return "unexpected_rejection"
+    if not writes or not set(row["outcomes"]) <= {"success", "inserted", "positive", "rejected"}:
+        return "unexpected_reply"
+    for i in range(0, len(writes), 2):
+        if any(reply_errors(writes[i][1], row["seq"], row["replies"][i], row["replies"][i + 1])):
+            return "unexpected_reply"
+    return "outage_rejection" if "rejected" in row["outcomes"] else None
+
+
+def confirmation(row, seed, replica_port, *, no_promotion=False):
     """Label transport failures separately from WAIT=0, including a disconnect after WAIT."""
     if "unknown" in row:
         return "incomplete_after_wait" if "wait" in row else "incomplete"
     if row["client"] != seed["client"]:
         return "different_connection"
-    if not set(row["outcomes"]) & {"success", "inserted", "positive"}:
-        return "no_success"
+    problem = write_error(row, None if no_promotion else replica_port)
+    if problem and problem != "outage_rejection":
+        return problem
     if "wait" not in row:
-        return "not_requested"
-    if type(row["wait"]) is not int or row["wait"] not in (0, 1):
-        return "unexpected_wait"
-    if row["wait"] == 0:
-        return "wait_zero"
+        return problem or "not_requested"
+    wait = row["wait"]
     info = row.get("replication")
+    # A demoted primary rejects WAIT. An earlier MOVED must not hide an unrelated WAIT error.
+    if type(wait) is not int or wait not in (0, 1):
+        if (problem and not no_promotion and isinstance(info, dict) and info.get("role") == "slave"
+                and type(wait) is redis.ResponseError
+                and str(wait).startswith("WAIT cannot be used with replica instances.")):
+            return "outage_rejection"
+        return "unexpected_wait"
+    if wait == 0:
+        return problem or "wait_zero"
+    if all(status == "rejected" for status in row["outcomes"]):
+        return "outage_rejection"
     if (not isinstance(info, dict) or info.get("role") != "master"
             or not info.get("master_replid") or info["master_replid"] != seed["replication"]["master_replid"]
             or info.get("connected_slaves") != 1 or info.get("slave0", {}).get("port") != replica_port):
         return "unverified_wait"
-    return "replica_ack"
+    return problem or "replica_ack"
 
 
 def verify_recovery(keys, result):
@@ -204,9 +236,10 @@ def verify_recovery(keys, result):
     errors = []
     prefix = 0
     for row in rows:
-        status = row["confirmation"] = confirmation(row, rows[0], peer["port"])
-        if status in ("different_connection", "unexpected_wait", "unverified_wait"):
-            errors.append(f"batch {row['seq']}: {status}")
+        status = row["confirmation"] = confirmation(row, rows[0], peer["port"], no_promotion=result["no_promotion"])
+        if status in ("different_connection", "unexpected_wait", "unverified_wait",
+                      "unexpected_rejection", "unexpected_reply"):
+            errors.append(f"batch {row['seq']}: {status} {row['replies']} WAIT={row.get('wait')!r}")
         if row["seq"] == prefix + 1 and status == "replica_ack":
             prefix = row["seq"]
     result["wait_prefix"] = prefix
@@ -221,9 +254,7 @@ def verify_recovery(keys, result):
         errors.append("unexpected primary or replication history in control")
     if not prefix or (result["wait"] and prefix < 2):
         errors.append("no verified replica acknowledgement in required window")
-    if any("unexpected" in r["outcomes"] for r in rows):
-        errors.append("unexpected command reply")
-    complete = [r for r in rows[1:] if not set(r["outcomes"]) & {"unknown", "rejected"}]
+    complete = any(r["confirmation"] in ("replica_ack", "not_requested", "wait_zero") for r in rows[1:])
     if not complete or any("unknown" in row for row in rows):
         errors.append("inconclusive write window")
     if errors:
