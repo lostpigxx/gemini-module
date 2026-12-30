@@ -118,14 +118,21 @@ class ClusterManager {
   bool FastLocalOwnsSlots(const std::vector<std::pair<uint16_t, uint16_t>>& assigned_slots) const;
   bool VerifyLocalOwnsSlotsWithRefresh(const std::vector<std::pair<uint16_t, uint16_t>>& assigned_slots);
 
-  // Legacy CLUSTER SETSLOT <slot> IMPORTING tracking (excludes ASM importing slots)
+  // Legacy CLUSTER SETSLOT <slot> IMPORTING / MIGRATING tracking (excludes ASM importing slots)
   bool HasLocalLegacyImportingSlots() const {
     return has_local_legacy_importing_slots_.load(std::memory_order_acquire);
   }
+  bool HasLocalLegacyMigratingSlots() const {
+    return has_local_legacy_migrating_slots_.load(std::memory_order_acquire);
+  }
+  bool HasAnyLocalLegacyMigrationSlots() const {
+    return HasLocalLegacyImportingSlots() || HasLocalLegacyMigratingSlots();
+  }
   bool FastLocalHasLegacyImportingSlot(uint16_t slot) const;
   void MergeLocalLegacyImportingSlots(std::bitset<16384>& mask) const;
-  // Returns true if any previously tracked legacy importing slot cleared.
-  bool RefreshLocalLegacyImportingSlots(ValkeyModuleCtx* ctx);
+  void MergeLocalLegacyMigrationSlots(std::bitset<16384>& mask, std::vector<uint16_t>& out_slots) const;
+  // Returns true if any previously tracked legacy importing/migrating slot cleared.
+  bool RefreshLocalLegacyImportingSlots(ValkeyModuleCtx* ctx, bool refresh_topology_on_clear = true);
   void RefreshLocalLegacyImportingSlotsWithLock();
 
   // Test fault-injection toggles (controlled via FT._DEBUG CLUSTER)
@@ -210,6 +217,8 @@ class ClusterManager {
   std::array<std::atomic<uint64_t>, 256> local_owned_slots_bits_{};
   std::atomic<bool> has_local_legacy_importing_slots_{false};
   std::array<std::atomic<uint64_t>, 256> local_legacy_importing_slots_bits_{};
+  std::atomic<bool> has_local_legacy_migrating_slots_{false};
+  std::array<std::atomic<uint64_t>, 256> local_legacy_migrating_slots_bits_{};
 
   std::mutex detached_ctx_mu_;
   ValkeyModuleCtx* detached_ctx_ = nullptr;

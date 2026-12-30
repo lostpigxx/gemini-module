@@ -697,8 +697,8 @@ TEST(ClusterAggReduceTest, MergeHasValFalseWithNegativeNumbers) {
   std::vector<PartialGroup> shard_a, shard_b;
   std::string err;
   ASSERT_TRUE(BuildPartialGroups({{{"g", "k1"}}}, {"g"}, reducers, 100, shard_a, err)) << err;
-  ASSERT_TRUE(BuildPartialGroups({{{"g", "k1"}, {"v", "-10"}}, {{"g", "k1"}, {"v", "-20"}}},
-                                 {"g"}, reducers, 100, shard_b, err))
+  ASSERT_TRUE(BuildPartialGroups({{{"g", "k1"}, {"v", "-10"}}, {{"g", "k1"}, {"v", "-20"}}}, {"g"}, reducers, 100,
+                                 shard_b, err))
       << err;
   std::vector<AggRow> merged;
   ASSERT_TRUE(MergeAndFinalizeGroups({shard_a, shard_b}, reducers, 100, merged, err)) << err;

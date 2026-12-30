@@ -1998,10 +1998,64 @@ def test_search_cluster_phase70(
         assert short_timed_out, "Expected FT.PROFILE AGGREGATE TIMEOUT 5 to fail while remote shard is paused"
         assert t_short_ms < 70.0, f"Short TIMEOUT 5 took too long ({t_short_ms:.1f}ms)"
 
-        # 7h. Legacy MIGRATE window (after MIGRATE, before SETSLOT NODE) must not drop counts on AGGREGATE / PROFILE
+        # 7g-2. ON_TIMEOUT RETURN must execute full post-Reduce FILTER/APPLY rather than returning raw pre-stage rows
+        try:
+            assert nodes[0].execute_command("FT.CONFIG", "SET", "ON_TIMEOUT", "RETURN") == "OK"
+            for check_kind in ("agg_filter", "prof_filter", "agg_apply"):
+                unpause_ev.clear()
+                os.kill(paused_pid, signal.SIGSTOP)
+                rt = threading.Thread(target=resume_paused_shard, daemon=True)
+                rt.start()
+                try:
+                    if check_kind == "agg_filter":
+                        r_part = rows_to_dicts(nodes_raw[0].execute_command(
+                            "FT.AGGREGATE", "p106_blank", "*",
+                            "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt",
+                            "FILTER", "@cnt > 100", "TIMEOUT", "20",
+                        ))
+                        assert r_part == [], f"ON_TIMEOUT RETURN leaked unfiltered row: {r_part}"
+                    elif check_kind == "prof_filter":
+                        p_part = nodes_raw[0].execute_command(
+                            "FT.PROFILE", "p106_blank", "AGGREGATE", "QUERY", "*",
+                            "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt",
+                            "FILTER", "@cnt > 100", "TIMEOUT", "20",
+                        )
+                        assert p_part[0] == [], f"ON_TIMEOUT RETURN PROFILE leaked unfiltered row: {p_part[0]}"
+                    else:
+                        a_part = rows_to_dicts(nodes_raw[0].execute_command(
+                            "FT.AGGREGATE", "p106_blank", "*",
+                            "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt",
+                            "APPLY", "@cnt + 10", "AS", "sum", "TIMEOUT", "20",
+                        ))
+                        assert len(a_part) == 1 and "sum" in a_part[0], f"Missing APPLY alias under ON_TIMEOUT RETURN: {a_part}"
+                        assert int(a_part[0]["sum"]) == int(a_part[0]["cnt"]) + 10, a_part
+                finally:
+                    rt.join(timeout=2.0)
+                    if not unpause_ev.is_set():
+                        os.kill(paused_pid, signal.SIGCONT)
+        finally:
+            nodes[0].execute_command("FT.CONFIG", "SET", "ON_TIMEOUT", "FAIL")
+
+        # 7g-3. FORCE_SLOT_MOVED retry budget exhaustion must preserve 'timed out during slot migration'
+        try:
+            assert nodes[0].execute_command("FT._DEBUG", "CLUSTER", "FORCE_SLOT_MOVED", "1") == "OK"
+            for mig_cmd in (
+                ["FT.AGGREGATE", "p106_blank", "*", "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt", "TIMEOUT", "50"],
+                ["FT.PROFILE", "p106_blank", "AGGREGATE", "QUERY", "*", "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt", "TIMEOUT", "50"],
+            ):
+                try:
+                    nodes_raw[0].execute_command(*mig_cmd)
+                    raise AssertionError(f"Expected slot migration timeout for {mig_cmd}")
+                except ResponseError as exc:
+                    assert "timed out during slot migration" in str(exc).lower(), f"Lost migration error reason: {exc}"
+        finally:
+            nodes[0].execute_command("FT._DEBUG", "CLUSTER", "FORCE_SLOT_MOVED", "0")
+
+        # 7h. Legacy MIGRATE windows (both restored-before-delete AND deleted-before-SETSLOT-NODE)
+        #     must neither double-count nor drop counts on FT.AGGREGATE, FT.PROFILE, and range streaming GROUPBY
         mig_create = [
             "FT.CREATE", "p106_migwin", "ON", "HASH", "PREFIX", "1", "p106m:",
-            "SCHEMA", "tag", "TAG",
+            "SCHEMA", "tag", "TAG", "SORTABLE", "price", "NUMERIC", "SORTABLE",
         ]
         assert nodes[0].execute_command(*mig_create) == "OK"
         # Pick 3 keys landing on node 0, node 1, node 2 respectively
@@ -2016,7 +2070,7 @@ def test_search_cluster_phase70(
                 break
         assert len(node_keys) == 3
         for owner_idx, (mk, _) in node_keys.items():
-            nodes[owner_idx].hset(mk, mapping={"tag": "live"})
+            nodes[owner_idx].hset(mk, mapping={"tag": "live", "price": "10"})
 
         def check_migwin_count(stage_label: str) -> None:
             for qidx in (0, 1, 2):
@@ -2030,6 +2084,15 @@ def test_search_cluster_phase70(
                 )
                 prof_d = rows_to_dicts([len(prof_r[0])] + prof_r[0])
                 assert prof_d == [{"cnt": "3"}], f"{stage_label} node{qidx} FT.PROFILE got {prof_d}"
+                rng_r = rows_to_dicts(nodes_raw[qidx].execute_command(
+                    "FT.AGGREGATE", "p106_migwin", "@price:[0 100]",
+                    "GROUPBY", "1", "@tag",
+                    "REDUCE", "COUNT", "0", "AS", "cnt",
+                    "REDUCE", "SUM", "1", "@price", "AS", "s",
+                ))
+                assert rng_r == [{"tag": "live", "cnt": "3", "s": "30"}], (
+                    f"{stage_label} node{qidx} range streaming got {rng_r}"
+                )
 
         check_migwin_count("before_migrate")
         mig_key, mig_slot = node_keys[0]
@@ -2037,10 +2100,13 @@ def test_search_cluster_phase70(
         dst_nid = nodes[1].execute_command("CLUSTER", "MYID")
         nodes[1].execute_command("CLUSTER", "SETSLOT", mig_slot, "IMPORTING", src_nid)
         nodes[0].execute_command("CLUSTER", "SETSLOT", mig_slot, "MIGRATING", dst_nid)
-        migrate_keys(nodes[0], ports[1], [mig_key])
-        # Hold right inside the post-MIGRATE / pre-SETSLOT-NODE window
-        check_migwin_count("after_migrate_before_setslot_node")
-        # Also verify mid-cutover (SETSLOT NODE applied to destination first, before source/coordinator)
+        # Window 1: Destination has RESTOREd mig_key while source still holds it (MIGRATE COPY simulates pre-DEL)
+        nodes[0].execute_command("MIGRATE", "127.0.0.1", ports[1], "", 0, 5000, "COPY", "REPLACE", "KEYS", mig_key)
+        check_migwin_count("after_restore_before_source_del")
+        # Window 2: Source has deleted mig_key, destination holds it, SETSLOT NODE not yet applied
+        nodes[0].delete(mig_key)
+        check_migwin_count("after_source_del_before_setslot_node")
+        # Window 3: Mid-cutover & post-SETSLOT NODE
         nodes[1].execute_command("CLUSTER", "SETSLOT", mig_slot, "NODE", dst_nid)
         for n in (nodes[0], nodes[2]):
             n.execute_command("CLUSTER", "SETSLOT", mig_slot, "NODE", dst_nid)

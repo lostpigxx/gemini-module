@@ -2273,7 +2273,9 @@ struct ClusterAggContext {
     RpcAggMapResponse resp;
   };
   bool saw_slot_moved = false;
+  bool had_partial_timeout = false;
   int slot_moved_retries = 0;
+  int mig_raw_retries = 0;
   std::vector<ShardAggResult> shard_results;
 
   // Final post-Reduce rows
@@ -3568,17 +3570,42 @@ int ExecuteClusterProfileSearch(ValkeyModuleCtx* ctx, ClusterProfileSearchPlan p
 
 namespace {
 
-void ReduceClusterAggShardResponses(const ClusterAggPlanBase& plan,
-                                    std::vector<RpcAggMapResponse>& responses, int64_t start_ms,
-                                    std::vector<AggRow>& rows, std::string& reduce_err) {
+constexpr int kMaxMigRawRetries = 4;
+
+void DedupeMigratingRowsToPartialGroups(const ClusterAggPlanBase& plan, std::vector<RpcAggMapResponse>& responses,
+                                        std::vector<std::vector<PartialGroup>>& all_groups, std::string& reduce_err) {
+  std::unordered_set<std::string> seen_ids;
+  std::vector<AggRow> mig_rows;
+  for (auto& resp : responses) {
+    for (auto& rr : resp.migrating_raw_rows) {
+      if (!rr.doc_id.empty() && !seen_ids.insert(rr.doc_id).second) continue;
+      AggRow row;
+      for (auto& [k, v] : rr.fields) row[k] = std::move(v);
+      mig_rows.push_back(std::move(row));
+    }
+  }
+  if (mig_rows.empty()) return;
+  std::vector<PartialGroup> mig_groups;
+  if (BuildPartialGroups(mig_rows, plan.map_req.groupby_stage.groupby_fields, plan.map_req.groupby_stage.reducers,
+                         static_cast<size_t>(plan.map_req.max_groups), mig_groups, reduce_err)) {
+    all_groups.push_back(std::move(mig_groups));
+  }
+}
+
+void ReduceClusterAggShardResponses(const ClusterAggPlanBase& plan, std::vector<RpcAggMapResponse>& responses,
+                                    int64_t start_ms, bool allow_partial_finish, std::vector<AggRow>& rows,
+                                    std::string& reduce_err) {
   rows.clear();
   reduce_err.clear();
   if (plan.map_req.mode == 1) {
     std::vector<std::vector<PartialGroup>> all_groups;
-    all_groups.reserve(responses.size());
+    all_groups.reserve(responses.size() + 1);
     for (auto& resp : responses) all_groups.push_back(std::move(resp.partial_groups));
-    MergeAndFinalizeGroups(all_groups, plan.map_req.groupby_stage.reducers,
-                           static_cast<size_t>(plan.map_req.max_groups), rows, reduce_err);
+    DedupeMigratingRowsToPartialGroups(plan, responses, all_groups, reduce_err);
+    if (reduce_err.empty()) {
+      MergeAndFinalizeGroups(all_groups, plan.map_req.groupby_stage.reducers,
+                             static_cast<size_t>(plan.map_req.max_groups), rows, reduce_err);
+    }
   } else {
     struct RawItem {
       std::string doc_id;
@@ -3608,11 +3635,21 @@ void ReduceClusterAggShardResponses(const ClusterAggPlanBase& plan,
     for (auto& it : items) rows.push_back(std::move(it.row));
   }
 
+  // When ON_TIMEOUT RETURN already degraded on timed-out shards, finish post-Reduce pipeline
+  // stages with a bounded grace budget instead of aborting before FILTER/APPLY and returning
+  // unfiltered intermediate rows. If pipeline execution itself still fails, propagate the error.
+  int64_t deadline_ms = 0;
+  if (allow_partial_finish) {
+    int64_t finish_budget_ms = std::max<int64_t>(plan.timeout_ms > 0 ? plan.timeout_ms : 1000, 1000);
+    deadline_ms = SaturatingAddMs(ClusterNowMs(), finish_budget_ms);
+  } else if (plan.timeout_ms > 0) {
+    deadline_ms = SaturatingAddMs(start_ms, plan.timeout_ms);
+  }
+
   if (reduce_err.empty() && !plan.reduce_stages.empty()) {
-    int64_t deadline_ms = (plan.timeout_ms > 0) ? SaturatingAddMs(start_ms, plan.timeout_ms) : 0;
     ExecuteAggPipelineStages(rows, plan.reduce_stages, deadline_ms, reduce_err);
   }
-  if (reduce_err.empty() && plan.timeout_ms > 0 && ClusterNowMs() >= SaturatingAddMs(start_ms, plan.timeout_ms)) {
+  if (reduce_err.empty() && !allow_partial_finish && deadline_ms > 0 && ClusterNowMs() >= deadline_ms) {
     reduce_err = "ERR query timeout";
   }
 }
@@ -3668,14 +3705,50 @@ enum class AggRoundDecision : uint8_t {
   kWait = 0,
   kUnblock = 1,
   kRetryMoved = 2,
-  kReduce = 3,
+  kRetryRawSlots = 3,
+  kReduce = 4,
 };
+
+template <class Ctx>
+bool CollectUncoveredMigratingSlotsLocked(const Ctx& c, std::vector<uint16_t>& missing_out) {
+  if (c.plan.map_req.mode != 1) return false;
+  std::unordered_set<uint16_t> mig_slots;
+  std::unordered_map<uint32_t, std::unordered_set<uint16_t>> covered_by_shard;
+  for (const auto& sr : c.shard_results) {
+    auto& cov = covered_by_shard[sr.shard_idx];
+    for (uint16_t s : sr.resp.raw_slots) cov.insert(s);
+    for (const auto& rr : sr.resp.migrating_raw_rows) {
+      if (!rr.doc_id.empty()) mig_slots.insert(ComputeClusterHashSlot(rr.doc_id));
+    }
+  }
+  if (mig_slots.empty()) return false;
+  for (uint16_t s : mig_slots) {
+    for (const auto& ep : c.shards) {
+      if (!SlotInRanges(s, ep.assigned_slots)) continue;
+      auto it = covered_by_shard.find(ep.shard_idx);
+      if (it != covered_by_shard.end() && it->second.find(s) == it->second.end()) {
+        missing_out.push_back(s);
+      }
+      break;
+    }
+  }
+  return !missing_out.empty();
+}
+
+template <class Ctx>
+void AppendForceRawSlotsLocked(Ctx& c, const std::vector<uint16_t>& slots) {
+  std::unordered_set<uint16_t> existing(c.plan.map_req.force_raw_slots.begin(), c.plan.map_req.force_raw_slots.end());
+  for (uint16_t s : slots) {
+    if (existing.insert(s).second) c.plan.map_req.force_raw_slots.push_back(s);
+  }
+}
 
 template <class Ctx>
 void RecordAggShardErrorLocked(Ctx& c, const std::string& nid, const char* prefix, bool ok, bool is_transient,
                                const std::string& transport_err, const std::string& app_err) {
   bool allow_partial = c.on_timeout_return && (ok ? IsTransientAppError(app_err) : is_transient);
   if (allow_partial) {
+    c.had_partial_timeout = true;
     ClusterManager::Instance().RecordPartialResult();
     return;
   }
@@ -3683,6 +3756,25 @@ void RecordAggShardErrorLocked(Ctx& c, const std::string& nid, const char* prefi
     const std::string& reason = !ok ? transport_err : app_err;
     c.error_msg = std::string(prefix) + " (" + (nid.size() > 8 ? nid.substr(0, 8) : nid) + "): " + reason;
   }
+}
+
+template <class Ctx>
+AggRoundDecision DecideSlotMovedLocked(Ctx& c, const char* timeout_msg, int& retry_attempt,
+                                       ValkeyModuleBlockedClient*& to_unblock) {
+  if (c.slot_moved_retries < kMaxSlotMovedRetries && (ClusterNowMs() - c.start_ms) < RpcBudget(c.plan.timeout_ms)) {
+    retry_attempt = ++c.slot_moved_retries;
+    return AggRoundDecision::kRetryMoved;
+  }
+  if (!c.on_timeout_return) {
+    c.error_msg = timeout_msg;
+    c.finished = true;
+    to_unblock = c.bc;
+    c.bc = nullptr;
+    return AggRoundDecision::kUnblock;
+  }
+  c.had_partial_timeout = true;
+  ClusterManager::Instance().RecordPartialResult();
+  return AggRoundDecision::kReduce;
 }
 
 template <class Ctx>
@@ -3696,38 +3788,63 @@ AggRoundDecision AdvanceAggPendingLocked(Ctx& c, const char* timeout_msg, int& r
     c.bc = nullptr;
     return AggRoundDecision::kUnblock;
   }
-  if (!c.saw_slot_moved) return AggRoundDecision::kReduce;
-  if (c.slot_moved_retries < kMaxSlotMovedRetries &&
-      (ClusterNowMs() - c.start_ms) < RpcBudget(c.plan.timeout_ms)) {
-    retry_attempt = ++c.slot_moved_retries;
-    return AggRoundDecision::kRetryMoved;
+  if (c.saw_slot_moved) return DecideSlotMovedLocked(c, timeout_msg, retry_attempt, to_unblock);
+
+  std::vector<uint16_t> uncovered;
+  if (CollectUncoveredMigratingSlotsLocked(c, uncovered)) {
+    if (c.mig_raw_retries < kMaxMigRawRetries && (ClusterNowMs() - c.start_ms) < RpcBudget(c.plan.timeout_ms)) {
+      ++c.mig_raw_retries;
+      AppendForceRawSlotsLocked(c, uncovered);
+      c.shard_results.clear();
+      return AggRoundDecision::kRetryRawSlots;
+    }
+    if (!c.on_timeout_return) {
+      c.error_msg = timeout_msg;
+      c.finished = true;
+      to_unblock = c.bc;
+      c.bc = nullptr;
+      return AggRoundDecision::kUnblock;
+    }
+    c.had_partial_timeout = true;
+    ClusterManager::Instance().RecordPartialResult();
   }
-  if (!c.on_timeout_return) {
-    c.error_msg = timeout_msg;
-    c.finished = true;
-    to_unblock = c.bc;
-    c.bc = nullptr;
-    return AggRoundDecision::kUnblock;
-  }
-  ClusterManager::Instance().RecordPartialResult();
   return AggRoundDecision::kReduce;
 }
 
 template <class Ctx, class Registry, class ResetFn, class DispatchFn>
 void ScheduleAggSlotCutoverRetry(const std::shared_ptr<Ctx>& c, Registry& registry, int retry_attempt,
-                                 ResetFn reset_state, DispatchFn dispatch_fn) {
-  GetSearchExecutor().Submit([c, &registry, retry_attempt, reset_state = std::move(reset_state),
+                                 const char* migration_timeout_msg, ResetFn reset_state, DispatchFn dispatch_fn) {
+  GetSearchExecutor().Submit([c, &registry, retry_attempt, migration_timeout_msg, reset_state = std::move(reset_state),
                               dispatch_fn = std::move(dispatch_fn)]() {
-    if (retry_attempt >= 2) std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    const int64_t budget = RpcBudget(c->plan.timeout_ms);
+    int64_t rem = budget - std::max<int64_t>(0, ClusterNowMs() - c->start_ms);
+    if (retry_attempt >= 2 && rem > 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(std::min<int64_t>(15, rem)));
+    }
+    rem = budget - std::max<int64_t>(0, ClusterNowMs() - c->start_ms);
     std::vector<SearchShardEndpoint> new_shards;
     std::string rerr;
-    bool collected = RefreshShardsForSlotCutover(c->on_timeout_return, new_shards, rerr);
+    bool collected = false;
+    if (rem > 0) {
+      collected = RefreshShardsForSlotCutover(c->on_timeout_return, new_shards, rerr);
+      rem = budget - std::max<int64_t>(0, ClusterNowMs() - c->start_ms);
+    }
     ValkeyModuleBlockedClient* fail_bc = nullptr;
     bool dispatch = false;
     {
       std::lock_guard<std::mutex> lk(c->mu);
       if (c->finished || c->cancelled) return;
-      if (!collected) {
+      if (rem <= 0) {
+        if (!c->on_timeout_return) {
+          c->error_msg = migration_timeout_msg;
+        } else {
+          c->had_partial_timeout = true;
+          ClusterManager::Instance().RecordPartialResult();
+        }
+        c->finished = true;
+        fail_bc = c->bc;
+        c->bc = nullptr;
+      } else if (!collected) {
         c->error_msg = std::move(rerr);
         c->finished = true;
         fail_bc = c->bc;
@@ -3750,7 +3867,7 @@ void ScheduleAggSlotCutoverRetry(const std::shared_ptr<Ctx>& c, Registry& regist
 
 template <class Ctx, class Registry, class OnDoneFn>
 void DispatchAggMapToShards(const std::shared_ptr<Ctx>& c, Registry& registry, const char* default_err,
-                            const char* malformed_err, OnDoneFn on_done) {
+                            const char* malformed_err, const char* migration_timeout_msg, OnDoneFn on_done) {
   auto& mgr = ClusterManager::Instance();
   std::vector<SearchShardEndpoint> shards_copy;
   RpcAggMapRequest base_req;
@@ -3762,8 +3879,10 @@ void DispatchAggMapToShards(const std::shared_ptr<Ctx>& c, Registry& registry, c
     int64_t query_rem = 0;
     if (!ComputeRemainingAggTimeoutMs(c->start_ms, c->plan.timeout_ms, rem_timeout, query_rem)) {
       if (!c->on_timeout_return) {
-        c->error_msg = "ERR query timeout";
+        c->error_msg =
+            (c->slot_moved_retries > 0 || c->mig_raw_retries > 0) ? migration_timeout_msg : "ERR query timeout";
       } else {
+        c->had_partial_timeout = true;
         mgr.RecordPartialResult();
       }
       c->finished = true;
@@ -3813,9 +3932,9 @@ void DispatchAggMapToShards(const std::shared_ptr<Ctx>& c, Registry& registry, c
 
 void DispatchAggMap(const std::shared_ptr<ClusterAggContext>& c);
 
-void OnAggShardDone(const std::shared_ptr<ClusterAggContext>& c, uint32_t sidx,
-                    const std::string& nid, int64_t /*shard_start_us*/, bool ok, bool is_transient,
-                    const std::string& e, RpcAggMapResponse&& resp) {
+void OnAggShardDone(const std::shared_ptr<ClusterAggContext>& c, uint32_t sidx, const std::string& nid,
+                    int64_t /*shard_start_us*/, bool ok, bool is_transient, const std::string& e,
+                    RpcAggMapResponse&& resp) {
   AggRoundDecision decision = AggRoundDecision::kWait;
   int retry_attempt = 0;
   ValkeyModuleBlockedClient* to_unblock = nullptr;
@@ -3829,15 +3948,21 @@ void OnAggShardDone(const std::shared_ptr<ClusterAggContext>& c, uint32_t sidx,
     } else {
       c->shard_results.push_back({sidx, std::move(resp)});
     }
-    decision = AdvanceAggPendingLocked(*c, "ERR cluster aggregate timed out during slot migration", retry_attempt,
-                                       to_unblock);
+    decision =
+        AdvanceAggPendingLocked(*c, "ERR cluster aggregate timed out during slot migration", retry_attempt, to_unblock);
   }
   if (decision == AggRoundDecision::kUnblock) {
     g_active_aggs.Unblock(c, to_unblock);
     return;
   }
   if (decision == AggRoundDecision::kRetryMoved) {
-    ScheduleAggSlotCutoverRetry(c, g_active_aggs, retry_attempt, [](ClusterAggContext&) {}, DispatchAggMap);
+    ScheduleAggSlotCutoverRetry(
+        c, g_active_aggs, retry_attempt, "ERR cluster aggregate timed out during slot migration",
+        [](ClusterAggContext&) {}, DispatchAggMap);
+    return;
+  }
+  if (decision == AggRoundDecision::kRetryRawSlots) {
+    GetSearchExecutor().Submit([c]() { DispatchAggMap(c); });
     return;
   }
   if (decision != AggRoundDecision::kReduce) return;
@@ -3847,12 +3972,14 @@ void OnAggShardDone(const std::shared_ptr<ClusterAggContext>& c, uint32_t sidx,
     std::vector<ClusterAggContext::ShardAggResult> shard_results;
     ClusterAggPlan plan_copy;
     int64_t start_ms = 0;
+    bool allow_partial_finish = false;
     {
       std::lock_guard<std::mutex> lk(c->mu);
       if (c->finished || c->cancelled) return;
       shard_results = std::move(c->shard_results);
       plan_copy = c->plan;
       start_ms = c->start_ms;
+      allow_partial_finish = c->on_timeout_return && c->had_partial_timeout;
     }
 
     std::sort(shard_results.begin(), shard_results.end(),
@@ -3863,11 +3990,7 @@ void OnAggShardDone(const std::shared_ptr<ClusterAggContext>& c, uint32_t sidx,
 
     std::vector<AggRow> rows;
     std::string reduce_err;
-    ReduceClusterAggShardResponses(plan_copy, responses, start_ms, rows, reduce_err);
-    if (reduce_err == "ERR query timeout" && c->on_timeout_return) {
-      ClusterManager::Instance().RecordPartialResult();
-      reduce_err.clear();
-    }
+    ReduceClusterAggShardResponses(plan_copy, responses, start_ms, allow_partial_finish, rows, reduce_err);
 
     ValkeyModuleBlockedClient* unblock_bc = nullptr;
     {
@@ -3887,7 +4010,8 @@ void OnAggShardDone(const std::shared_ptr<ClusterAggContext>& c, uint32_t sidx,
 }
 
 void DispatchAggMap(const std::shared_ptr<ClusterAggContext>& c) {
-  DispatchAggMapToShards(c, g_active_aggs, "remote aggregate error", "malformed aggregate response", OnAggShardDone);
+  DispatchAggMapToShards(c, g_active_aggs, "remote aggregate error", "malformed aggregate response",
+                         "ERR cluster aggregate timed out during slot migration", OnAggShardDone);
 }
 
 }  // namespace
@@ -3954,7 +4078,9 @@ struct ClusterProfileAggContext {
     RpcAggMapResponse resp;
   };
   bool saw_slot_moved = false;
+  bool had_partial_timeout = false;
   int slot_moved_retries = 0;
+  int mig_raw_retries = 0;
   std::vector<ShardAggRow> shard_results;
 
   struct ShardTiming {
@@ -4039,12 +4165,14 @@ void OffloadProfileAggReduce(const std::shared_ptr<ClusterProfileAggContext>& c)
     std::vector<ClusterProfileAggContext::ShardAggRow> shard_results;
     ClusterProfileAggPlan plan_copy;
     int64_t start_ms = 0;
+    bool allow_partial_finish = false;
     {
       std::lock_guard<std::mutex> lk(c->mu);
       if (c->finished || c->cancelled) return;
       shard_results = std::move(c->shard_results);
       plan_copy = c->plan;
       start_ms = c->start_ms;
+      allow_partial_finish = c->on_timeout_return && c->had_partial_timeout;
     }
 
     int64_t r_start = MonotonicUs();
@@ -4056,11 +4184,7 @@ void OffloadProfileAggReduce(const std::shared_ptr<ClusterProfileAggContext>& c)
 
     std::vector<AggRow> rows;
     std::string reduce_err;
-    ReduceClusterAggShardResponses(plan_copy, responses, start_ms, rows, reduce_err);
-    if (reduce_err == "ERR query timeout" && c->on_timeout_return) {
-      ClusterManager::Instance().RecordPartialResult();
-      reduce_err.clear();
-    }
+    ReduceClusterAggShardResponses(plan_copy, responses, start_ms, allow_partial_finish, rows, reduce_err);
     double reduce_us = static_cast<double>(std::max<int64_t>(0, MonotonicUs() - r_start));
 
     ValkeyModuleBlockedClient* unblock_bc = nullptr;
@@ -4081,9 +4205,9 @@ void OffloadProfileAggReduce(const std::shared_ptr<ClusterProfileAggContext>& c)
   });
 }
 
-void OnProfileAggShardDone(const std::shared_ptr<ClusterProfileAggContext>& c, uint32_t sidx,
-                           const std::string& nid, int64_t shard_start_us, bool ok, bool is_transient,
-                           const std::string& e, RpcAggMapResponse&& resp) {
+void OnProfileAggShardDone(const std::shared_ptr<ClusterProfileAggContext>& c, uint32_t sidx, const std::string& nid,
+                           int64_t shard_start_us, bool ok, bool is_transient, const std::string& e,
+                           RpcAggMapResponse&& resp) {
   int64_t now_us = MonotonicUs();
   double shard_us = static_cast<double>(std::max<int64_t>(0, now_us - shard_start_us));
   AggRoundDecision decision = AggRoundDecision::kWait;
@@ -4105,6 +4229,7 @@ void OnProfileAggShardDone(const std::shared_ptr<ClusterProfileAggContext>& c, u
     }
     decision = AdvanceAggPendingLocked(*c, "ERR cluster profile aggregate timed out during slot migration",
                                        retry_attempt, to_unblock);
+    if (decision == AggRoundDecision::kRetryRawSlots) c->shard_timings.clear();
     if (decision != AggRoundDecision::kWait) {
       c->scatter_time_us = static_cast<double>(std::max<int64_t>(0, now_us - c->scatter_start_us));
     }
@@ -4115,9 +4240,12 @@ void OnProfileAggShardDone(const std::shared_ptr<ClusterProfileAggContext>& c, u
   }
   if (decision == AggRoundDecision::kRetryMoved) {
     ScheduleAggSlotCutoverRetry(
-        c, g_active_profile_aggs, retry_attempt,
-        [](ClusterProfileAggContext& ctx) { ctx.shard_timings.clear(); },
-        DispatchProfileAggMap);
+        c, g_active_profile_aggs, retry_attempt, "ERR cluster profile aggregate timed out during slot migration",
+        [](ClusterProfileAggContext& ctx) { ctx.shard_timings.clear(); }, DispatchProfileAggMap);
+    return;
+  }
+  if (decision == AggRoundDecision::kRetryRawSlots) {
+    GetSearchExecutor().Submit([c]() { DispatchProfileAggMap(c); });
     return;
   }
   if (decision == AggRoundDecision::kReduce) OffloadProfileAggReduce(c);
@@ -4125,7 +4253,8 @@ void OnProfileAggShardDone(const std::shared_ptr<ClusterProfileAggContext>& c, u
 
 void DispatchProfileAggMap(const std::shared_ptr<ClusterProfileAggContext>& c) {
   DispatchAggMapToShards(c, g_active_profile_aggs, "remote profile aggregate error",
-                         "malformed profile aggregate response", OnProfileAggShardDone);
+                         "malformed profile aggregate response",
+                         "ERR cluster profile aggregate timed out during slot migration", OnProfileAggShardDone);
 }
 
 }  // namespace

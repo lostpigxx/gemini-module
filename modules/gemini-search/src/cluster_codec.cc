@@ -152,10 +152,17 @@ bool FlagsContainMyself(std::string_view flags) {
   return false;
 }
 
-bool TryParseImportingSlotToken(std::string_view tok, uint16_t& slot_out) {
+bool TryParseLegacySlotToken(std::string_view tok, uint16_t& slot_out, bool& is_importing_out) {
   if (tok.size() < 6 || tok.front() != '[' || tok.back() != ']') return false;
   size_t arrow = tok.find("-<-", 1);
-  if (arrow == std::string_view::npos || arrow == 1) return false;
+  if (arrow != std::string_view::npos) {
+    is_importing_out = true;
+  } else {
+    arrow = tok.find("->-", 1);
+    if (arrow == std::string_view::npos) return false;
+    is_importing_out = false;
+  }
+  if (arrow == 1) return false;
   std::string_view num = tok.substr(1, arrow - 1);
   uint32_t val = 0;
   for (char c : num) {
@@ -182,10 +189,8 @@ std::string_view NextWsToken(std::string_view& line) {
 
 }  // namespace
 
-bool ParseClusterNodesMyselfImportingSlots(std::string_view nodes_output,
-                                           std::array<uint64_t, 256>& out_bits) {
-  out_bits.fill(0);
-  bool found_any = false;
+void ParseClusterNodesMyselfLegacySlotStates(std::string_view nodes_output, MyselfLegacySlotStates& out) {
+  out = MyselfLegacySlotStates{};
   while (!nodes_output.empty()) {
     size_t nl = nodes_output.find('\n');
     std::string_view line = (nl == std::string_view::npos) ? nodes_output : nodes_output.substr(0, nl);
@@ -204,14 +209,26 @@ bool ParseClusterNodesMyselfImportingSlots(std::string_view nodes_output,
     while (!line.empty()) {
       std::string_view tok = NextWsToken(line);
       uint16_t slot = 0;
-      if (TryParseImportingSlotToken(tok, slot)) {
-        out_bits[slot >> 6] |= (1ULL << (slot & 63));
-        found_any = true;
+      bool is_importing = false;
+      if (TryParseLegacySlotToken(tok, slot, is_importing)) {
+        if (is_importing) {
+          out.importing_bits[slot >> 6] |= (1ULL << (slot & 63));
+          out.has_importing = true;
+        } else {
+          out.migrating_bits[slot >> 6] |= (1ULL << (slot & 63));
+          out.has_migrating = true;
+        }
       }
     }
     break;
   }
-  return found_any;
+}
+
+bool ParseClusterNodesMyselfImportingSlots(std::string_view nodes_output, std::array<uint64_t, 256>& out_bits) {
+  MyselfLegacySlotStates states;
+  ParseClusterNodesMyselfLegacySlotStates(nodes_output, states);
+  out_bits = states.importing_bits;
+  return states.has_importing;
 }
 
 uint32_t ComputeCursorNodeTag(std::string_view node_id) {
@@ -1992,6 +2009,8 @@ void EncodeAggMapRequest(const RpcAggMapRequest& req, std::string& out) {
   if (req.raw_has_projection) {
     w.WriteStringVec(req.raw_projected_fields);
   }
+  w.WriteVarUint(static_cast<uint64_t>(req.force_raw_slots.size()));
+  for (uint16_t s : req.force_raw_slots) w.WriteU16(s);
   w.WriteVarUint(static_cast<uint64_t>(req.assigned_slots.size()));
   for (const auto& [lo, hi] : req.assigned_slots) {
     w.WriteU16(lo);
@@ -2001,6 +2020,18 @@ void EncodeAggMapRequest(const RpcAggMapRequest& req, std::string& out) {
 }
 
 namespace {
+bool ReadSlotIdVec(BinaryReader& r, std::vector<uint16_t>& slots) {
+  uint64_t count = 0;
+  if (!r.ReadVarUint(count) || count > 16384 || count * 2 > r.Remaining()) return false;
+  slots.reserve(static_cast<size_t>(count));
+  for (uint64_t i = 0; i < count; ++i) {
+    uint16_t s = 0;
+    if (!r.ReadU16(s) || s >= 16384u) return false;
+    slots.push_back(s);
+  }
+  return true;
+}
+
 bool ReadAggMapLimits(BinaryReader& r, RpcAggMapRequest& out) {
   if (!r.ReadVarUint(out.max_groups) || !r.ReadVarUint(out.raw_shard_limit)) return false;
   if (!r.ReadBool(out.raw_has_sortby)) return false;
@@ -2017,10 +2048,10 @@ bool ReadAggMapLimits(BinaryReader& r, RpcAggMapRequest& out) {
   }
   if (!r.ReadBool(out.raw_zero_limit)) return false;
   if (!r.ReadBool(out.raw_has_projection)) return false;
-  if (out.raw_has_projection) {
-    return r.ReadStringVec(out.raw_projected_fields, 4096, kMaxErrorMsgBytes);
+  if (out.raw_has_projection && !r.ReadStringVec(out.raw_projected_fields, 4096, kMaxErrorMsgBytes)) {
+    return false;
   }
-  return true;
+  return ReadSlotIdVec(r, out.force_raw_slots);
 }
 }  // namespace
 
@@ -2056,23 +2087,29 @@ bool DecodeAggMapRequest(std::string_view data, RpcAggMapRequest& out) {
   return ReadFinalSlotRanges(r, out.assigned_slots);
 }
 
+namespace {
+void WriteAggRawRows(BinaryWriter& w, const std::vector<RpcAggRawRow>& rows) {
+  w.WriteVarUint(static_cast<uint64_t>(rows.size()));
+  for (const auto& row : rows) {
+    w.WriteString(row.doc_id);
+    w.WriteBool(row.has_knn_dist);
+    if (row.has_knn_dist) w.WriteDouble(row.knn_dist);
+    w.WriteVarUint(static_cast<uint64_t>(row.fields.size()));
+    for (const auto& [k, v] : row.fields) {
+      w.WriteString(k);
+      w.WriteString(v);
+    }
+  }
+}
+}  // namespace
+
 void EncodeAggMapResponse(const RpcAggMapResponse& resp, std::string& out) {
   BinaryWriter w(256);
   w.WriteBool(resp.ok);
   w.WriteString(resp.error_msg);
   w.WriteU8(resp.mode);
   if (resp.mode == 0) {
-    w.WriteVarUint(static_cast<uint64_t>(resp.raw_rows.size()));
-    for (const auto& row : resp.raw_rows) {
-      w.WriteString(row.doc_id);
-      w.WriteBool(row.has_knn_dist);
-      if (row.has_knn_dist) w.WriteDouble(row.knn_dist);
-      w.WriteVarUint(static_cast<uint64_t>(row.fields.size()));
-      for (const auto& [k, v] : row.fields) {
-        w.WriteString(k);
-        w.WriteString(v);
-      }
-    }
+    WriteAggRawRows(w, resp.raw_rows);
   } else {
     w.WriteVarUint(static_cast<uint64_t>(resp.partial_groups.size()));
     for (const auto& pg : resp.partial_groups) {
@@ -2085,6 +2122,9 @@ void EncodeAggMapResponse(const RpcAggMapResponse& resp, std::string& out) {
       w.WriteVarUint(static_cast<uint64_t>(pg.reducers.size()));
       for (const auto& st : pg.reducers) WritePartialReducerState(w, st);
     }
+    WriteAggRawRows(w, resp.migrating_raw_rows);
+    w.WriteVarUint(static_cast<uint64_t>(resp.raw_slots.size()));
+    for (uint16_t s : resp.raw_slots) w.WriteU16(s);
   }
   w.WriteBool(resp.slot_moved);
   out = w.TakeBuffer();
@@ -2145,7 +2185,9 @@ bool DecodeAggMapResponse(std::string_view data, RpcAggMapResponse& out) {
   if (!r.ReadBool(out.ok)) return false;
   if (!r.ReadString(out.error_msg, kMaxErrorMsgBytes)) return false;
   if (!r.ReadU8(out.mode) || out.mode > 1) return false;
-  const bool decoded = out.mode == 0 ? ReadAggEntries(r, out.raw_rows) : ReadAggEntries(r, out.partial_groups);
+  const bool decoded = out.mode == 0 ? ReadAggEntries(r, out.raw_rows)
+                                     : (ReadAggEntries(r, out.partial_groups) &&
+                                        ReadAggEntries(r, out.migrating_raw_rows) && ReadSlotIdVec(r, out.raw_slots));
   return decoded && r.ReadBool(out.slot_moved) && r.AtEnd();
 }
 

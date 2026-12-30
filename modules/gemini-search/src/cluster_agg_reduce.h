@@ -195,15 +195,14 @@ bool ExecuteAggPipelineStages(std::vector<AggRow>& rows, std::span<const Pipelin
 // Computes the minimal source fields referenced by pre_stages and groupby_stage.
 // Returns std::nullopt if any expression fails to parse so callers fall back to full rows
 // and preserve exact parse error reporting.
-std::optional<std::vector<std::string>> CollectRequiredFieldsBeforeGroupby(
-    std::span<const PipelineStage> pre_stages, const PipelineStage& groupby_stage);
+std::optional<std::vector<std::string>> CollectRequiredFieldsBeforeGroupby(std::span<const PipelineStage> pre_stages,
+                                                                           const PipelineStage& groupby_stage);
 
 // ClusterAggPlanner: splits an FT.AGGREGATE pipeline into Map (shard) and Reduce (Coordinator)
 ClusterAggPlanSplit SplitAggPipeline(const std::vector<PipelineStage>& stages, bool has_knn);
 
 // Map phase (shard side): builds per-group partial reducer states with quota enforcement
-bool BuildPartialGroups(const std::vector<AggRow>& rows,
-                        const std::vector<std::string>& gb_fields,
+bool BuildPartialGroups(const std::vector<AggRow>& rows, const std::vector<std::string>& gb_fields,
                         const std::vector<ReduceOp>& reducers, const AggGroupLimits& limits,
                         std::vector<PartialGroup>& out_groups, std::string& error_out);
 bool BuildPartialGroups(const std::vector<AggRow>& rows,

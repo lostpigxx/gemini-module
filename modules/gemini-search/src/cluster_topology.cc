@@ -569,7 +569,7 @@ void ClusterManager::PublishLocalSlots(ValkeyModuleCtx* ctx, const ClusterTopolo
     local_owned_slots_bits_[w].store(bits[w], std::memory_order_release);
   }
   local_owned_slots_ready_.store(true, std::memory_order_release);
-  RefreshLocalLegacyImportingSlots(ctx);
+  RefreshLocalLegacyImportingSlots(ctx, /*refresh_topology_on_clear=*/false);
 }
 
 void ClusterManager::RefreshTopology(ValkeyModuleCtx* ctx) {
@@ -871,24 +871,43 @@ void ClusterManager::MergeLocalLegacyImportingSlots(std::bitset<16384>& mask) co
   }
 }
 
-bool ClusterManager::RefreshLocalLegacyImportingSlots(ValkeyModuleCtx* ctx) {
-  std::array<uint64_t, 256> next_bits{};
-  bool any = false;
+void ClusterManager::MergeLocalLegacyMigrationSlots(std::bitset<16384>& mask, std::vector<uint16_t>& out_slots) const {
+  const bool has_imp = has_local_legacy_importing_slots_.load(std::memory_order_acquire);
+  const bool has_mig = has_local_legacy_migrating_slots_.load(std::memory_order_acquire);
+  if (!has_imp && !has_mig) return;
+  for (size_t w = 0; w < 256; ++w) {
+    uint64_t word = 0ULL;
+    if (has_imp) word |= local_legacy_importing_slots_bits_[w].load(std::memory_order_acquire);
+    if (has_mig) word |= local_legacy_migrating_slots_bits_[w].load(std::memory_order_acquire);
+    while (word != 0ULL) {
+      unsigned bit = static_cast<unsigned>(__builtin_ctzll(word));
+      uint16_t slot = static_cast<uint16_t>((w << 6) + bit);
+      if (!mask.test(slot)) {
+        mask.set(slot);
+        out_slots.push_back(slot);
+      }
+      word &= (word - 1ULL);
+    }
+  }
+}
+
+bool ClusterManager::RefreshLocalLegacyImportingSlots(ValkeyModuleCtx* ctx, bool refresh_topology_on_clear) {
+  MyselfLegacySlotStates states;
   ValkeyModuleCallReply* rep = ValkeyModule_Call(ctx, "CLUSTER", "c", "NODES");
   if (rep) {
     if (ValkeyModule_CallReplyType(rep) == VALKEYMODULE_REPLY_STRING) {
       size_t len = 0;
       const char* ptr = ValkeyModule_CallReplyStringPtr(rep, &len);
       if (ptr && len > 0) {
-        any = ParseClusterNodesMyselfImportingSlots(std::string_view(ptr, len), next_bits);
+        ParseClusterNodesMyselfLegacySlotStates(std::string_view(ptr, len), states);
       }
     }
     ValkeyModule_FreeCallReply(rep);
   }
-  if (any) {
-    any = false;
+  bool any_imp = false;
+  if (states.has_importing) {
     for (size_t w = 0; w < 256; ++w) {
-      uint64_t word = next_bits[w];
+      uint64_t word = states.importing_bits[w];
       uint64_t filtered = word;
       while (word != 0ULL) {
         unsigned bit = static_cast<unsigned>(__builtin_ctzll(word));
@@ -896,16 +915,30 @@ bool ClusterManager::RefreshLocalLegacyImportingSlots(ValkeyModuleCtx* ctx) {
         if (IsAsmSlotImportingByIndex(slot)) filtered &= ~(1ULL << bit);
         word &= (word - 1ULL);
       }
-      next_bits[w] = filtered;
-      if (filtered != 0ULL) any = true;
+      states.importing_bits[w] = filtered;
+      if (filtered != 0ULL) any_imp = true;
     }
   }
   bool cleared_any = false;
   for (size_t w = 0; w < 256; ++w) {
-    uint64_t prev = local_legacy_importing_slots_bits_[w].exchange(next_bits[w], std::memory_order_acq_rel);
-    if ((prev & ~next_bits[w]) != 0ULL) cleared_any = true;
+    uint64_t prev_imp = local_legacy_importing_slots_bits_[w].load(std::memory_order_acquire);
+    uint64_t prev_mig = local_legacy_migrating_slots_bits_[w].load(std::memory_order_acquire);
+    if (((prev_imp & ~states.importing_bits[w]) | (prev_mig & ~states.migrating_bits[w])) != 0ULL) {
+      cleared_any = true;
+    }
   }
-  has_local_legacy_importing_slots_.store(any, std::memory_order_release);
+  if (cleared_any && refresh_topology_on_clear) {
+    // Update local_owned_slots_bits_ before clearing importing/migrating bits so a slot
+    // transitioning from IMPORTING to OWNED is never transiently invisible.
+    RefreshTopology(ctx);
+    return true;
+  }
+  for (size_t w = 0; w < 256; ++w) {
+    local_legacy_importing_slots_bits_[w].store(states.importing_bits[w], std::memory_order_release);
+    local_legacy_migrating_slots_bits_[w].store(states.migrating_bits[w], std::memory_order_release);
+  }
+  has_local_legacy_importing_slots_.store(any_imp, std::memory_order_release);
+  has_local_legacy_migrating_slots_.store(states.has_migrating, std::memory_order_release);
   return cleared_any;
 }
 
@@ -913,9 +946,7 @@ void ClusterManager::RefreshLocalLegacyImportingSlotsWithLock() {
   if (shutting_down_.load(std::memory_order_acquire)) return;
   DetachedCtxGuard guard(*this);
   if (!guard) return;
-  if (RefreshLocalLegacyImportingSlots(guard.get())) {
-    RefreshTopology(guard.get());
-  }
+  RefreshLocalLegacyImportingSlots(guard.get(), /*refresh_topology_on_clear=*/true);
 }
 
 bool ClusterManager::FastLocalOwnsSlots(

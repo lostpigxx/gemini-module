@@ -43,7 +43,7 @@ class ShardIndexRead {
     auto& cluster = gemini_search::ClusterManager::Instance();
     const auto& slots = req.assigned_slots;
     // Topology refresh may take the Valkey lock. Do it before acquiring the index lock.
-    if (!slots.empty() && cluster.HasLocalLegacyImportingSlots()) {
+    if (!slots.empty() && cluster.HasAnyLocalLegacyMigrationSlots()) {
       cluster.RefreshLocalLegacyImportingSlotsWithLock();
     }
     if (!slots.empty() && !cluster.VerifyLocalOwnsSlotsWithRefresh(slots)) {

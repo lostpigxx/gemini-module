@@ -518,8 +518,7 @@ void PopulateRawGroupbyProjection(const std::vector<PipelineStage>& stages, Clus
   for (size_t i = 0; i < stages.size(); ++i) {
     if (stages[i].type != PipelineStageType::kGroupby) continue;
     if (stages[i].groupby_fields.empty() && stages[i].reducers.empty()) continue;
-    auto projected = CollectRequiredFieldsBeforeGroupby(
-        std::span<const PipelineStage>(stages.data(), i), stages[i]);
+    auto projected = CollectRequiredFieldsBeforeGroupby(std::span<const PipelineStage>(stages.data(), i), stages[i]);
     if (!projected || projected->size() > kMaxWireProjectedFields) return;
     for (const auto& f : *projected) {
       if (f.size() > kMaxWireFieldNameBytes) return;
@@ -561,14 +560,12 @@ bool UpdateNumericReducer(PartialReducerState& st, const ReduceOp& op, const std
   return true;
 }
 
-void UpdateFirstValueReducer(PartialReducerState& st, const ReduceOp& op, const AggRow& row,
-                             const std::string& fval) {
+void UpdateFirstValueReducer(PartialReducerState& st, const ReduceOp& op, const AggRow& row, const std::string& fval) {
   if (!op.first_value_by.empty()) {
     double sv = 0.0;
     auto sit = row.find(op.first_value_by);
     if (sit != row.end()) TryParseAggDouble(sit->second, sv);
-    if (!st.has_val ||
-        (op.first_value_desc ? (sv > st.first_sort_val) : (sv < st.first_sort_val)) ||
+    if (!st.has_val || (op.first_value_desc ? (sv > st.first_sort_val) : (sv < st.first_sort_val)) ||
         (sv == st.first_sort_val && fval < st.first_val)) {
       st.has_val = true;
       st.first_val = fval;
@@ -594,8 +591,8 @@ void UpdateRandomSampleReducer(PartialReducerState& st, const ReduceOp& op, cons
 }
 
 bool UpdatePartialReducer(PartialReducerState& st, const ReduceOp& op, const AggRow& row,
-                          std::unordered_set<std::string>& dset, std::mt19937_64& rng,
-                          const AggGroupLimits& limits, std::string& error_out) {
+                          std::unordered_set<std::string>& dset, std::mt19937_64& rng, const AggGroupLimits& limits,
+                          std::string& error_out) {
   if (op.func == ReduceFunc::kCount) {
     st.count++;
     return true;
@@ -656,8 +653,9 @@ bool MergeGroupReducerWithLimits(PartialReducerState& dst, const PartialReducerS
     for (const auto& v : src.str_vals) {
       if (dset.find(v) != dset.end()) continue;
       if (max_merged > 0 && dset.size() >= max_merged) {
-        error_out = "ERR cluster aggregate exceeded COUNT_DISTINCT per-group limit "
-                    "(use COUNT_DISTINCTISH for high cardinality)";
+        error_out =
+            "ERR cluster aggregate exceeded COUNT_DISTINCT per-group limit "
+            "(use COUNT_DISTINCTISH for high cardinality)";
         return false;
       }
       dset.insert(v);
@@ -665,9 +663,8 @@ bool MergeGroupReducerWithLimits(PartialReducerState& dst, const PartialReducerS
     return true;
   }
   if (op.func == ReduceFunc::kTolist) {
-    if (limits.max_list_per_group > 0 &&
-        (dst.str_vals.size() > limits.max_list_per_group ||
-         src.str_vals.size() > limits.max_list_per_group - dst.str_vals.size())) {
+    if (limits.max_list_per_group > 0 && (dst.str_vals.size() > limits.max_list_per_group ||
+                                          src.str_vals.size() > limits.max_list_per_group - dst.str_vals.size())) {
       error_out = "ERR cluster aggregate exceeded TOLIST per-group limit";
       return false;
     }
@@ -680,8 +677,8 @@ bool MergeGroupReducerWithLimits(PartialReducerState& dst, const PartialReducerS
 
 }  // namespace
 
-std::optional<std::vector<std::string>> CollectRequiredFieldsBeforeGroupby(
-    std::span<const PipelineStage> pre_stages, const PipelineStage& groupby_stage) {
+std::optional<std::vector<std::string>> CollectRequiredFieldsBeforeGroupby(std::span<const PipelineStage> pre_stages,
+                                                                           const PipelineStage& groupby_stage) {
   std::unordered_set<std::string> produced;
   std::unordered_set<std::string> needed;
   for (const auto& stage : pre_stages) {
@@ -844,8 +841,7 @@ ClusterAggPlanSplit SplitAggPipeline(const std::vector<PipelineStage>& stages, b
 // Map & Reduce for All 12 Reducers
 // ============================================================================
 
-bool BuildPartialGroups(const std::vector<AggRow>& rows,
-                        const std::vector<std::string>& gb_fields,
+bool BuildPartialGroups(const std::vector<AggRow>& rows, const std::vector<std::string>& gb_fields,
                         const std::vector<ReduceOp>& reducers, const AggGroupLimits& limits,
                         std::vector<PartialGroup>& out_groups, std::string& error_out) {
   out_groups.clear();
@@ -907,10 +903,9 @@ bool BuildPartialGroups(const std::vector<AggRow>& rows,
   return true;
 }
 
-bool BuildPartialGroups(const std::vector<AggRow>& rows,
-                        const std::vector<std::string>& gb_fields,
-                        const std::vector<ReduceOp>& reducers, size_t max_groups,
-                        std::vector<PartialGroup>& out_groups, std::string& error_out) {
+bool BuildPartialGroups(const std::vector<AggRow>& rows, const std::vector<std::string>& gb_fields,
+                        const std::vector<ReduceOp>& reducers, size_t max_groups, std::vector<PartialGroup>& out_groups,
+                        std::string& error_out) {
   AggGroupLimits limits;
   limits.max_groups = max_groups;
   return BuildPartialGroups(rows, gb_fields, reducers, limits, out_groups, error_out);
@@ -1189,8 +1184,8 @@ bool MergeAndFinalizeGroups(const std::vector<std::vector<PartialGroup>>& shard_
 
       auto& dst = merged[gi];
       for (size_t ri = 0; ri < reducers.size() && ri < sg.reducers.size(); ri++) {
-        if (!MergeGroupReducerWithLimits(dst.reducers[ri], sg.reducers[ri], reducers[ri],
-                                         distinct_sets[gi][ri], limits, error_out)) {
+        if (!MergeGroupReducerWithLimits(dst.reducers[ri], sg.reducers[ri], reducers[ri], distinct_sets[gi][ri], limits,
+                                         error_out)) {
           return false;
         }
       }
@@ -1215,8 +1210,8 @@ bool MergeAndFinalizeGroups(const std::vector<std::vector<PartialGroup>>& shard_
 }
 
 bool MergeAndFinalizeGroups(const std::vector<std::vector<PartialGroup>>& shard_groups,
-                            const std::vector<ReduceOp>& reducers, size_t max_groups,
-                            std::vector<AggRow>& out_rows, std::string& error_out) {
+                            const std::vector<ReduceOp>& reducers, size_t max_groups, std::vector<AggRow>& out_rows,
+                            std::string& error_out) {
   AggGroupLimits limits;
   limits.max_groups = max_groups;
   return MergeAndFinalizeGroups(shard_groups, reducers, limits, out_rows, error_out);

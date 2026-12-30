@@ -11,7 +11,7 @@ All notable changes to `gemini-module` are documented in this file.
 - Share columnar streaming `GROUPBY` execution (`TryStreamingNumericRangeDictPartialGroupBy` / `TryStreamingPartialGroupBy`) across standalone and distributed shard Map paths while enforcing `assigned_slots`, `CLUSTER_AGG_MAX_GROUPS`, and deadlines.
 - Extend source-field projection pushdown (`CollectRequiredFieldsBeforeGroupby`) to pre-`APPLY`/`FILTER` Map-Reduce pipelines and `kRawRows` queries containing a downstream `GROUPBY` (such as `KNN` or `SORTBY ... MAX` followed by `GROUPBY`), encoding optional `raw_projected_fields` in `RpcAggMapRequest`.
 - Return explicit errors instead of silently truncating when `COUNT_DISTINCT` or `TOLIST` exceeds its per-group limit during Map or coordinator Reduce.
-- Share coordinator Reduce and slot-cutover retry logic between `ExecuteClusterAggregate` and `ExecuteClusterProfileAggregate`, giving `FT.PROFILE ... AGGREGATE` per-shard `assigned_slots`, `slot_moved` retries, exact remaining timeout budgets, and legacy `MIGRATE` importing-slot visibility without silent undercounts.
+- Share coordinator Reduce and slot-cutover retry logic between `ExecuteClusterAggregate` and `ExecuteClusterProfileAggregate`, giving `FT.PROFILE ... AGGREGATE` per-shard `assigned_slots`, `slot_moved` retries, exact remaining timeout budgets, preserved slot-migration timeout errors, complete `ON_TIMEOUT RETURN` post-Reduce `FILTER`/`APPLY` execution, and hybrid doc-level deduplication for slots actively migrating/importing under traditional `MIGRATE` (preventing both pre-`SETSLOT` undercounts and `RESTORE`-before-`DEL` double counts).
 
 ### Internal module packages
 
