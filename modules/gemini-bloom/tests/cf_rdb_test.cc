@@ -1,5 +1,5 @@
 // RDB and wire-format serialization round-trip tests for the gemini-bloom
-// Cuckoo Filter (CF) data type. Verifies RDB encver 1, wire-format
+// Cuckoo Filter (CF) data type. Verifies RDB encver 2, wire-format
 // (SCANDUMP/LOADCHUNK) headers, layer metadata, and data integrity after
 // serialization.
 
@@ -320,7 +320,7 @@ TEST(CfWire, RejectsNonPowerOfTwoBuckets) {
 
   auto* meta = reinterpret_cast<CfWireLayerMeta*>(buf.data() + sizeof(CfWireHeader));
   meta[0].numBuckets = 100;  // not a power of two
-  meta[0].dataSize = 100 * chain->BucketSize();
+  meta[0].dataSize = 100 * chain->BucketSize() * kCfSlotBytes;
 
   auto* loaded = CfDeserializeHeader(buf.data(), buf.size());
   EXPECT_EQ(loaded, nullptr) << "Should reject non-power-of-two numBuckets";
@@ -339,7 +339,7 @@ TEST(CfWire, RejectsDataSizeMismatch) {
   meta[0].dataSize -= 1;
 
   auto* loaded = CfDeserializeHeader(buf.data(), buf.size());
-  EXPECT_EQ(loaded, nullptr) << "Should reject dataSize != numBuckets * bucketSize";
+  EXPECT_EQ(loaded, nullptr) << "Should reject dataSize != numBuckets * bucketSize * slot size";
 
   DestroyChain(chain);
   if (loaded) DestroyChain(loaded);
@@ -379,7 +379,7 @@ static CuckooChain* LoadCustomRdb(const CustomChainFields& f,
 
   for (uint32_t i = 0; i < f.numLayers; i++) {
     Mock_SaveUnsigned(io, f.numBuckets);
-    uint64_t dataSize = f.numBuckets * f.bucketSize;
+    uint64_t dataSize = f.numBuckets * f.bucketSize * kCfSlotBytes;
     size_t blobSize = blobSizeOverride == static_cast<size_t>(-1)
       ? static_cast<size_t>(dataSize) : blobSizeOverride;
     std::vector<char> bytes(blobSize, 0);
@@ -448,17 +448,17 @@ TEST(CfRdb, AcceptsConsistentEmptyChain) {
 
 TEST(CfRdb, RejectsShortLayerBlob) {
   CustomChainFields f;
-  uint64_t expected = f.numBuckets * f.bucketSize;
+  uint64_t expected = f.numBuckets * f.bucketSize * kCfSlotBytes;
   auto* loaded = LoadCustomRdb(f, static_cast<size_t>(expected - 1));
-  EXPECT_EQ(loaded, nullptr) << "Should reject layer blob shorter than numBuckets*bucketSize";
+  EXPECT_EQ(loaded, nullptr) << "Should reject layer blob shorter than numBuckets*bucketSize*slot size";
   if (loaded) DestroyChain(loaded);
 }
 
 TEST(CfRdb, RejectsLongLayerBlob) {
   CustomChainFields f;
-  uint64_t expected = f.numBuckets * f.bucketSize;
+  uint64_t expected = f.numBuckets * f.bucketSize * kCfSlotBytes;
   auto* loaded = LoadCustomRdb(f, static_cast<size_t>(expected + 1));
-  EXPECT_EQ(loaded, nullptr) << "Should reject layer blob longer than numBuckets*bucketSize";
+  EXPECT_EQ(loaded, nullptr) << "Should reject layer blob longer than numBuckets*bucketSize*slot size";
   if (loaded) DestroyChain(loaded);
 }
 
@@ -725,17 +725,54 @@ TEST(CfRdb, DigestCuckooCoversMaxExpansions) {
 
 TEST(CfRdb, LegalDeleteUsesBucketResolutionEvenForUnorderedLayers) {
   CuckooChain chain(1, 1, 20, 2, 32);
-  ASSERT_TRUE(chain.Add(ToSpan("0")).has_value());
-  ASSERT_TRUE(chain.Add(ToSpan("775")).has_value());
+  ASSERT_TRUE(chain.Add(ToSpan("57")).has_value());
+  ASSERT_TRUE(chain.Add(ToSpan("141")).has_value());
   ASSERT_EQ(chain.NumLayers(), 2u);
-  // The v1 format allows any order of power-of-two bucket counts. A
-  // newest-first deletion would now take the coarser match for "775".
+  // The v2 format allows any order of power-of-two bucket counts. A
+  // newest-first deletion would now take the coarser match for "141".
   std::swap(chain.Layers()[0], chain.Layers()[1]);
   auto* loaded = CfRdbRoundTrip(&chain, kCfEncVerCurrent);
   ASSERT_NE(loaded, nullptr);
-  EXPECT_TRUE(loaded->Delete(ToSpan("775")));
-  EXPECT_TRUE(loaded->Contains(ToSpan("0")));
-  EXPECT_EQ(loaded->Count(ToSpan("0")), 1u);
+  EXPECT_TRUE(loaded->Delete(ToSpan("141")));
+  EXPECT_TRUE(loaded->Contains(ToSpan("57")));
+  EXPECT_EQ(loaded->Count(ToSpan("57")), 1u);
   EXPECT_TRUE(loaded->HasConsistentItemCount());
+  DestroyChain(loaded);
+}
+
+TEST(CfRdb, RejectsV1AndOneByteLayers) {
+  CuckooChain chain(16, 4, 20, 2, 32);
+  auto* wrongVersion = CfRdbRoundTrip(&chain, 1);
+  EXPECT_EQ(wrongVersion, nullptr);
+  DestroyChain(wrongVersion);
+  CustomChainFields f;
+  auto* wrongWidth = LoadCustomRdb(f, f.numBuckets * f.bucketSize);
+  EXPECT_EQ(wrongWidth, nullptr);
+  DestroyChain(wrongWidth);
+}
+
+TEST(CfWire, RejectsUnknownVersionEvenWithValidDimensions) {
+  CuckooChain chain(16, 4, 20, 2, 32);
+  std::vector<uint8_t> bytes(CfComputeHeaderSize(chain));
+  CfSerializeHeader(chain, bytes.data());
+  bytes[0] ^= 1;
+  auto* loaded = CfDeserializeHeader(bytes.data(), bytes.size());
+  EXPECT_EQ(loaded, nullptr);
+  DestroyChain(loaded);
+}
+
+TEST(CfWire, RejectsMoreThanTwoGiBBeforeAllocatingAnyLayer) {
+  CfWireHeader header{};
+  header.numLayers = 3;
+  header.bucketSize = 1;
+  header.maxIterations = 20;
+  header.expansion = 1;
+  header.maxExpansions = 3;
+  const CfWireLayerMeta layers[] = {{1ULL << 29, 1ULL << 30}, {1ULL << 29, 1ULL << 30}, {1, 2}};
+  uint8_t bytes[sizeof(header) + sizeof(layers)];
+  std::memcpy(bytes, &header, sizeof(header));
+  std::memcpy(bytes + sizeof(header), layers, sizeof(layers));
+  auto* loaded = CfDeserializeHeader(bytes, sizeof(bytes));
+  EXPECT_EQ(loaded, nullptr);
   DestroyChain(loaded);
 }

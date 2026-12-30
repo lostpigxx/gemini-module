@@ -36,7 +36,8 @@ def reserve(client, key, capacity, bucket_size):
 
 
 def check_collision(client):
-    for first, second in (("0", "775"), ("775", "0")):
+    # Original Q1 pair plus a v2 pair with identical 16-bit fingerprints.
+    for first, second in (("0", "775"), ("775", "0"), ("57", "141"), ("141", "57")):
         for victim, survivor in ((first, second), (second, first)):
             for size in (1, 2):
                 key = "b2:collision"
@@ -48,6 +49,22 @@ def check_collision(client):
                 require(client.execute_command("CF.DEL", key, victim), 1)
                 require(client.execute_command("CF.EXISTS", key, survivor), 1)
                 require(client.execute_command("CF.COUNT", key, survivor), 1)
+
+
+def check_v1_count_pairs(client):
+    """v1 produced identical serialized keys for each one-vs-five pair."""
+    for target, once, five in (
+        (490, [490] + [815] * 4, [490] * 5),
+        (9824, [490, 815] * 2 + [8874] * 3 + [9824], [8874] * 3 + [9824] * 5),
+    ):
+        for expected, ids in ((1, once), (5, five)):
+            key = f"b2:count:{target}:{expected}"
+            client.delete(key)
+            reserve(client, key, 16_384, 4)
+            items = [f"p:20261230:{i}" for i in ids]
+            require(client.execute_command("CF.INSERT", key, "ITEMS", *items), [1] * len(items))
+            for item, count in Counter(items).items():
+                require(client.execute_command("CF.COUNT", key, item), count)
 
 
 def update(client, key, live, items, delete):
@@ -153,6 +170,7 @@ def main(module):
                 with redis.Redis(port=port, protocol=protocol, decode_responses=True, socket_timeout=10) as client:
                     require(client.info("server")["process_id"], server.proc.pid)
                     check_collision(client)
+                    check_v1_count_pairs(client)
                     for seed in SEEDS:
                         passed &= run_seed(client, protocol, seed)
             return 0 if passed else 1

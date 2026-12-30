@@ -86,6 +86,8 @@ CuckooChain& CuckooChain::operator=(CuckooChain&& other) noexcept {
 
 bool CuckooChain::AppendLayer(uint64_t numBuckets) {
   if (numLayers_ >= kCfMaxLayers) return false;
+  const uint64_t newDataSize = CfLayerDataSize(numBuckets, bucketSize_);
+  if (!newDataSize || TotalDataSize() > kCfMaxTotalDataSize - newDataSize) return false;
   if (numLayers_ >= layerCapacity_) {
     size_t newCap = std::max(layerCapacity_ * 2, size_t{4});
     if (newCap > SIZE_MAX / sizeof(CfFilterLayer)) return false;
@@ -102,11 +104,6 @@ bool CuckooChain::AppendLayer(uint64_t numBuckets) {
 
   auto maybeFilter = CuckooFilter::Create(numBuckets, bucketSize_, maxIterations_);
   if (!maybeFilter) return false;
-
-  uint64_t newDataSize = maybeFilter->GetDataSize();
-  if (newDataSize > kCfMaxTotalDataSize || TotalDataSize() > kCfMaxTotalDataSize - newDataSize) {
-    return false;
-  }
 
   auto* slot = &layers_[numLayers_];
   new (slot) CfFilterLayer{std::move(*maybeFilter)};
@@ -158,7 +155,7 @@ bool CuckooChain::Delete(std::span<const std::byte> item) {
   // this resolution is also a collision at every coarser resolution. If
   // this slot represents another item, that item can take the requested
   // copy's slot, preserving a distinct slot per surviving occurrence.
-  // v1 imports validate powers of two but need not order layers by size.
+  // Imports validate powers of two but need not order layers by size.
   CuckooFilter* best = nullptr;
   for (auto& layer : Layers()) {
     auto& filter = layer.cuckoo;

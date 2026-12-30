@@ -106,8 +106,8 @@ int RegisterBloomModuleConfigs(ValkeyModuleCtx* ctx) {
   }
 
   if (ValkeyModule_RegisterNumericConfig(
-          ctx, "cf-initial-size", static_cast<long long>(g_cfConfig.defaultCapacity),
-          VALKEYMODULE_CONFIG_DEFAULT, 1, 1LL << 30,
+          ctx, "cf-initial-size", static_cast<long long>(g_cfConfig.defaultCapacity), VALKEYMODULE_CONFIG_DEFAULT, 1,
+          static_cast<long long>(kCfMaxBuckets),
           [](const char*, void*) -> long long { return static_cast<long long>(g_cfConfig.defaultCapacity); },
           [](const char*, long long val, void*, ValkeyModuleString**) -> int {
             g_cfConfig.defaultCapacity = static_cast<uint64_t>(val);
@@ -313,6 +313,7 @@ extern "C" GEMINI_MODULE_EXPORT int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx,
     AddGeminiVersionInfo(ictx);
     ValkeyModule_InfoAddFieldLongLong(ictx, "bf_rdb_version", kCurrentEncVer);
     ValkeyModule_InfoAddFieldLongLong(ictx, "cf_rdb_version", kCfEncVerCurrent);
+    ValkeyModule_InfoAddFieldLongLong(ictx, "cf_fingerprint_bits", kCfSlotBytes * 8);
     ValkeyModule_InfoAddFieldLongLong(ictx, "cms_rdb_version", kCmsEncVerCurrent);
     ValkeyModule_InfoAddFieldLongLong(ictx, "topk_rdb_version", kTopkEncVerCurrent);
     ValkeyModule_InfoAddFieldLongLong(ictx, "tdigest_rdb_version", kTdigestEncVerCurrent);

@@ -11,12 +11,8 @@
 // silent corruption, whether coming from RDB load or SCANDUMP/LOADCHUNK.
 
 static bool ValidateCfLayerFields(uint64_t numBuckets, uint32_t bucketSize, uint64_t dataSize) {
-  if (numBuckets == 0 || (numBuckets & (numBuckets - 1)) != 0) return false;
-  if (numBuckets > kCfMaxBuckets) return false;
-  if (bucketSize == 0 || bucketSize > kCfMaxBucketSize) return false;
-  if (dataSize != numBuckets * static_cast<uint64_t>(bucketSize)) return false;
-  if (dataSize > kCfMaxLayerDataSize) return false;
-  return true;
+  const uint64_t expected = CfLayerDataSize(numBuckets, bucketSize);
+  return expected != 0 && dataSize == expected;
 }
 
 static bool ValidateCfChainFields(uint32_t numLayers, uint32_t bucketSize, uint32_t maxIterations,
@@ -181,6 +177,7 @@ CuckooChain* CfDeserializeHeader(const void* data, size_t length) {
 
   CfWireHeader hdr{};
   std::memcpy(&hdr, data, sizeof(hdr));
+  if (hdr.format != kCfWireFormat) return nullptr;
   if (!ValidateCfChainFields(hdr.numLayers, hdr.bucketSize, hdr.maxIterations, hdr.expansion,
                               hdr.maxExpansions)) {
     return nullptr;
@@ -235,7 +232,13 @@ CuckooChain* CfDeserializeHeader(const void* data, size_t length) {
 ValkeyModuleType* CuckooType = nullptr;
 
 void* RdbLoadCuckoo(ValkeyModuleIO* rdb, int encver) {
-  if (encver != kCfEncVerCurrent) return nullptr;
+  if (encver != kCfEncVerCurrent) {
+    if (ValkeyModule_GetContextFlags && (ValkeyModule_GetContextFlags(nullptr) & VALKEYMODULE_CTX_FLAGS_LOADING)) {
+      ValkeyModule_LogIOError(rdb, "warning",
+                              "GeminiBloom: unsupported CF encoding %d. Rebuild old filters from source data.", encver);
+    }
+    return nullptr;
+  }
   RdbReader reader(rdb);
   return ReadCfChain(reader);
 }

@@ -2,9 +2,11 @@
 #include "cf_chain.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <new>
 #include <string>
 #include <utility>
@@ -341,8 +343,7 @@ TEST(CuckooChainTest, NonPowerOfTwoExpansionSucceeds) {
 }
 
 TEST(CuckooChainTest, RejectsLayerExceedingMemoryCap) {
-  // 2^30 buckets * 255 bucketSize = 255 GiB > kCfMaxLayerDataSize (1 GiB).
-  auto tooBig = CuckooFilter::Create(1ULL << 26, 32, 20);  // 2 GiB > 1 GiB
+  auto tooBig = CuckooFilter::Create(1ULL << 25, 32, 20);  // 2 GiB > 1 GiB
   EXPECT_FALSE(tooBig.has_value());
 }
 
@@ -371,9 +372,9 @@ TEST(CuckooChainTest, ExpandsToMaxLayersAndRejectsNextWithoutMutation) {
   EXPECT_EQ(chain.Count(ToSpan(item)), kCfMaxLayers);
 }
 
-// Q1 B2: 0 and 775 share a fingerprint, but their two-bucket paths are disjoint.
+// 16-bit equivalent of Q1 B2: 57 and 141 share a fingerprint, but their two-bucket paths are disjoint.
 TEST(CuckooChainTest, LegalDeletePreservesCrossLayerCollision) {
-  const std::string items[] = {"0", "775"};
+  const std::string items[] = {"57", "141"};
   ASSERT_EQ(CfFingerprint(ToSpan(items[0])), CfFingerprint(ToSpan(items[1])));
   for (int first : {0, 1}) {
     for (int victim : {0, 1}) {
@@ -397,7 +398,7 @@ TEST(CuckooChainTest, LegalDeletePreservesCrossLayerCollision) {
 TEST(CuckooChainTest, EveryLegalOrderPreservesDuplicateMultiplicity) {
   // Exercise equal and increasing layer sizes, including rounded expansion.
   // Replay every insertion/deletion order for three copies of each value.
-  const std::string items[] = {"0", "775"};
+  const std::string items[] = {"57", "141"};
   for (uint32_t expansion : {1u, 2u, 3u}) {
     std::string inserts = "000111";
     do {
@@ -432,17 +433,70 @@ TEST(CuckooChainTest, EveryLegalOrderPreservesDuplicateMultiplicity) {
 
 TEST(CuckooChainTest, RejectedCollisionContributesNoOccurrence) {
   CuckooChain chain(1, 1, 20, 2, 2);
-  ASSERT_TRUE(chain.Add(ToSpan("0")).has_value());
-  ASSERT_TRUE(chain.Add(ToSpan("775")).has_value());
-  ASSERT_FALSE(chain.Add(ToSpan("775")).has_value());
+  ASSERT_TRUE(chain.Add(ToSpan("57")).has_value());
+  ASSERT_TRUE(chain.Add(ToSpan("141")).has_value());
+  ASSERT_FALSE(chain.Add(ToSpan("141")).has_value());
   ASSERT_EQ(chain.TotalItems(), 2u);
-  ASSERT_TRUE(chain.Delete(ToSpan("775")));
-  EXPECT_TRUE(chain.Contains(ToSpan("0")));
-  EXPECT_EQ(chain.Count(ToSpan("0")), 1u);
-  ASSERT_TRUE(chain.Add(ToSpan("775")).has_value());
-  ASSERT_TRUE(chain.Delete(ToSpan("0")));
-  EXPECT_EQ(chain.Count(ToSpan("775")), 1u);
+  ASSERT_TRUE(chain.Delete(ToSpan("141")));
+  EXPECT_TRUE(chain.Contains(ToSpan("57")));
+  EXPECT_EQ(chain.Count(ToSpan("57")), 1u);
+  ASSERT_TRUE(chain.Add(ToSpan("141")).has_value());
+  ASSERT_TRUE(chain.Delete(ToSpan("57")));
+  EXPECT_EQ(chain.Count(ToSpan("141")), 1u);
   EXPECT_EQ(chain.TotalItems(), 3u);
   EXPECT_EQ(chain.TotalDeleted(), 2u);
   EXPECT_TRUE(chain.HasConsistentItemCount());
+}
+
+// These pairs gave byte-identical v1 snapshots despite differing multiplicities.
+TEST(CuckooChainTest, DistinguishesOneFromFiveForBothV1CollisionPairs) {
+  auto check = [](int target, std::initializer_list<int> sequence, uint64_t expected) {
+    CuckooChain chain(16384, 4, 20, 2, 32);
+    const std::string prefix = "p:20261230:";
+    for (int id : sequence) ASSERT_TRUE(chain.Add(ToSpan(prefix + std::to_string(id))).has_value());
+    const std::string item = prefix + std::to_string(target);
+    EXPECT_EQ(chain.Count(ToSpan(item)), expected) << target;
+    ASSERT_TRUE(chain.Delete(ToSpan(item)));
+    EXPECT_EQ(chain.Count(ToSpan(item)), expected - 1) << target;
+  };
+  check(490, {490, 815, 815, 815, 815}, 1);
+  check(490, {490, 490, 490, 490, 490}, 5);
+  check(9824, {490, 815, 490, 815, 8874, 8874, 8874, 9824}, 1);
+  check(9824, {8874, 8874, 8874, 9824, 9824, 9824, 9824, 9824}, 5);
+}
+
+TEST(CuckooChainTest, AdditionalSeedsMeetQ1GrowPositiveBudget) {
+  // Independent multiset: each p:seed:i is inserted once, and i < 1024 twice.
+  // Include all 100 follow-up seeds, six of which exceeded the v1 budget.
+  std::array<size_t, 4> maxima{};
+  for (int seed = 20261232; seed <= 20261331; ++seed) {
+    SCOPED_TRACE(seed);
+    CuckooChain chain(16384, 4, 20, 2, 32);
+    std::vector<std::string> items;
+    const std::string prefix = "p:" + std::to_string(seed) + ":";
+    for (int i = 0; i < 19456; ++i) items.push_back(prefix + std::to_string(i));
+    for (size_t i = 0; i < 20480; ++i) {
+      const auto id = i < 8192 ? i : (i < 9216 ? i - 8192 : i - 1024);
+      ASSERT_TRUE(chain.Add(ToSpan(items[id])).has_value());
+    }
+    ASSERT_EQ(chain.NumLayers(), 2u);
+    ASSERT_EQ(chain.TotalItems(), 20480u);
+    size_t aboveOne = 0;
+    uint64_t maxError = 0;
+    for (size_t i = 0; i < items.size(); ++i) {
+      const uint64_t exact = i < 1024 ? 2 : 1;
+      const auto item = ToSpan(items[i]);
+      ASSERT_TRUE(chain.Contains(item)) << items[i];
+      const uint64_t count = chain.Count(item);
+      ASSERT_GE(count, exact) << items[i];
+      ASSERT_LE(count - exact, 3u) << items[i];
+      maxError = std::max(maxError, count - exact);
+      if (count - exact > 1) ++aboveOne;
+    }
+    ASSERT_LE(100 * aboveOne, items.size());
+    ++maxima[maxError];
+  }
+  for (size_t i = 0; i < maxima.size(); ++i) {
+    RecordProperty("seedsWithMaxError" + std::to_string(i), static_cast<int>(maxima[i]));
+  }
 }

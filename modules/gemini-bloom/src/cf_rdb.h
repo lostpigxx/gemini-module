@@ -22,7 +22,8 @@ extern ValkeyModuleType* CuckooType;
 // RDB encoding version. This is a private wire format (command-level
 // compatibility only, per project decision — no byte-format compatibility
 // with any external cuckoo filter implementation is required).
-constexpr int kCfEncVerCurrent = 1;
+// v1 stored only the low byte. Rebuild from source data before upgrade.
+constexpr int kCfEncVerCurrent = 2;
 
 // Redis Module type callbacks
 void* RdbLoadCuckoo(ValkeyModuleIO* rdb, int encver);
@@ -39,8 +40,12 @@ int DefragCuckoo(ValkeyModuleDefragCtx* ctx, ValkeyModuleString* key, void** val
 // --- SCANDUMP / LOADCHUNK wire format ---
 // Private cursor protocol, structurally similar to BF.SCANDUMP/BF.LOADCHUNK
 // but independently formatted (no byte-format compatibility requirement).
+// The extra field also makes every v2 header length distinct from v1.
+// Like the other packed header fields, the marker uses native endianness.
+constexpr uint32_t kCfWireFormat = 0x32464347u;  // GCF2 on little-endian systems
 #pragma pack(push, 1)
 struct CfWireHeader {
+  uint32_t format = kCfWireFormat;
   uint64_t totalItems;
   uint64_t totalDeleted;
   uint32_t numLayers;
