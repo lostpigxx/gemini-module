@@ -426,7 +426,9 @@ bash ci/run_full_soak.sh smoke --profile cluster-failover --seed 20261229 --keep
 
 **2026-12-30 · C2 · `codex/c2-failover-regression`**　从 `823c405` 验证分片恢复后的 JSON、BF、CMS、Bitmap 和原生 HASH。[Linux ARM64 结果、摘要和未验证项](#c2-分片恢复回归)。固定回归及误确认反例已验证，真实故障仍复现回退，三库 Cluster 继续阻塞。
 
-**2026-12-30 · C2 · [#220 复审修复](https://github.com/lostpigxx/gemini-module/pull/220#issuecomment-8207474696)**　Linux ARM64、Valkey 9.1.5、redis-py 6.1.0，复用上文九库构建中的单库。基于 `77d4c4d` 的临时副本在三主三从 `json --no-promotion --wait` 的第 3 批只把 JSON.SET 值改为 `[`。旧版收到解析错误、INCR 3、WAIT 1，双端 JSON 2、计数 3，却确认到 3 并退出 0。修复后相同回复只确认到 2，保留拒绝原因并退出 1。反向让 INCR 参数错误时，JSON 3、计数 2。Bloom 同批返回 BF 新增、其 INCR 报错、CMS 9、其 INCR 3。这两组也停在前缀 2 并退出 1。正常对照 401 批全部确认。实测副本明确拒绝 WAIT，发生 CLUSTERDOWN 时主节点仍可返回 WAIT 1，均不能确认已被拒绝的写。合法重定向也不能掩盖非法 WAIT 值或其他 WAIT 错误。真实换主复验仍触发 JSON、BF、CMS、Bitmap 和原生 HASH 回退，三库 Cluster 继续阻塞。未重跑九库混合、其他架构及成品验收。
+**2026-12-30 · C2 · [#220 复审修复](https://github.com/lostpigxx/gemini-module/pull/220#issuecomment-8207474696)**　Linux ARM64、Valkey 9.1.5、redis-py 6.1.0，复用上文九库构建中的单库。基于 `77d4c4d` 的临时副本在三主三从 `json --no-promotion --wait` 的第 3 批只把 JSON.SET 值改为 `[`。旧版收到解析错误、INCR 3、WAIT 1，双端 JSON 2、计数 3，却确认到 3 并退出 0。修复后相同回复只确认到 2，保留拒绝原因并退出 1。反向让 INCR 参数错误时，JSON 3、计数 2。Bloom 同批返回 BF 新增、其 INCR 报错、CMS 9、其 INCR 3。这两组也停在前缀 2 并退出 1。正常对照 401 批全部确认。实测副本明确拒绝 WAIT，发生 CLUSTERDOWN 时主节点仍可返回 WAIT 1，均不能确认已被拒绝的写。合法重定向也不能掩盖非法 WAIT 值或其他 WAIT 错误。真实换主复验仍触发 JSON、BF、CMS、Bitmap 和原生 HASH 回退，三库 Cluster 继续阻塞。此阶段尚未重跑九库混合。
+
+**2026-12-30 · C2 · #220 合并前复验**　临时合并主线 `4d7b6e2` 和 `fa6ec78`（树 `e67583b2da9d3951830276a6e0c871cef6a45b85`），复用 `4d7b6e2` 全新构建的九库 Release。Linux ARM64、2 CPU、3 GiB、Valkey 9.1.5、redis-py 6.1.0、RESP2，种子 `20261229`。[原始混合场景](soak/outage-evidence.md#环境和复现)通过一次（暂停 1 次）。仅暂停对照计划 5 次，第 3 次恢复后工作线程在仍存活的 `bf:vol:19` 上未命中 `item@19:v42`，测试失败。缺少逐命令确认证据，不能归因于 BF 算法。单库反例在第 3 批分别让 JSON.SET、INCR、CMS.INCRBY、BF.ADD 被拒，四次 WAIT 均返回 1，确认前缀均停在 2，探针均正确判为失败。三库 Cluster 继续阻塞，未验其他架构及成品。
 
 按发生顺序追加。每行填入日期、任务编号与模块、PR 或提交、环境与产物摘要、结果、未验证项及下一步。验收报告按架构、拓扑、协议及数据结构给出明细。后续决策以最新记录为准。
 
