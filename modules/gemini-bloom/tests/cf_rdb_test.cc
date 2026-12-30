@@ -20,6 +20,7 @@ extern "C" {
 #include <cstring>
 #include <new>
 #include <string>
+#include <utility>
 #include <vector>
 
 // Install mock IO before any tests.
@@ -720,4 +721,21 @@ TEST(CfRdb, DigestCuckooCoversMaxExpansions) {
 
   DestroyChain(c1);
   DestroyChain(c2);
+}
+
+TEST(CfRdb, LegalDeleteUsesBucketResolutionEvenForUnorderedLayers) {
+  CuckooChain chain(1, 1, 20, 2, 32);
+  ASSERT_TRUE(chain.Add(ToSpan("0")).has_value());
+  ASSERT_TRUE(chain.Add(ToSpan("775")).has_value());
+  ASSERT_EQ(chain.NumLayers(), 2u);
+  // The v1 format allows any order of power-of-two bucket counts. A
+  // newest-first deletion would now take the coarser match for "775".
+  std::swap(chain.Layers()[0], chain.Layers()[1]);
+  auto* loaded = CfRdbRoundTrip(&chain, kCfEncVerCurrent);
+  ASSERT_NE(loaded, nullptr);
+  EXPECT_TRUE(loaded->Delete(ToSpan("775")));
+  EXPECT_TRUE(loaded->Contains(ToSpan("0")));
+  EXPECT_EQ(loaded->Count(ToSpan("0")), 1u);
+  EXPECT_TRUE(loaded->HasConsistentItemCount());
+  DestroyChain(loaded);
 }

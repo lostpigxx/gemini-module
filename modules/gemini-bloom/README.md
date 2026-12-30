@@ -50,6 +50,11 @@ Probabilistic data structures for **Valkey 9.1.5+**, bundled into a single `gemi
 
 Both `CF.EXISTS` and `CF.MEXISTS` return zero per item for missing keys and keys of another type.
 
+Call `CF.DEL` only for an item with a known outstanding successful insertion. Fingerprint collisions
+can make `CF.EXISTS` return a false positive or inflate `CF.COUNT`. Deleting an absent item on the
+strength of either reply can remove another item's fingerprint. A successful `CF.ADDNX` or
+`CF.INSERTNX` contributes a copy only when its item reply is 1.
+
 `CF.INFO` reports `Number of items inserted` as a **cumulative** counter (it does not decrease on
 `CF.DEL`, unlike RedisBloom 2.6.25 which reports remaining live items).
 

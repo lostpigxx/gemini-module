@@ -35,7 +35,7 @@ public:
   // (or expansion_ == 0, i.e. fixed-size mode) — insert failed entirely.
   std::optional<bool> Add(std::span<const std::byte> item);
   bool Contains(std::span<const std::byte> item) const;
-  // Deletes one matching copy from the first layer that has it.
+  // Requires a live occurrence. Delete one match at the finest bucket resolution.
   bool Delete(std::span<const std::byte> item);
   // Sum of matching-fingerprint counts across all layers.
   uint64_t Count(std::span<const std::byte> item) const;

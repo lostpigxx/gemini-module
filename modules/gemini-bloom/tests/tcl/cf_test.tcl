@@ -699,40 +699,64 @@ test_assert "SCANDUMP/LOADCHUNK preserves binary chunk payloads" {
 puts "\n=== LOADCHUNK half-restore safety ==="
 
 proc reject_changed_dump {} {
-  r DEL cf_changing cf_inconsistent
-  r CF.RESERVE cf_changing 100
-  r CF.ADD cf_changing first
-  r CF.LOADCHUNK cf_inconsistent {*}[r CF.SCANDUMP cf_changing 0]
-  r CF.ADD cf_changing second
-  if {![catch {r CF.LOADCHUNK cf_inconsistent {*}[r CF.SCANDUMP cf_changing 1]} err] ||
-      ![string match "*item count does not match*" $err]} {
-    error "Expected an inconsistent import to fail, got $err"
+  foreach {capacity last} {2 1 1 2} {
+    r DEL cf_changing cf_inconsistent
+    r CF.RESERVE cf_changing $capacity BUCKETSIZE 1 EXPANSION 2
+    # Both layouts have two buckets in the final layer. For the two-layer
+    # case, fill a one-bucket filter first and restore its first layer.
+    if {$last == 2} { r CF.ADD cf_changing 0 }
+    r CF.ADD cf_changing 775
+    r CF.LOADCHUNK cf_inconsistent {*}[r CF.SCANDUMP cf_changing 0]
+    if {$last == 2} { r CF.LOADCHUNK cf_inconsistent {*}[r CF.SCANDUMP cf_changing 1] }
+    # The two items occupy disjoint buckets in the final layer.
+    r CF.ADD cf_changing 0
+    if {![catch {r CF.LOADCHUNK cf_inconsistent {*}[r CF.SCANDUMP cf_changing $last]} err] ||
+        ![string match "*item count does not match*" $err]} {
+      error "Expected an inconsistent import to fail, got $err"
+    }
+    if {[r EXISTS cf_inconsistent]} { error "Rejected import left a destination key" }
   }
-  if {[r EXISTS cf_inconsistent]} { error "Rejected import left a destination key" }
 }
 
 proc copy_partial_cf {} {
-  r DEL cf_stable cf_partial cf_partial_copy
+  r DEL cf_stable cf_partial cf_partial_copy cf_collision cf_pending cf_pending_copy
   r CF.RESERVE cf_stable 16 EXPANSION 2
   for {set i 0} {$i < 100} {incr i} { r CF.ADD cf_stable "persist:$i" }
   r CF.DEL cf_stable persist:0
-  r CF.LOADCHUNK cf_partial {*}[r CF.SCANDUMP cf_stable 0]
-  r CF.LOADCHUNK cf_partial {*}[r CF.SCANDUMP cf_stable 1]
-  if {[r COPY cf_partial cf_partial_copy] != 1} { error "COPY failed" }
+  r CF.RESERVE cf_collision 1 BUCKETSIZE 1 MAXITERATIONS 20 EXPANSION 2
+  r CF.ADD cf_collision 0
+  r CF.ADD cf_collision 775
+  foreach {src dst} {cf_stable cf_partial cf_collision cf_pending} {
+    r CF.LOADCHUNK $dst {*}[r CF.SCANDUMP $src 0]
+    r CF.LOADCHUNK $dst {*}[r CF.SCANDUMP $src 1]
+    if {[r COPY $dst ${dst}_copy] != 1} { error "COPY failed for $dst" }
+  }
 }
 
 proc finish_partial_cf {} {
-  foreach dst {cf_partial cf_partial_copy} {
+  foreach {src dst} {
+    cf_stable cf_partial cf_stable cf_partial_copy
+    cf_collision cf_pending cf_collision cf_pending_copy
+  } {
     if {![catch {r CF.EXISTS $dst persist:1} err] || $err ne "ERR filter is being loaded"} {
       error "Lost loading state on $dst"
     }
     set cursor 2
     while {1} {
-      lassign [r CF.SCANDUMP cf_stable $cursor] cursor bytes
+      lassign [r CF.SCANDUMP $src $cursor] cursor bytes
       if {!$cursor} break
       r CF.LOADCHUNK $dst $cursor $bytes
     }
-    if {[r DEBUG DIGEST-VALUE $dst] ne [r DEBUG DIGEST-VALUE cf_stable]} { error "$dst changed during import" }
+    if {[r DEBUG DIGEST-VALUE $dst] ne [r DEBUG DIGEST-VALUE $src]} { error "$dst changed during import" }
+    if {$src eq "cf_collision"} {
+      if {[r CF.DEL $dst 775] != 1 || [r CF.EXISTS $dst 0] != 1 || [r CF.COUNT $dst 0] != 1} {
+        error "Lost survivor after completing $dst"
+      }
+      set info [r CF.INFO $dst]
+      if {[dict get $info "Number of items inserted"] != 2 || [dict get $info "Number of items deleted"] != 1} {
+        error "Wrong cumulative counts on $dst"
+      }
+    }
   }
 }
 
@@ -1071,6 +1095,11 @@ test_assert "Cuckoo data replicates to a replica" {
     if {[redis_command $rep_fd DEBUG DIGEST-VALUE cf_partial_copy] ne [r DEBUG DIGEST-VALUE cf_stable]} {
       error "Replica lost the copied import during full sync"
     }
+    foreach dst {cf_pending cf_pending_copy} {
+      if {[redis_command $rep_fd DEBUG DIGEST-VALUE $dst] ne [r DEBUG DIGEST-VALUE $dst]} {
+        error "Replica diverged after CF.DEL on $dst"
+      }
+    }
     set all_found 1
     for {set i 0} {$i < 50} {incr i} {
       set e [redis_command $rep_fd CF.EXISTS cf_repl_test "cfrepl_item_$i"]
@@ -1087,6 +1116,7 @@ test_assert "Cuckoo data replicates to a replica" {
 }
 
 test_assert "Command-based AOF rewrite preserves an incomplete Cuckoo import and its copy" {
+  reject_changed_dump
   copy_partial_cf
   r CONFIG SET aof-use-rdb-preamble no
   r CONFIG SET appendonly yes
@@ -1100,6 +1130,7 @@ test_assert "Command-based AOF rewrite preserves an incomplete Cuckoo import and
   close $redis_fd
   set port [find_free_port]
   set redis_fd [start_redis $port $::test_dir cf_tcl_test.rdb --appendonly yes --aof-use-rdb-preamble no]
+  if {[r EXISTS cf_inconsistent]} { error "Rejected import reappeared after command AOF" }
   finish_partial_cf
 }
 
