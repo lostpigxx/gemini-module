@@ -18,7 +18,9 @@ import sys
 import tempfile
 import time
 import typing
+from collections import Counter
 from fractions import Fraction
+from unittest.mock import patch
 
 if not hasattr(typing, "Self"):
     typing.Self = typing.Any  # Python 3.10 compat for redis-py 8.x
@@ -39,6 +41,7 @@ from redis.commands.search.query import Query
 from redis.commands.search.suggestion import Suggestion
 
 from bitmap_commands import check_bitmap_commands
+from json_limits import check_json_limits
 
 
 def find_free_port() -> int:
@@ -231,12 +234,12 @@ def as_json_val(v):
     return v
 
 
-def test_json_commands(r: redis.Redis, protocol: int) -> None:
+def test_json_commands(r: redis.Redis, protocol: int) -> list[dict]:
     """Replay independent commands before r.json() installs response decoders."""
     fixture = os.path.join(os.path.dirname(__file__), "fixtures", "json_commands.jsonl")
     with open(fixture, encoding="utf-8") as f:
         cases = [json.loads(line) for line in f]
-    case_count = 321
+    case_count = 420
     if [case["id"] for case in cases] != list(range(1, case_count + 1)):
         raise AssertionError(f"{fixture}: expected consecutive case IDs 1 through {case_count}")
     if len({(case["initial"], tuple(case["argv"])) for case in cases}) != len(cases):
@@ -253,12 +256,55 @@ def test_json_commands(r: redis.Redis, protocol: int) -> None:
             actual = {"error": str(exc)}
         # Failed writes must also leave the expected document behind.
         actual["after"] = r.execute_command("JSON.GET", "k")
+        if argv[0] == "JSON.MGET" and r.exists("missing"):
+            raise AssertionError(f"{label}: materialized a missing key")
         expected = case["expected"]
         # Python equates False with 0 and True with 1, even inside a list.
         if json.dumps(actual, sort_keys=True) != json.dumps(expected, sort_keys=True):
             raise AssertionError(f"{label}: expected {expected!r}, got {actual!r}")
         r.delete("k")
     print(f"  PASS: {len(cases)} gemini-json command cases [RESP{protocol}]")
+    return cases
+
+
+def check_json_coverage(r: redis.Redis, protocol: int, cases: list[dict], sdk: Counter) -> None:
+    """List only checked command inputs. Exclude setup and state verification calls."""
+    commands = set(r.execute_command("COMMAND LIST", "FILTERBY", "MODULE", "GeminiJSON"))
+    covered = {case["argv"][0] for case in cases}
+    if commands != covered or not sdk or not sdk.keys() <= commands:
+        raise AssertionError(f"RESP{protocol} JSON coverage: missing={commands - covered}, "
+                             f"unexpected={covered - commands}, SDK={sdk}")
+
+    original = Counter()
+    scenarios = {cmd: {"success": [], "miss": [], "error": []} for cmd in commands}
+    for case in cases:
+        cmd = case["argv"][0]
+        if case["id"] <= 321:
+            original[cmd] += 1
+            continue
+        scenario = case["scenario"]
+        expected = case["expected"]
+        if scenario == "miss":
+            # MERGE reports a missing parent as an error. The distinct syntax
+            # error case is still required. Neither can change this document.
+            assert expected["after"] == case["initial"], case
+            if cmd == "JSON.MERGE":
+                assert expected["error"] == "path does not exist", case
+            else:
+                assert expected["reply"] in (None, 0, [], "[]", [None, None]), case
+        else:
+            assert ("error" in expected) == (scenario == "error"), case
+        scenarios[cmd][scenario].append(str(case["id"]))
+
+    print(f"GeminiJSON RESP{protocol} coverage ({len(commands)} commands)")
+    print("| Command | First 321 (count) | Success IDs | Miss IDs | Error IDs | SDK calls |")
+    print("|---|---:|---|---|---|---:|")
+    for cmd in sorted(commands):
+        row = scenarios[cmd]
+        if not all(row.values()):
+            raise AssertionError(f"RESP{protocol} missing JSON scenario for {cmd}: {row}")
+        ids = " | ".join(", ".join(group) for group in row.values())
+        print(f"| {cmd} | {original[cmd]} | {ids} | {sdk[cmd]} |")
 
 
 def test_json_sdk(r: redis.Redis) -> None:
@@ -776,6 +822,8 @@ def test_crdt_sdk(r: redis.Redis, r_raw: redis.Redis, protocol: int) -> None:
 
 
 def run_protocol(port: int, protocol: int) -> None:
+    if not __debug__:
+        raise RuntimeError("SDK checks require Python assertions")
     print(f"\n--- Running redis-py {redis.__version__} SDK compat (RESP{protocol}) ---")
     r = redis.Redis(
         host="127.0.0.1",
@@ -795,8 +843,11 @@ def run_protocol(port: int, protocol: int) -> None:
         test_bloom_sdk(r)
         test_tdigest_reads(r_raw, protocol)
         print(f"  PASS: gemini-bloom SDK (BF/CF/CMS/TopK/T-Digest) [RESP{protocol}]")
-        test_json_commands(r, protocol)
-        test_json_sdk(r)
+        cases = test_json_commands(r, protocol)
+        check_json_limits(r, protocol)
+        with patch.object(r, "execute_command", wraps=r.execute_command) as calls:
+            test_json_sdk(r)
+        check_json_coverage(r, protocol, cases, Counter(call.args[0] for call in calls.call_args_list))
         print(f"  PASS: gemini-json SDK (JSON.*) [RESP{protocol}]")
         test_search_sdk(r)
         print(f"  PASS: gemini-search SDK (FT.* ON HASH & ON JSON) [RESP{protocol}]")

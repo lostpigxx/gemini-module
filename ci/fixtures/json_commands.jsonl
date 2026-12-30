@@ -319,3 +319,102 @@
 {"id":319,"initial":"[{\"a\":1}]","argv":["JSON.MSET","k","$","[{\"a\":1}]","k","$[1].b","9"],"expected":{"reply":null,"after":"[{\"a\":1}]"}}
 {"id":320,"initial":"[{\"a\":1}]","argv":["JSON.SET","k","$[1].b","9"],"expected":{"reply":null,"after":"[{\"a\":1}]"}}
 {"id":321,"initial":"[[1,2]]","argv":["JSON.MSET","k","$","[[1,2]]","k","$[*][5]","9"],"expected":{"error":"wrong static path","after":"[[1,2]]"}}
+{"id":322,"scenario":"success","initial":"{\"x\":[1]}","argv":["JSON.ARRAPPEND","k","$.x","2","3"],"expected":{"after":"{\"x\":[1,2,3]}","reply":[3]}}
+{"id":323,"scenario":"miss","initial":"{\"x\":[1]}","argv":["JSON.ARRAPPEND","k","$.missing","2","3"],"expected":{"after":"{\"x\":[1]}","reply":[]}}
+{"id":324,"scenario":"error","initial":"{\"x\":[1]}","argv":["JSON.ARRAPPEND","k","$..","2","3"],"expected":{"after":"{\"x\":[1]}","error":"expected key after '..'"}}
+{"id":325,"scenario":"success","initial":"{\"x\":[1,2]}","argv":["JSON.ARRINDEX","k","$.x","2"],"expected":{"after":"{\"x\":[1,2]}","reply":[1]}}
+{"id":326,"scenario":"miss","initial":"{\"x\":[1,2]}","argv":["JSON.ARRINDEX","k","$.missing","2"],"expected":{"after":"{\"x\":[1,2]}","reply":[]}}
+{"id":327,"scenario":"error","initial":"{\"x\":[1,2]}","argv":["JSON.ARRINDEX","k","$..","2"],"expected":{"after":"{\"x\":[1,2]}","error":"expected key after '..'"}}
+{"id":328,"scenario":"success","initial":"{\"x\":[1,3]}","argv":["JSON.ARRINSERT","k","$.x","-1","2"],"expected":{"after":"{\"x\":[1,2,3]}","reply":[3]}}
+{"id":329,"scenario":"miss","initial":"{\"x\":[1,3]}","argv":["JSON.ARRINSERT","k","$.missing","-1","2"],"expected":{"after":"{\"x\":[1,3]}","reply":[]}}
+{"id":330,"scenario":"error","initial":"{\"x\":[1,3]}","argv":["JSON.ARRINSERT","k","$..","-1","2"],"expected":{"after":"{\"x\":[1,3]}","error":"expected key after '..'"}}
+{"id":331,"scenario":"success","initial":"{\"x\":[1,2]}","argv":["JSON.ARRLEN","k","$.x"],"expected":{"after":"{\"x\":[1,2]}","reply":[2]}}
+{"id":332,"scenario":"miss","initial":"{\"x\":[1,2]}","argv":["JSON.ARRLEN","k","$.missing"],"expected":{"after":"{\"x\":[1,2]}","reply":[]}}
+{"id":333,"scenario":"error","initial":"{\"x\":[1,2]}","argv":["JSON.ARRLEN","k","$.."],"expected":{"after":"{\"x\":[1,2]}","error":"expected key after '..'"}}
+{"id":334,"scenario":"success","initial":"{\"x\":[1,2]}","argv":["JSON.ARRPOP","k","$.x","-1"],"expected":{"after":"{\"x\":[1]}","reply":["2"]}}
+{"id":335,"scenario":"miss","initial":"{\"x\":[1,2]}","argv":["JSON.ARRPOP","k","$.missing","-1"],"expected":{"after":"{\"x\":[1,2]}","reply":[]}}
+{"id":336,"scenario":"error","initial":"{\"x\":[1,2]}","argv":["JSON.ARRPOP","k","$..","-1"],"expected":{"after":"{\"x\":[1,2]}","error":"expected key after '..'"}}
+{"id":337,"scenario":"success","initial":"{\"x\":[1,2,3]}","argv":["JSON.ARRTRIM","k","$.x","-2","-1"],"expected":{"after":"{\"x\":[2,3]}","reply":[2]}}
+{"id":338,"scenario":"miss","initial":"{\"x\":[1,2,3]}","argv":["JSON.ARRTRIM","k","$.missing","-2","-1"],"expected":{"after":"{\"x\":[1,2,3]}","reply":[]}}
+{"id":339,"scenario":"error","initial":"{\"x\":[1,2,3]}","argv":["JSON.ARRTRIM","k","$..","-2","-1"],"expected":{"after":"{\"x\":[1,2,3]}","error":"expected key after '..'"}}
+{"id":340,"scenario":"success","initial":"{\"x\":[1]}","argv":["JSON.CLEAR","k","$.x"],"expected":{"after":"{\"x\":[]}","reply":1}}
+{"id":341,"scenario":"miss","initial":"{\"x\":[1]}","argv":["JSON.CLEAR","k","$.missing"],"expected":{"after":"{\"x\":[1]}","reply":0}}
+{"id":342,"scenario":"error","initial":"{\"x\":[1]}","argv":["JSON.CLEAR","k","$.."],"expected":{"after":"{\"x\":[1]}","error":"expected key after '..'"}}
+{"id":343,"scenario":"success","initial":"{\"x\":[1]}","argv":["JSON.DEBUG","DEPTH","k","$.x"],"expected":{"after":"{\"x\":[1]}","reply":[1]}}
+{"id":344,"scenario":"miss","initial":"{\"x\":[1]}","argv":["JSON.DEBUG","DEPTH","k","$.missing"],"expected":{"after":"{\"x\":[1]}","reply":[]}}
+{"id":345,"scenario":"error","initial":"{\"x\":[1]}","argv":["JSON.DEBUG","DEPTH","k","$.."],"expected":{"after":"{\"x\":[1]}","error":"expected key after '..'"}}
+{"id":346,"scenario":"success","initial":"{\"x\":1}","argv":["JSON.DEL","k","$.x"],"expected":{"after":null,"reply":1}}
+{"id":347,"scenario":"miss","initial":"{\"x\":1}","argv":["JSON.DEL","k","$.missing"],"expected":{"after":"{\"x\":1}","reply":0}}
+{"id":348,"scenario":"error","initial":"{\"x\":1}","argv":["JSON.DEL","k","$.."],"expected":{"after":"{\"x\":1}","error":"expected key after '..'"}}
+{"id":349,"scenario":"success","initial":"{\"x\":1}","argv":["JSON.FORGET","k","$.x"],"expected":{"after":null,"reply":1}}
+{"id":350,"scenario":"miss","initial":"{\"x\":1}","argv":["JSON.FORGET","k","$.missing"],"expected":{"after":"{\"x\":1}","reply":0}}
+{"id":351,"scenario":"error","initial":"{\"x\":1}","argv":["JSON.FORGET","k","$.."],"expected":{"after":"{\"x\":1}","error":"expected key after '..'"}}
+{"id":352,"scenario":"success","initial":"{\"x\":1}","argv":["JSON.GET","k","$.x"],"expected":{"after":"{\"x\":1}","reply":"[1]"}}
+{"id":353,"scenario":"miss","initial":"{\"x\":1}","argv":["JSON.GET","k","$.missing"],"expected":{"after":"{\"x\":1}","reply":"[]"}}
+{"id":354,"scenario":"error","initial":"{\"x\":1}","argv":["JSON.GET","k","$.."],"expected":{"after":"{\"x\":1}","error":"expected key after '..'"}}
+{"id":355,"scenario":"success","initial":"{\"x\":{\"a\":1}}","argv":["JSON.MERGE","k","$.x","{\"a\":null,\"b\":2}"],"expected":{"after":"{\"x\":{\"b\":2}}","reply":"OK"}}
+{"id":356,"scenario":"miss","initial":"{\"x\":{\"a\":1}}","argv":["JSON.MERGE","k","$.missing.a","{\"a\":null,\"b\":2}"],"expected":{"after":"{\"x\":{\"a\":1}}","error":"path does not exist"}}
+{"id":357,"scenario":"success","initial":"{\"x\":{\"a\":1}}","argv":["JSON.MERGE","k","$.x","{}"],"expected":{"after":"{\"x\":{\"a\":1}}","reply":"OK"}}
+{"id":358,"scenario":"error","initial":"{\"x\":{\"a\":1}}","argv":["JSON.MERGE","k","$..","{\"a\":null,\"b\":2}"],"expected":{"after":"{\"x\":{\"a\":1}}","error":"expected key after '..'"}}
+{"id":359,"scenario":"success","initial":"{\"x\":1}","argv":["JSON.MGET","k","missing","$.x"],"expected":{"after":"{\"x\":1}","reply":["[1]",null]}}
+{"id":360,"scenario":"miss","initial":"{\"x\":1}","argv":["JSON.MGET","k","missing","$.missing"],"expected":{"after":"{\"x\":1}","reply":[null,null]}}
+{"id":361,"scenario":"error","initial":"{\"x\":1}","argv":["JSON.MGET","k","missing","$.."],"expected":{"after":"{\"x\":1}","error":"expected key after '..'"}}
+{"id":362,"scenario":"success","initial":"{\"x\":1}","argv":["JSON.MSET","k","$.x","2"],"expected":{"after":"{\"x\":2}","reply":"OK"}}
+{"id":363,"scenario":"miss","initial":"{\"x\":1}","argv":["JSON.MSET","k","$.missing.a","2"],"expected":{"after":"{\"x\":1}","reply":null}}
+{"id":364,"scenario":"error","initial":"{\"x\":1}","argv":["JSON.MSET","k","$..","2"],"expected":{"after":"{\"x\":1}","error":"expected key after '..'"}}
+{"id":365,"scenario":"success","initial":"{\"x\":9007199254740992}","argv":["JSON.NUMINCRBY","k","$.x","1"],"expected":{"after":"{\"x\":9007199254740993}","reply":"[9007199254740993]"}}
+{"id":366,"scenario":"miss","initial":"{\"x\":9007199254740992}","argv":["JSON.NUMINCRBY","k","$.missing","1"],"expected":{"after":"{\"x\":9007199254740992}","reply":"[]"}}
+{"id":367,"scenario":"error","initial":"{\"x\":9007199254740992}","argv":["JSON.NUMINCRBY","k","$..","1"],"expected":{"after":"{\"x\":9007199254740992}","error":"expected key after '..'"}}
+{"id":368,"scenario":"success","initial":"{\"x\":1.5}","argv":["JSON.NUMMULTBY","k","$.x","2"],"expected":{"after":"{\"x\":3.0}","reply":"[3.0]"}}
+{"id":369,"scenario":"miss","initial":"{\"x\":1.5}","argv":["JSON.NUMMULTBY","k","$.missing","2"],"expected":{"after":"{\"x\":1.5}","reply":"[]"}}
+{"id":370,"scenario":"error","initial":"{\"x\":1.5}","argv":["JSON.NUMMULTBY","k","$..","2"],"expected":{"after":"{\"x\":1.5}","error":"expected key after '..'"}}
+{"id":371,"scenario":"success","initial":"{\"x\":{\"a\":1}}","argv":["JSON.OBJKEYS","k","$.x"],"expected":{"after":"{\"x\":{\"a\":1}}","reply":[["a"]]}}
+{"id":372,"scenario":"miss","initial":"{\"x\":{\"a\":1}}","argv":["JSON.OBJKEYS","k","$.missing"],"expected":{"after":"{\"x\":{\"a\":1}}","reply":[]}}
+{"id":373,"scenario":"error","initial":"{\"x\":{\"a\":1}}","argv":["JSON.OBJKEYS","k","$.."],"expected":{"after":"{\"x\":{\"a\":1}}","error":"expected key after '..'"}}
+{"id":374,"scenario":"success","initial":"{\"x\":{\"a\":1}}","argv":["JSON.OBJLEN","k","$.x"],"expected":{"after":"{\"x\":{\"a\":1}}","reply":[1]}}
+{"id":375,"scenario":"miss","initial":"{\"x\":{\"a\":1}}","argv":["JSON.OBJLEN","k","$.missing"],"expected":{"after":"{\"x\":{\"a\":1}}","reply":[]}}
+{"id":376,"scenario":"error","initial":"{\"x\":{\"a\":1}}","argv":["JSON.OBJLEN","k","$.."],"expected":{"after":"{\"x\":{\"a\":1}}","error":"expected key after '..'"}}
+{"id":377,"scenario":"success","initial":"{\"x\":[1,2.0,true,null]}","argv":["JSON.RESP","k","$.x"],"expected":{"after":"{\"x\":[1,2.0,true,null]}","reply":[["[",1,"2.0","true",null]]}}
+{"id":378,"scenario":"miss","initial":"{\"x\":[1,2.0,true,null]}","argv":["JSON.RESP","k","$.missing"],"expected":{"after":"{\"x\":[1,2.0,true,null]}","reply":[]}}
+{"id":379,"scenario":"error","initial":"{\"x\":[1,2.0,true,null]}","argv":["JSON.RESP","k","$.."],"expected":{"after":"{\"x\":[1,2.0,true,null]}","error":"expected key after '..'"}}
+{"id":380,"scenario":"success","initial":"{\"x\":1}","argv":["JSON.SET","k","$.x","2","XX"],"expected":{"after":"{\"x\":2}","reply":"OK"}}
+{"id":381,"scenario":"miss","initial":"{\"x\":1}","argv":["JSON.SET","k","$.missing","2","XX"],"expected":{"after":"{\"x\":1}","reply":null}}
+{"id":382,"scenario":"error","initial":"{\"x\":1}","argv":["JSON.SET","k","$..","2","XX"],"expected":{"after":"{\"x\":1}","error":"expected key after '..'"}}
+{"id":383,"scenario":"success","initial":"{\"x\":\"a\"}","argv":["JSON.STRAPPEND","k","$.x","\"b\""],"expected":{"after":"{\"x\":\"ab\"}","reply":[2]}}
+{"id":384,"scenario":"miss","initial":"{\"x\":\"a\"}","argv":["JSON.STRAPPEND","k","$.missing","\"b\""],"expected":{"after":"{\"x\":\"a\"}","reply":[]}}
+{"id":385,"scenario":"error","initial":"{\"x\":\"a\"}","argv":["JSON.STRAPPEND","k","$..","\"b\""],"expected":{"after":"{\"x\":\"a\"}","error":"expected key after '..'"}}
+{"id":386,"scenario":"success","initial":"{\"x\":\"a\"}","argv":["JSON.STRLEN","k","$.x"],"expected":{"after":"{\"x\":\"a\"}","reply":[1]}}
+{"id":387,"scenario":"miss","initial":"{\"x\":\"a\"}","argv":["JSON.STRLEN","k","$.missing"],"expected":{"after":"{\"x\":\"a\"}","reply":[]}}
+{"id":388,"scenario":"error","initial":"{\"x\":\"a\"}","argv":["JSON.STRLEN","k","$.."],"expected":{"after":"{\"x\":\"a\"}","error":"expected key after '..'"}}
+{"id":389,"scenario":"success","initial":"{\"x\":true}","argv":["JSON.TOGGLE","k","$.x"],"expected":{"after":"{\"x\":false}","reply":[0]}}
+{"id":390,"scenario":"miss","initial":"{\"x\":true}","argv":["JSON.TOGGLE","k","$.missing"],"expected":{"after":"{\"x\":true}","reply":[]}}
+{"id":391,"scenario":"error","initial":"{\"x\":true}","argv":["JSON.TOGGLE","k","$.."],"expected":{"after":"{\"x\":true}","error":"expected key after '..'"}}
+{"id":392,"scenario":"success","initial":"{\"x\":2.0}","argv":["JSON.TYPE","k","$.x"],"expected":{"after":"{\"x\":2.0}","reply":["number"]}}
+{"id":393,"scenario":"miss","initial":"{\"x\":2.0}","argv":["JSON.TYPE","k","$.missing"],"expected":{"after":"{\"x\":2.0}","reply":[]}}
+{"id":394,"scenario":"error","initial":"{\"x\":2.0}","argv":["JSON.TYPE","k","$.."],"expected":{"after":"{\"x\":2.0}","error":"expected key after '..'"}}
+{"id":395,"scenario":"success","initial":"[7,1.0,18446744073709551615]","argv":["JSON.DEBUG","FIELDS","k","."],"expected":{"after":"[7,1.0,18446744073709551615]","reply":3}}
+{"id":396,"scenario":"success","initial":"[7,1.0,18446744073709551615]","argv":["JSON.DEBUG","MEMORY","k","$[0]"],"expected":{"after":"[7,1.0,18446744073709551615]","reply":[16]}}
+{"id":397,"scenario":"success","initial":"[7,1.0,18446744073709551615]","argv":["JSON.DEBUG","HELP"],"expected":{"after":"[7,1.0,18446744073709551615]","reply":["JSON.DEBUG MEMORY <key> [path] - report memory usage","JSON.DEBUG DEPTH <key> [path] - report nesting depth","JSON.DEBUG FIELDS <key> [path] - report total field/element count","JSON.DEBUG HELP - show help"]}}
+{"id":398,"scenario":"error","initial":"[7,1.0,18446744073709551615]","argv":["JSON.DEBUG","UNKNOWN","k"],"expected":{"after":"[7,1.0,18446744073709551615]","error":"unknown JSON.DEBUG subcommand"}}
+{"id":399,"scenario":"success","initial":"[7,1.0,18446744073709551615]","argv":["JSON.GET","k",".[0]"],"expected":{"after":"[7,1.0,18446744073709551615]","reply":"7"}}
+{"id":400,"scenario":"success","initial":"[7,1.0,18446744073709551615]","argv":["JSON.GET","k","$[0]"],"expected":{"after":"[7,1.0,18446744073709551615]","reply":"[7]"}}
+{"id":401,"scenario":"success","initial":"[7,1.0,18446744073709551615]","argv":["JSON.GET","k","$[-4,-3,-1,-1]"],"expected":{"after":"[7,1.0,18446744073709551615]","reply":"[7,7,18446744073709551615,18446744073709551615]"}}
+{"id":402,"scenario":"success","initial":"[7,1.0,18446744073709551615]","argv":["JSON.RESP","k","$[*]"],"expected":{"after":"[7,1.0,18446744073709551615]","reply":[7,"1.0","18446744073709551615"]}}
+{"id":403,"scenario":"success","initial":"[7,1.0,18446744073709551615]","argv":["JSON.TYPE","k","$[*]"],"expected":{"after":"[7,1.0,18446744073709551615]","reply":["integer","number","integer"]}}
+{"id":404,"scenario":"success","initial":"[1,3]","argv":["JSON.NUMMULTBY","k","$[0,0]","2"],"expected":{"after":"[2,3]","reply":"[2,2]"}}
+{"id":405,"scenario":"success","initial":"[9007199254740992,9007199254740993]","argv":["JSON.GET","k","$[?(@ == 9007199254740993)]"],"expected":{"after":"[9007199254740992,9007199254740993]","reply":"[9007199254740993]"}}
+{"id":406,"scenario":"success","initial":"[1,2,3]","argv":["JSON.ARRPOP","k","$","-4"],"expected":{"after":"[2,3]","reply":["1"]}}
+{"id":407,"scenario":"success","initial":"[\"^a$\",\"a\",\"b\",\"ab\",\"cab\"]","argv":["JSON.GET","k","$[?(match(@,\"^a$\"))]"],"expected":{"after":"[\"^a$\",\"a\",\"b\",\"ab\",\"cab\"]","reply":"[\"^a$\"]"}}
+{"id":408,"scenario":"success","initial":"[\"^a$\",\"a\",\"b\",\"ab\",\"cab\"]","argv":["JSON.GET","k","$[?(search(@,\"$\"))]"],"expected":{"after":"[\"^a$\",\"a\",\"b\",\"ab\",\"cab\"]","reply":"[\"^a$\"]"}}
+{"id":409,"scenario":"success","initial":"[\"^a$\",\"a\",\"b\",\"ab\",\"cab\"]","argv":["JSON.GET","k","$[?(@ =~ \"^a$\")]"],"expected":{"after":"[\"^a$\",\"a\",\"b\",\"ab\",\"cab\"]","reply":"[\"a\"]"}}
+{"id":410,"scenario":"success","initial":"[\"axb\",\"a\\u0000b\",\"a\\nb\",\"a\\rb\"]","argv":["JSON.GET","k","$[?(match(@,\"a.b\"))]"],"expected":{"after":"[\"axb\",\"a\\u0000b\",\"a\\nb\",\"a\\rb\"]","reply":"[\"axb\",\"a\\u0000b\"]"}}
+{"id":411,"scenario":"success","initial":"[\"^a$\",\"a\",\"b\",\"ab\",\"cab\"]","argv":["JSON.GET","k","$[?(match(@,\"ab\"))]"],"expected":{"after":"[\"^a$\",\"a\",\"b\",\"ab\",\"cab\"]","reply":"[\"ab\"]"}}
+{"id":412,"scenario":"success","initial":"[\"^a$\",\"a\",\"b\",\"ab\",\"cab\"]","argv":["JSON.GET","k","$[?(search(@,\"ab\"))]"],"expected":{"after":"[\"^a$\",\"a\",\"b\",\"ab\",\"cab\"]","reply":"[\"ab\",\"cab\"]"}}
+{"id":413,"scenario":"success","initial":"[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]","argv":["JSON.GET","k","$[?(match(@,\"a{64}\"))]"],"expected":{"after":"[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]","reply":"[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]"}}
+{"id":414,"scenario":"error","initial":"[\"^a$\",\"a\",\"b\",\"ab\",\"cab\"]","argv":["JSON.DEL","k","$[?(match(@,\"a{65}\"))]"],"expected":{"after":"[\"^a$\",\"a\",\"b\",\"ab\",\"cab\"]","error":"unsupported or oversized regex pattern"}}
+{"id":415,"scenario":"error","initial":"[\"^a$\",\"a\",\"b\",\"ab\",\"cab\"]","argv":["JSON.DEL","k","$[?(match(@,\"(a){2}\"))]"],"expected":{"after":"[\"^a$\",\"a\",\"b\",\"ab\",\"cab\"]","error":"unsupported or oversized regex pattern"}}
+{"id":416,"scenario":"error","initial":"[\"^a$\",\"a\",\"b\",\"ab\",\"cab\"]","argv":["JSON.DEL","k","$[?(match(@,\"(a)\\\\1\"))]"],"expected":{"after":"[\"^a$\",\"a\",\"b\",\"ab\",\"cab\"]","error":"unsupported or oversized regex pattern"}}
+{"id":417,"scenario":"error","initial":"[\"^a$\",\"a\",\"b\",\"ab\",\"cab\"]","argv":["JSON.DEL","k","$[?(match(@,\"\\\\p{L}+\"))]"],"expected":{"after":"[\"^a$\",\"a\",\"b\",\"ab\",\"cab\"]","error":"unsupported or oversized regex pattern"}}
+{"id":418,"scenario":"error","initial":"[\"^a$\",\"a\",\"b\",\"ab\",\"cab\"]","argv":["JSON.GET","k","$[?(match(@,\"[\"))]"],"expected":{"after":"[\"^a$\",\"a\",\"b\",\"ab\",\"cab\"]","error":"invalid regex pattern"}}
+{"id":419,"scenario":"success","initial":"[\"^a$\",\"a\",\"b\",\"ab\",\"cab\"]","argv":["JSON.GET","k","$[?(match(@,\"a\") || match(@,\"b\") || match(@,\"c\") || match(@,\"d\"))]"],"expected":{"after":"[\"^a$\",\"a\",\"b\",\"ab\",\"cab\"]","reply":"[\"a\",\"b\"]"}}
+{"id":420,"scenario":"error","initial":"[\"^a$\",\"a\",\"b\",\"ab\",\"cab\"]","argv":["JSON.DEL","k","$[?(match(@,\"a\") || match(@,\"b\") || match(@,\"c\") || match(@,\"d\") || match(@,\"e\"))]"],"expected":{"after":"[\"^a$\",\"a\",\"b\",\"ab\",\"cab\"]","error":"too many regexes in JSONPath"}}
