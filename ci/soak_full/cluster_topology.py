@@ -17,6 +17,7 @@ import redis
 from redis.cluster import RedisCluster
 
 from .config import SoakConfig
+from .outage_guard import direct
 from .topology import BaseTopology, RedisNode
 
 
@@ -375,13 +376,13 @@ class ClusterTopology(BaseTopology):
                     return port_to_shard[master_port]
         raise RuntimeError(f"Could not determine owner shard for slot {slot}")
 
-    def migrate_slot(self, slot: int, src_shard_idx: int, dst_shard_idx: int) -> int:
-        """Live-migrate all keys in `slot` from src_shard to dst_shard."""
+    def migrate_slot(self, slot: int, src_shard_idx: int, dst_shard_idx: int, *,
+                     interrupt_after_batch: bool = False) -> int:
+        """Return submitted OK-batch size. An interrupted move leaves both markers for recovery."""
         src_shard = self.shards[src_shard_idx]
         dst_shard = self.shards[dst_shard_idx]
-        src_c = src_shard.primary.connect(decode_responses=False, timeout=10.0)
-        dst_c = dst_shard.primary.connect(decode_responses=False, timeout=10.0)
-        try:
+        # Never retry an ambiguous transfer or overwrite a conflicting target.
+        with direct(src_shard.primary.port) as src_c, direct(dst_shard.primary.port) as dst_c:
             dst_c.execute_command("CLUSTER", "SETSLOT", slot, "IMPORTING", src_shard.primary_id)
             src_c.execute_command("CLUSTER", "SETSLOT", slot, "MIGRATING", dst_shard.primary_id)
             moved = 0
@@ -389,34 +390,21 @@ class ClusterTopology(BaseTopology):
                 keys = src_c.execute_command("CLUSTER", "GETKEYSINSLOT", slot, 100)
                 if not keys:
                     break
-                try:
-                    src_c.execute_command(
-                        "MIGRATE", "127.0.0.1", dst_shard.primary.port, "", 0, 5000, "REPLACE", "KEYS", *keys
-                    )
+                result = src_c.execute_command(
+                    "MIGRATE", "127.0.0.1", dst_shard.primary.port, "", 0, 5000, "KEYS", *keys
+                )
+                if result == b"OK":
                     moved += len(keys)
-                except redis.ResponseError as e:
-                    # Handle transient single-key race (expired/deleted between GETKEYSINSLOT and MIGRATE)
-                    if "NOKEY" in str(e):
-                        continue
-                    # Fallback key-by-key migration to isolate any raced key
-                    for k in keys:
-                        try:
-                            src_c.execute_command(
-                                "MIGRATE", "127.0.0.1", dst_shard.primary.port, k, 0, 5000, "REPLACE"
-                            )
-                            moved += 1
-                        except redis.ResponseError:
-                            pass
-            for s in self.shards:
-                pc = s.primary.connect(decode_responses=True, timeout=5.0)
-                try:
-                    pc.execute_command("CLUSTER", "SETSLOT", slot, "NODE", dst_shard.primary_id)
-                finally:
-                    pc.close()
+                    if interrupt_after_batch:
+                        return moved
+                elif result != b"NOKEY":  # All keys expired or were deleted before MIGRATE.
+                    raise AssertionError(f"slot {slot}: unexpected MIGRATE reply {result!r}")
+            if interrupt_after_batch:
+                raise AssertionError(f"slot {slot}: no successful MIGRATE batch before interruption")
+            for shard in self.shards:
+                with direct(shard.primary.port) as client:
+                    client.execute_command("CLUSTER", "SETSLOT", slot, "NODE", dst_shard.primary_id)
             return moved
-        finally:
-            src_c.close()
-            dst_c.close()
 
     def failover_shard(self, shard_idx: int, use_kill9: bool = True) -> str:
         """Kill primary of shard_idx, promote its replica, restart old primary as replica."""
