@@ -20,13 +20,19 @@ def compact(info):
     return {k: info[k] for k in fields if k in info}
 
 
-def exchange(client, commands, *, monotonic=None):
+def exchange(client, commands, *, monotonic=None, send_mono_ns=None):
     """Send once on an exclusively held socket. Preserve parsed replies even on partial reads."""
     conn = client.connection
     replies = []
     times = []
     try:
-        conn.send_packed_command(conn.pack_commands(commands))
+        packed = conn.pack_commands(commands)
+        # Packing, socket send and reply parsing may each stall independently.
+        if send_mono_ns is not None:
+            send_mono_ns.append(time.monotonic_ns())
+        conn.send_packed_command(packed)
+        if send_mono_ns is not None:
+            send_mono_ns.append(time.monotonic_ns())
         for cmd in commands:
             try:
                 replies.append(client.parse_response(conn, cmd[0]))

@@ -445,6 +445,9 @@ def run(topo, keys, wait, result):
             if native:
                 result["native"]["clock"]["inject"] = time.monotonic_ns()
             seen, _ = topo.outage_shard(1, event=event)
+            if native:
+                # Cluster and replica recovery were observed independently of the pending writer.
+                result["native"]["clock"]["recovered"] = time.monotonic_ns()
             if not seen:
                 raise AssertionError("no CLUSTERDOWN")
             worker.result()

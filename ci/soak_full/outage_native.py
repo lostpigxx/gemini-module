@@ -17,7 +17,8 @@ def capture(client, commands, row, end):
         wire.extend([command, info])
     wire.extend(commands[end + 1:])
     mono = []
-    replies, times, error = exchange(client, wire, monotonic=mono)
+    row["send_mono_ns"] = []
+    replies, times, error = exchange(client, wire, monotonic=mono, send_mono_ns=row["send_mono_ns"])
     row["positions"] = [
         {key: reply.get(key) for key in
          ("role", "run_id", "master_replid", "master_repl_offset", "connected_slaves", "slave0")}
@@ -102,37 +103,49 @@ def write_offsets(row, source, previous, count, cut, rejected):
     return offsets
 
 
+def batch_clock(row, count, previous_reply):
+    """Require a complete socket send bracket, even if replies arrived after recovery."""
+    sent = row.get("send_mono_ns")
+    times = row.get("reply_mono_ns", [])
+    require(len(times) == count and all(type(t) is int for t in times)
+            and times == sorted(times), "missing or unordered reply clock")
+    require(isinstance(sent, list) and len(sent) == 2 and all(type(t) is int for t in sent)
+            and previous_reply <= sent[0] <= sent[1] <= times[0], "missing or unordered send clock")
+    return sent, times
+
+
 def partition(result, keys, cut):
     """Only whole matching groups of module writes and native controls may form the missing suffix."""
     evidence = result["native"]
     source = evidence["before"][0]
     clock = evidence["clock"]
-    require(clock["inject"] <= clock["pause"] <= clock["down"] <= clock["resume"], "invalid fault clock")
+    require(all(type(clock.get(k)) is int for k in ("inject", "pause", "down", "resume", "recovered"))
+            and clock["inject"] <= clock["pause"] <= clock["down"] <= clock["resume"] <= clock["recovered"],
+            "invalid fault clock")
     check_ack(source, source, cut)
     check_ack(result["before"][0]["replication"], source, cut)
     previous, last = source["master_repl_offset"], 0
     retained = 0
     lost = []
-    window = False
+    window = evidence["window_batches"] = []
     rows = result["batches"]
     for seq, row in enumerate(rows, 1):
         status = row["confirmation"]
         count = len(keys)
         rejected = status == "outage_rejection" and seq == len(rows) and set(row["outcomes"]) == {"rejected"}
         offsets = write_offsets(row, source, previous, count, cut, rejected)
+        sent, times = batch_clock(row, count, last)
         if rejected:
             if any(isinstance(reply, MovedError) for reply in row["replies"]):
                 require(result["recovery"] == "different_primary", "MOVED without a verified takeover")
             break
         require(row["seq"] == seq and status in ("replica_ack", "not_requested", "wait_zero")
                 and ("wait" in row) == (seq == 1 or result["wait"]), "partial or unverified write batch")
-        times = row.get("reply_mono_ns", [])
-        require(len(times) == count and all(type(t) is int for t in times)
-                and times == sorted(times) and times[0] >= last, "missing or unordered reply clock")
         require([cmd[1] for cmd in row["commands"][1:1 + count]] == keys, "unexpected control key")
         previous, last = offsets[-1], times[-1]
-        if seq > 1 and times[0] >= clock["down"]:
-            window = True
+        # A send straddling the boundary may have stalled before writing any bytes.
+        if seq > 1 and status != "wait_zero" and clock["down"] <= sent[0] and sent[1] < clock["recovered"]:
+            window.append(seq)
         if offsets[-1] <= cut:
             retained = seq
             continue
@@ -140,7 +153,8 @@ def partition(result, keys, cut):
                 "split batch or position beyond unchanged history")
         require(status != "replica_ack", "acknowledged write beyond takeover position")
         lost.extend(zip(keys, times, strict=True))
-    require(window and retained >= result["wait_prefix"] >= 1, "incomplete outage or lost acknowledgement")
+    require(window, "no complete batch sent during the observed outage")
+    require(retained >= result["wait_prefix"] >= 1, "lost acknowledgement")
     return retained, lost
 
 

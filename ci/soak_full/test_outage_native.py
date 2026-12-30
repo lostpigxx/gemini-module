@@ -49,10 +49,11 @@ def fixture(module="json", *, wait=True, promoted=True, keep=2):
         ack = [int(seq < 3)] if wait or seq == 1 else []
         client.parse_response.side_effect = [12, *writes[module], pos[-1], *ack, 12]
         row = issue(client, keys, seq, bool(ack))
-        row.update(positions=pos, reply_mono_ns=[seq * 100 + i for i in range(count)])
+        row.update(positions=pos, send_mono_ns=[seq * 100 - 25, seq * 100 - 24],
+                   reply_mono_ns=[seq * 100 + i for i in range(count)])
         rows.append(row)
     evidence = dict(before=[source, peer], after=[primary, replica],
-                    clock=dict(inject=150, pause=151, down=160, resume=190))
+                    clock=dict(inject=150, pause=151, down=160, resume=190, recovered=250))
     return dict(batches=rows, wait=wait, no_promotion=False, before=[read(source, 1), read(peer, 1)],
                 after=[read(primary, keep), read(replica, keep)], native=evidence)
 
@@ -88,6 +89,107 @@ class NativeTailTests(unittest.TestCase):
             self.assertEqual(result["native"]["rpo"]["classification"], "retained")
             self.assertEqual(result["native"]["rpo"]["lost_commands"], 0)
             self.assertEqual(result["wait_prefix"], 2)
+
+    def test_successful_replies_alone_do_not_prove_a_write_in_the_outage(self):
+        for wait in (True, False):
+            for sent in ([150, 159], [159, 161], [160, 250], [249, 251], [250, 251], [251, 252]):
+                with self.subTest(wait=wait, sent=sent):
+                    result = fixture(promoted=False, keep=3, wait=wait)
+                    # All writes reply after recovery, even when queued before it.
+                    result["batches"][1].update(send_mono_ns=sent, reply_mono_ns=[260, 261])
+                    with self.assertRaisesRegex(AssertionError, "outage"):
+                        verify_recovery(KEYS["json"], result)
+                    self.assertNotIn("rpo", result["native"])
+                    self.assertEqual(result["native"]["window_batches"], [])
+                    self.assertTrue(all(not sample["strict_errors"] for sample in result["after"]))
+
+    def test_send_in_window_counts_even_if_replies_arrive_after_recovery(self):
+        for sent in ([160, 161], [190, 191], [248, 249]):
+            with self.subTest(sent=sent):
+                result = fixture()
+                result["batches"][1].update(send_mono_ns=sent, reply_mono_ns=[260, 261])
+                verify_recovery(KEYS["json"], result)
+                self.assertEqual(result["native"]["window_batches"], [2])
+                self.assertEqual(result["native"]["rpo"]["retained_batches"], 2)
+
+    def test_missing_or_non_monotonic_send_and_recovery_times_block_the_probe(self):
+        for sent in ([], [161], [162, 161], [100, 161], [161, 201], [True, 162]):
+            result = fixture()
+            result["batches"][1]["send_mono_ns"] = sent
+            with self.assertRaises(AssertionError):
+                verify_recovery(KEYS["json"], result)
+        for recovered in (None, 189, False):
+            result = fixture()
+            result["native"]["clock"]["recovered"] = recovered
+            with self.assertRaises(AssertionError):
+                verify_recovery(KEYS["json"], result)
+
+    def test_capture_brackets_socket_send_after_packing_and_before_reading(self):
+        client = Mock()
+        now = 10
+
+        def delayed_pack(commands):
+            nonlocal now
+            now = 20
+            return b"packed"
+
+        def delayed_send(packed):
+            nonlocal now
+            self.assertEqual(packed, b"packed")
+            now = 30
+
+        def delayed_read(*args):
+            nonlocal now
+            now = 40
+            raise redis.TimeoutError("late")
+
+        client.connection.pack_commands.side_effect = delayed_pack
+        client.connection.send_packed_command.side_effect = delayed_send
+        client.parse_response.side_effect = delayed_read
+        with patch("ci.soak_full.outage_trace.time.monotonic_ns", side_effect=lambda: now):
+            row = issue(client, KEYS["json"], 2, True, native=True)
+        self.assertEqual(row["send_mono_ns"], [20, 30])
+        self.assertIn("unknown", row)
+        self.assertEqual(row["reply_mono_ns"], [])
+        client.connection.send_packed_command.assert_called_once()
+
+    def test_failed_send_has_no_completion_or_reply_evidence(self):
+        client = Mock()
+        client.connection.send_packed_command.side_effect = redis.ConnectionError("lost socket")
+        row = issue(client, KEYS["json"], 2, True, native=True)
+        self.assertEqual(len(row["send_mono_ns"]), 1)
+        self.assertEqual(row["reply_mono_ns"], [])
+        self.assertEqual(row["outcomes"], ["unknown", "unknown"])
+        self.assertIn("unknown", row)
+        client.parse_response.assert_not_called()
+
+    def test_recovery_clock_precedes_waiting_for_the_writer(self):
+        result = fixture()
+        seed = result["batches"][0]
+        result.update(batches=[], events=[])
+        topo = Mock()
+        topo.shards = [Mock(), Mock()]
+        topo.shards[1].replica.port = 21002
+        topo.slot_owner_shard.return_value = 1
+
+        def outage(index, event):
+            for name in ("pause", "down", "resume"):
+                event(name)
+            return True, "caught up"
+
+        def join():
+            self.assertEqual(result["native"]["clock"].get("recovered"), 140)
+            raise InterruptedError("end of test")
+
+        topo.outage_shard.side_effect = outage
+        with (patch.object(outage_probe, "pair"), patch.object(outage_probe, "direct"),
+              patch.object(outage_probe, "start_stream", side_effect=lambda *a: result["batches"].append(seed)),
+              patch.object(outage_probe, "readback", side_effect=result["before"]),
+              patch.object(outage_probe, "ThreadPoolExecutor") as pool,
+              patch.object(outage_probe.time, "monotonic_ns", side_effect=[100, 110, 120, 130, 140])):
+            pool.return_value.__enter__.return_value.submit.return_value.result.side_effect = join
+            with self.assertRaises(InterruptedError):
+                outage_probe.run(topo, KEYS["json"], True, result)
 
     def test_no_exemption_for_unknown_partial_or_unconfirmed_window(self):
         key, = KEYS["json"]
@@ -204,7 +306,7 @@ class NativeTailTests(unittest.TestCase):
     def test_loss_clock_splits_pre_fault_and_in_window_replies(self):
         result = fixture(wait=False, keep=1)
         # Capture the case where pre-fault writes and a later post-injection tail are both missing.
-        result["native"]["clock"] = dict(inject=250, pause=251, down=260, resume=290)
+        result["native"]["clock"] = dict(inject=250, pause=251, down=260, resume=290, recovered=350)
         verify_recovery(KEYS["json"], result)
         rpo = result["native"]["rpo"]
         self.assertEqual(rpo["lost_commands"], 4)

@@ -60,6 +60,7 @@ All notable changes to `gemini-module` are documented in this file.
 - The single-writer probe now fails on unexpected command rejections, including when another write in the same batch receives a replica acknowledgement. Only fully successful batches with a verified acknowledgement extend the confirmed prefix. Both nodes must still retain every successful write in a partial batch.
 - The [single-writer experiment](doc/release-readiness.md#c2-旧主写入与接管副本核验) can now verify the designated replica's identity and replication history after each WAIT, and optionally reject stale writes on the server. Unconfirmed writes require reconciliation. Successful JSON, BF and CMS writes still rolled back during automatic failover.
 - Added [`--native-tail`](doc/release-readiness.md#c2-原生异步复制对照) to the isolated shard outage probe. It compares each write with the promoted replica's inherited history and same-slot native counters, preserves strict discrepancies, and measures lost writes and target-slot recovery time separately. Mixed workload and interrupted migration failures remain open.
+- The native failover probe now requires a complete batch sent during the observed outage. A delayed reply can still qualify if the client finished sending before recovery. Queued writes sent after recovery no longer count toward outage coverage.
 
 ### Cluster outage diagnostics
 
