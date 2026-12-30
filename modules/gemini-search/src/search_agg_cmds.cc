@@ -208,7 +208,7 @@ bool BindStreamingColumns(const IndexEntry& entry, const PipelineStage& stage,
   reducers.reserve(stage.reducers.size());
   for (const auto& red : stage.reducers) {
     if (!CanStreamNumeric(red.func) && red.func != ReduceFunc::kCountDistinct) return false;
-    const SortableColumn* col = red.field.empty() ? nullptr : entry.sort_indices.Get(red.field);
+    const SortableColumn* col = red.func == ReduceFunc::kCount ? nullptr : entry.sort_indices.Get(red.field);
     if (col && red.func != ReduceFunc::kCount && red.func != ReduceFunc::kCountDistinct &&
         !col->HasOnlyScalarNumerics()) {
       col = nullptr;
@@ -765,6 +765,10 @@ gemini_search::RpcAggMapResponse ExecuteLocalAggMap(const gemini_search::RpcAggM
   } else {
     EncodeRawAggregateRows(req, rows, resp);
     resp.ok = true;
+  }
+  if (resp.ok && query.opts.deadline_ms > 0 && NowMs() >= query.opts.deadline_ms) {
+    resp.ok = false;
+    resp.error_msg = "ERR query timeout";
   }
   return resp;
 }

@@ -14,6 +14,7 @@ inline std::bitset<16384> BuildAssignedSlotMask(const std::vector<std::pair<uint
     uint16_t end = std::min<uint16_t>(hi, 16383);
     for (uint16_t s = lo; s <= end; ++s) mask.set(s);
   }
+  gemini_search::ClusterManager::Instance().MergeLocalLegacyImportingSlots(mask);
   return mask;
 }
 
@@ -21,8 +22,12 @@ template <class T, class DocId>
 inline void FilterAssignedSlots(std::vector<T>& rows, const std::vector<std::pair<uint16_t, uint16_t>>& slots,
                                 DocId id) {
   if (slots.empty() || rows.empty()) return;
+  auto& cluster = gemini_search::ClusterManager::Instance();
   if (rows.size() <= 256 || slots.size() <= 8) {
-    std::erase_if(rows, [&](const T& r) { return !SlotInRanges(gemini_search::ComputeClusterHashSlot(id(r)), slots); });
+    std::erase_if(rows, [&](const T& r) {
+      uint16_t s = gemini_search::ComputeClusterHashSlot(id(r));
+      return !SlotInRanges(s, slots) && !cluster.FastLocalHasLegacyImportingSlot(s);
+    });
     return;
   }
   const auto allowed = BuildAssignedSlotMask(slots);
@@ -38,6 +43,9 @@ class ShardIndexRead {
     auto& cluster = gemini_search::ClusterManager::Instance();
     const auto& slots = req.assigned_slots;
     // Topology refresh may take the Valkey lock. Do it before acquiring the index lock.
+    if (!slots.empty() && cluster.HasLocalLegacyImportingSlots()) {
+      cluster.RefreshLocalLegacyImportingSlotsWithLock();
+    }
     if (!slots.empty() && !cluster.VerifyLocalOwnsSlotsWithRefresh(slots)) {
       resp.ok = true;
       resp.slot_moved = true;

@@ -547,7 +547,7 @@ void ClusterTopology::BuildMasterSlotRanges() {
   }
 }
 
-void ClusterManager::PublishLocalSlots(const ClusterTopology& topo) {
+void ClusterManager::PublishLocalSlots(ValkeyModuleCtx* ctx, const ClusterTopology& topo) {
   int16_t my_master_idx = -1;
   for (size_t mi = 0; mi < topo.masters.size(); ++mi) {
     if (topo.masters[mi].is_myself) {
@@ -569,6 +569,7 @@ void ClusterManager::PublishLocalSlots(const ClusterTopology& topo) {
     local_owned_slots_bits_[w].store(bits[w], std::memory_order_release);
   }
   local_owned_slots_ready_.store(true, std::memory_order_release);
+  RefreshLocalLegacyImportingSlots(ctx);
 }
 
 void ClusterManager::RefreshTopology(ValkeyModuleCtx* ctx) {
@@ -727,7 +728,7 @@ void ClusterManager::RefreshTopology(ValkeyModuleCtx* ctx) {
   // Mirror owns_slots into topo->nodes, build peer IP whitelist, and collect unhealthy peers
   if (topo->has_slot_map) {
     topo->BuildMasterSlotRanges();
-    PublishLocalSlots(*topo);
+    PublishLocalSlots(ctx, *topo);
   }
   std::unordered_set<std::string> slot_owner_ids;
   size_t slot_owning_masters = 0;
@@ -846,12 +847,86 @@ void ClusterManager::SetLocalSlotsOwned(const ValkeyModuleSlotRange* ranges, uin
   local_owned_slots_ready_.store(true, std::memory_order_release);
 }
 
+bool ClusterManager::FastLocalOwnsSlot(uint16_t slot) const {
+  if (!local_owned_slots_ready_.load(std::memory_order_acquire) || slot >= 16384u) return true;
+  uint64_t word = local_owned_slots_bits_[slot >> 6].load(std::memory_order_acquire);
+  return (word & (1ULL << (slot & 63u))) != 0ULL;
+}
+
+bool ClusterManager::FastLocalHasLegacyImportingSlot(uint16_t slot) const {
+  if (!has_local_legacy_importing_slots_.load(std::memory_order_acquire) || slot >= 16384u) return false;
+  uint64_t word = local_legacy_importing_slots_bits_[slot >> 6].load(std::memory_order_acquire);
+  return (word & (1ULL << (slot & 63u))) != 0ULL;
+}
+
+void ClusterManager::MergeLocalLegacyImportingSlots(std::bitset<16384>& mask) const {
+  if (!has_local_legacy_importing_slots_.load(std::memory_order_acquire)) return;
+  for (size_t w = 0; w < 256; ++w) {
+    uint64_t word = local_legacy_importing_slots_bits_[w].load(std::memory_order_acquire);
+    while (word != 0ULL) {
+      unsigned bit = static_cast<unsigned>(__builtin_ctzll(word));
+      mask.set((w << 6) + bit);
+      word &= (word - 1ULL);
+    }
+  }
+}
+
+bool ClusterManager::RefreshLocalLegacyImportingSlots(ValkeyModuleCtx* ctx) {
+  std::array<uint64_t, 256> next_bits{};
+  bool any = false;
+  ValkeyModuleCallReply* rep = ValkeyModule_Call(ctx, "CLUSTER", "c", "NODES");
+  if (rep) {
+    if (ValkeyModule_CallReplyType(rep) == VALKEYMODULE_REPLY_STRING) {
+      size_t len = 0;
+      const char* ptr = ValkeyModule_CallReplyStringPtr(rep, &len);
+      if (ptr && len > 0) {
+        any = ParseClusterNodesMyselfImportingSlots(std::string_view(ptr, len), next_bits);
+      }
+    }
+    ValkeyModule_FreeCallReply(rep);
+  }
+  if (any) {
+    any = false;
+    for (size_t w = 0; w < 256; ++w) {
+      uint64_t word = next_bits[w];
+      uint64_t filtered = word;
+      while (word != 0ULL) {
+        unsigned bit = static_cast<unsigned>(__builtin_ctzll(word));
+        int slot = static_cast<int>((w << 6) + bit);
+        if (IsAsmSlotImportingByIndex(slot)) filtered &= ~(1ULL << bit);
+        word &= (word - 1ULL);
+      }
+      next_bits[w] = filtered;
+      if (filtered != 0ULL) any = true;
+    }
+  }
+  bool cleared_any = false;
+  for (size_t w = 0; w < 256; ++w) {
+    uint64_t prev = local_legacy_importing_slots_bits_[w].exchange(next_bits[w], std::memory_order_acq_rel);
+    if ((prev & ~next_bits[w]) != 0ULL) cleared_any = true;
+  }
+  has_local_legacy_importing_slots_.store(any, std::memory_order_release);
+  return cleared_any;
+}
+
+void ClusterManager::RefreshLocalLegacyImportingSlotsWithLock() {
+  if (shutting_down_.load(std::memory_order_acquire)) return;
+  DetachedCtxGuard guard(*this);
+  if (!guard) return;
+  if (RefreshLocalLegacyImportingSlots(guard.get())) {
+    RefreshTopology(guard.get());
+  }
+}
+
 bool ClusterManager::FastLocalOwnsSlots(
     const std::vector<std::pair<uint16_t, uint16_t>>& assigned_slots) const {
   if (force_slot_moved_.load(std::memory_order_acquire)) return false;
   if (assigned_slots.empty() || !local_owned_slots_ready_.load(std::memory_order_acquire)) {
     return true;
   }
+  // Bidirectional exact slot-set match catches both slots moved out from this shard
+  // and slots newly owned by this shard that the coordinator's topology has not seen yet.
+  uint64_t expected[256] = {};
   for (const auto& [lo, hi] : assigned_slots) {
     uint16_t end = std::min<uint16_t>(hi, 16383);
     if (lo > end) continue;
@@ -860,10 +935,11 @@ bool ClusterManager::FastLocalOwnsSlots(
     for (size_t w = w_lo; w <= w_hi; ++w) {
       uint32_t b0 = (w == w_lo) ? (lo & 63u) : 0u;
       uint32_t b1 = (w == w_hi) ? (end & 63u) : 63u;
-      uint64_t mask = (b0 == 0u && b1 == 63u) ? ~0ULL : (((1ULL << (b1 - b0 + 1u)) - 1ULL) << b0);
-      uint64_t val = local_owned_slots_bits_[w].load(std::memory_order_acquire);
-      if ((val & mask) != mask) return false;
+      expected[w] |= (b0 == 0u && b1 == 63u) ? ~0ULL : (((1ULL << (b1 - b0 + 1u)) - 1ULL) << b0);
     }
+  }
+  for (size_t w = 0; w < 256; ++w) {
+    if (local_owned_slots_bits_[w].load(std::memory_order_acquire) != expected[w]) return false;
   }
   return true;
 }

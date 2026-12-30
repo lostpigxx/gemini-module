@@ -3,6 +3,7 @@
 #include "cluster_agg_reduce.h"
 #include "index_spec.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -114,6 +115,10 @@ uint32_t ComputeCrc32(std::string_view data);
 
 // Standard Redis Cluster CRC16-CCITT hash slot (0..16383) with {hashtag} support
 uint16_t ComputeClusterHashSlot(std::string_view key);
+// Parses `[slot-<-source_node_id]` importing slot entries from the `myself` line of `CLUSTER NODES`.
+// Clears `out_bits` and returns true iff at least one importing slot is present.
+bool ParseClusterNodesMyselfImportingSlots(std::string_view nodes_output,
+                                           std::array<uint64_t, 256>& out_bits);
 
 // Phase 70: Cluster cursor ID encoding (24-bit coordinator node tag + 36-bit local sequence)
 uint32_t ComputeCursorNodeTag(std::string_view node_id);

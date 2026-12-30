@@ -631,6 +631,41 @@ TEST(ClusterAggReduceTest, ProjectionPushdownBeforeGroupbyAndRawGroupby) {
   auto huge_split = SplitAggPipeline({huge_gb}, /*has_knn=*/true);
   EXPECT_EQ(huge_split.mode, ClusterAggPlanSplit::Mode::kRawRows);
   EXPECT_FALSE(huge_split.raw_has_projection);
+
+  // Empty-named Hash field ("") referenced in GROUPBY / REDUCE / SORTBY must be preserved in projections
+  PipelineStage filter_n;
+  filter_n.type = PipelineStageType::kFilter;
+  filter_n.filter_expr = "@n >= 0";
+  PipelineStage gb_empty_key;
+  gb_empty_key.type = PipelineStageType::kGroupby;
+  gb_empty_key.groupby_fields = {""};
+  {
+    ReduceOp cnt;
+    cnt.func = ReduceFunc::kCount;
+    cnt.alias = "c";
+    gb_empty_key.reducers.push_back(cnt);
+  }
+  auto empty_key_proj = CollectRequiredFieldsBeforeGroupby(std::span<const PipelineStage>(&filter_n, 1), gb_empty_key);
+  ASSERT_TRUE(empty_key_proj.has_value());
+  EXPECT_EQ(*empty_key_proj, (std::vector<std::string>{"", "n"}));
+
+  PipelineStage gb_empty_sum;
+  gb_empty_sum.type = PipelineStageType::kGroupby;
+  {
+    ReduceOp sum_empty;
+    sum_empty.func = ReduceFunc::kSum;
+    sum_empty.field = "";
+    sum_empty.alias = "s";
+    gb_empty_sum.reducers.push_back(sum_empty);
+  }
+  PipelineStage lim_pre;
+  lim_pre.type = PipelineStageType::kLimit;
+  lim_pre.limit_offset = 0;
+  lim_pre.limit_count = 3;
+  auto empty_raw_split = SplitAggPipeline({lim_pre, gb_empty_sum}, /*has_knn=*/false);
+  EXPECT_EQ(empty_raw_split.mode, ClusterAggPlanSplit::Mode::kRawRows);
+  EXPECT_TRUE(empty_raw_split.raw_has_projection);
+  EXPECT_EQ(empty_raw_split.raw_projected_fields, (std::vector<std::string>{""}));
 }
 
 TEST(ClusterAggReduceTest, MergeHasValFalseWithNegativeNumbers) {
@@ -733,11 +768,14 @@ TEST(ClusterAggReduceTest, ExplicitErrorOnDistinctAndListCapOverflow) {
   EXPECT_FALSE(BuildPartialGroups(overflow_cd_rows, {"g"}, {tl_op}, small_limits, pgs, err));
   EXPECT_NE(err.find("TOLIST"), std::string::npos);
 
-  // Merge two shards of 3 + 2 items > 4 fails explicitly
+  // Merge two shards of 2 + 2 items == 4 (exact boundary) succeeds, while 3 + 2 > 4 fails explicitly
   std::vector<PartialGroup> tl_a, tl_b;
   ASSERT_TRUE(BuildPartialGroups(b_rows, {"g"}, {tl_op}, small_limits, tl_a, err));
   std::vector<AggRow> two_rows = {{{"g", "a"}, {"u", "x1"}}, {{"g", "a"}, {"u", "x2"}}};
   ASSERT_TRUE(BuildPartialGroups(two_rows, {"g"}, {tl_op}, small_limits, tl_b, err));
+  ASSERT_TRUE(MergeAndFinalizeGroups({tl_b, tl_b}, {tl_op}, small_limits, merged, err)) << err;
+  ASSERT_EQ(merged.size(), 1u);
+  EXPECT_EQ(SortedList(merged[0]["lst"]).size(), 4u);
   EXPECT_FALSE(MergeAndFinalizeGroups({tl_a, tl_b}, {tl_op}, small_limits, merged, err));
   EXPECT_NE(err.find("TOLIST"), std::string::npos);
 }

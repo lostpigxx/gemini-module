@@ -1548,6 +1548,18 @@ void StartOrRunInitialScan(ValkeyModuleCtx* ctx, IndexEntry& entry) {
   g_bg_scans[entry.spec.name] = state;
 }
 
+static void MaybeRefreshLegacyImportingOnWrite(ValkeyModuleCtx* ctx, const std::string& key_str,
+                                               size_t match_count, bool is_hash_write, bool is_json_write,
+                                               bool is_generic_reindex) {
+  if (match_count == 0 || (!is_hash_write && !is_json_write && !is_generic_reindex)) return;
+  auto& mgr = gemini_search::ClusterManager::Instance();
+  if (!mgr.IsClusterMode()) return;
+  uint16_t slot = gemini_search::ComputeClusterHashSlot(key_str);
+  if (!mgr.FastLocalOwnsSlot(slot)) {
+    mgr.RefreshLocalLegacyImportingSlots(ctx);
+  }
+}
+
 int OnKeyspaceEvent(ValkeyModuleCtx* ctx, int type, const char* event,
                     ValkeyModuleString* key) {
   if (g_is_loading) return VALKEYMODULE_OK;
@@ -1613,6 +1625,8 @@ int OnKeyspaceEvent(ValkeyModuleCtx* ctx, int type, const char* event,
       }
     }
   }
+  MaybeRefreshLegacyImportingOnWrite(ctx, key_str, matches.size(), is_hash_write, is_json_write,
+                                     is_generic_reindex);
   // SET and destination writes such as SUNIONSTORE can replace an indexed
   // key without emitting a separate deletion event. Check the destination
   // once, outside all index locks, even when multiple prefixes match.

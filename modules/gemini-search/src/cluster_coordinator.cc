@@ -3612,6 +3612,20 @@ void ReduceClusterAggShardResponses(const ClusterAggPlanBase& plan,
     int64_t deadline_ms = (plan.timeout_ms > 0) ? SaturatingAddMs(start_ms, plan.timeout_ms) : 0;
     ExecuteAggPipelineStages(rows, plan.reduce_stages, deadline_ms, reduce_err);
   }
+  if (reduce_err.empty() && plan.timeout_ms > 0 && ClusterNowMs() >= SaturatingAddMs(start_ms, plan.timeout_ms)) {
+    reduce_err = "ERR query timeout";
+  }
+}
+
+bool ComputeRemainingAggTimeoutMs(int64_t start_ms, int64_t query_timeout_ms, int64_t& rpc_timeout_out,
+                                  int64_t& query_rem_out) {
+  int64_t budget = RpcBudget(query_timeout_ms);
+  int64_t elapsed = std::max<int64_t>(0, ClusterNowMs() - start_ms);
+  int64_t remaining = budget - elapsed;
+  if (remaining <= 0) return false;
+  rpc_timeout_out = remaining;
+  query_rem_out = (query_timeout_ms > 0) ? remaining : 0;
+  return true;
 }
 
 bool RefreshShardsForSlotCutover(bool on_timeout_return, std::vector<SearchShardEndpoint>& new_shards,
@@ -3734,23 +3748,38 @@ void ScheduleAggSlotCutoverRetry(const std::shared_ptr<Ctx>& c, Registry& regist
   });
 }
 
-template <class Ctx, class OnDoneFn>
-void DispatchAggMapToShards(const std::shared_ptr<Ctx>& c, const char* default_err, const char* malformed_err,
-                            OnDoneFn on_done) {
+template <class Ctx, class Registry, class OnDoneFn>
+void DispatchAggMapToShards(const std::shared_ptr<Ctx>& c, Registry& registry, const char* default_err,
+                            const char* malformed_err, OnDoneFn on_done) {
   auto& mgr = ClusterManager::Instance();
   std::vector<SearchShardEndpoint> shards_copy;
   RpcAggMapRequest base_req;
-  int64_t rem_timeout = 5000;
+  int64_t rem_timeout = 0;
+  ValkeyModuleBlockedClient* timed_out_bc = nullptr;
   {
     std::lock_guard<std::mutex> lk(c->mu);
     if (c->finished || c->cancelled) return;
-    int64_t elapsed = ClusterNowMs() - c->start_ms;
-    rem_timeout = std::max<int64_t>(200, RpcBudget(c->plan.timeout_ms) - elapsed);
-    c->plan.map_req.remaining_timeout_ms = c->plan.timeout_ms > 0 ? rem_timeout : 0;
-    c->pending = c->shards.size();
-    c->saw_slot_moved = false;
-    shards_copy = c->shards;
-    base_req = c->plan.map_req;
+    int64_t query_rem = 0;
+    if (!ComputeRemainingAggTimeoutMs(c->start_ms, c->plan.timeout_ms, rem_timeout, query_rem)) {
+      if (!c->on_timeout_return) {
+        c->error_msg = "ERR query timeout";
+      } else {
+        mgr.RecordPartialResult();
+      }
+      c->finished = true;
+      timed_out_bc = c->bc;
+      c->bc = nullptr;
+    } else {
+      c->plan.map_req.remaining_timeout_ms = query_rem;
+      c->pending = c->shards.size();
+      c->saw_slot_moved = false;
+      shards_copy = c->shards;
+      base_req = c->plan.map_req;
+    }
+  }
+  if (timed_out_bc) {
+    registry.Unblock(c, timed_out_bc);
+    return;
   }
 
   for (const auto& ep : shards_copy) {
@@ -3835,6 +3864,10 @@ void OnAggShardDone(const std::shared_ptr<ClusterAggContext>& c, uint32_t sidx,
     std::vector<AggRow> rows;
     std::string reduce_err;
     ReduceClusterAggShardResponses(plan_copy, responses, start_ms, rows, reduce_err);
+    if (reduce_err == "ERR query timeout" && c->on_timeout_return) {
+      ClusterManager::Instance().RecordPartialResult();
+      reduce_err.clear();
+    }
 
     ValkeyModuleBlockedClient* unblock_bc = nullptr;
     {
@@ -3854,7 +3887,7 @@ void OnAggShardDone(const std::shared_ptr<ClusterAggContext>& c, uint32_t sidx,
 }
 
 void DispatchAggMap(const std::shared_ptr<ClusterAggContext>& c) {
-  DispatchAggMapToShards(c, "remote aggregate error", "malformed aggregate response", OnAggShardDone);
+  DispatchAggMapToShards(c, g_active_aggs, "remote aggregate error", "malformed aggregate response", OnAggShardDone);
 }
 
 }  // namespace
@@ -4024,6 +4057,10 @@ void OffloadProfileAggReduce(const std::shared_ptr<ClusterProfileAggContext>& c)
     std::vector<AggRow> rows;
     std::string reduce_err;
     ReduceClusterAggShardResponses(plan_copy, responses, start_ms, rows, reduce_err);
+    if (reduce_err == "ERR query timeout" && c->on_timeout_return) {
+      ClusterManager::Instance().RecordPartialResult();
+      reduce_err.clear();
+    }
     double reduce_us = static_cast<double>(std::max<int64_t>(0, MonotonicUs() - r_start));
 
     ValkeyModuleBlockedClient* unblock_bc = nullptr;
@@ -4087,8 +4124,8 @@ void OnProfileAggShardDone(const std::shared_ptr<ClusterProfileAggContext>& c, u
 }
 
 void DispatchProfileAggMap(const std::shared_ptr<ClusterProfileAggContext>& c) {
-  DispatchAggMapToShards(c, "remote profile aggregate error", "malformed profile aggregate response",
-                         OnProfileAggShardDone);
+  DispatchAggMapToShards(c, g_active_profile_aggs, "remote profile aggregate error",
+                         "malformed profile aggregate response", OnProfileAggShardDone);
 }
 
 }  // namespace

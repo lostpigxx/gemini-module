@@ -1356,6 +1356,27 @@ TEST(ClusterCodecTest, HybridDistanceOutOfFloatRangeAndInvalidHllRhoRejected) {
     EXPECT_FALSE(DecodeAggMapRequest(std::string_view(wire.data(), cut), partial));
   }
 
+  // ParseClusterNodesMyselfImportingSlots parses only `myself` [slot-<-src] entries
+  const std::string cluster_nodes =
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 127.0.0.1:7000@17000 master - 0 1 1 connected 0-5460 "
+      "[99-<-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb]\n"
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 127.0.0.1:7001@17001 myself,master - 0 2 2 connected 5461-10922 "
+      "[42-<-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa] [100->-cccccccccccccccccccccccccccccccccccccccc] "
+      "[16383-<-cccccccccccccccccccccccccccccccccccccccc] [16384-<-bad] [abc-<-bad]\n";
+  std::array<uint64_t, 256> imp_bits{};
+  EXPECT_TRUE(ParseClusterNodesMyselfImportingSlots(cluster_nodes, imp_bits));
+  auto has_slot = [&](uint16_t s) { return (imp_bits[s >> 6] & (1ULL << (s & 63u))) != 0ULL; };
+  EXPECT_TRUE(has_slot(42));
+  EXPECT_TRUE(has_slot(16383));
+  EXPECT_FALSE(has_slot(99));   // belongs to non-myself peer
+  EXPECT_FALSE(has_slot(100));  // migrating (->-), not importing (-<-)
+  EXPECT_FALSE(has_slot(0));
+
+  const std::string no_imp =
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 127.0.0.1:7001@17001 myself,master - 0 2 2 connected 0-16383\n";
+  EXPECT_FALSE(ParseClusterNodesMyselfImportingSlots(no_imp, imp_bits));
+  EXPECT_FALSE(has_slot(42));
+
   // 4. Thread-safe concurrent ComputeCrc32
   std::vector<std::thread> threads;
   std::atomic<int> mismatches{0};

@@ -29,7 +29,7 @@ bool ExprValue::Truthy() const {
 }
 
 void CollectExprFieldRefs(const ExprNode& node, std::unordered_set<std::string>& out) {
-  if (node.op == ExprNode::Op::kFieldRef && !node.str_val.empty()) {
+  if (node.op == ExprNode::Op::kFieldRef) {
     out.insert(node.str_val);
   }
   for (const auto& child : node.children) {

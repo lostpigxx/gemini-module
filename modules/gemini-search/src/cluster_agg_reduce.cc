@@ -494,14 +494,14 @@ bool CollectStageInputRefs(const PipelineStage& stage, std::unordered_set<std::s
   switch (stage.type) {
     case PipelineStageType::kApply:
       if (!CollectExprRefsInto(stage.apply_expr, produced, needed)) return false;
-      if (!stage.apply_alias.empty()) produced.insert(stage.apply_alias);
+      produced.insert(stage.apply_alias);
       return true;
     case PipelineStageType::kFilter:
       return CollectExprRefsInto(stage.filter_expr, produced, needed);
     case PipelineStageType::kSortby:
       for (const auto& [key, desc] : stage.sortby_keys) {
         (void)desc;
-        if (!key.empty() && !produced.count(key)) needed.insert(key);
+        if (!produced.count(key)) needed.insert(key);
       }
       return true;
     case PipelineStageType::kLoad:
@@ -688,11 +688,13 @@ std::optional<std::vector<std::string>> CollectRequiredFieldsBeforeGroupby(
     if (!CollectStageInputRefs(stage, produced, needed)) return std::nullopt;
   }
   for (const auto& gf : groupby_stage.groupby_fields) {
-    if (!gf.empty() && !produced.count(gf)) needed.insert(gf);
+    if (!produced.count(gf)) needed.insert(gf);
   }
   for (const auto& op : groupby_stage.reducers) {
-    if (!op.field.empty() && !produced.count(op.field)) needed.insert(op.field);
-    if (!op.first_value_by.empty() && !produced.count(op.first_value_by)) needed.insert(op.first_value_by);
+    if (op.func != ReduceFunc::kCount && !produced.count(op.field)) needed.insert(op.field);
+    if (op.func == ReduceFunc::kFirstValue && !op.first_value_by.empty() && !produced.count(op.first_value_by)) {
+      needed.insert(op.first_value_by);
+    }
   }
   std::vector<std::string> out(needed.begin(), needed.end());
   std::sort(out.begin(), out.end());

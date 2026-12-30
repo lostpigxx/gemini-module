@@ -19,6 +19,7 @@ extern "C" {
 
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -113,8 +114,19 @@ class ClusterManager {
 
   // Fast local slot ownership tracking (atomic bitset for zero-GIL cutover checks)
   void SetLocalSlotsOwned(const ValkeyModuleSlotRange* ranges, uint32_t count, bool owned);
+  bool FastLocalOwnsSlot(uint16_t slot) const;
   bool FastLocalOwnsSlots(const std::vector<std::pair<uint16_t, uint16_t>>& assigned_slots) const;
   bool VerifyLocalOwnsSlotsWithRefresh(const std::vector<std::pair<uint16_t, uint16_t>>& assigned_slots);
+
+  // Legacy CLUSTER SETSLOT <slot> IMPORTING tracking (excludes ASM importing slots)
+  bool HasLocalLegacyImportingSlots() const {
+    return has_local_legacy_importing_slots_.load(std::memory_order_acquire);
+  }
+  bool FastLocalHasLegacyImportingSlot(uint16_t slot) const;
+  void MergeLocalLegacyImportingSlots(std::bitset<16384>& mask) const;
+  // Returns true if any previously tracked legacy importing slot cleared.
+  bool RefreshLocalLegacyImportingSlots(ValkeyModuleCtx* ctx);
+  void RefreshLocalLegacyImportingSlotsWithLock();
 
   // Test fault-injection toggles (controlled via FT._DEBUG CLUSTER)
   void SetForceSlotMovedForTest(bool v) { force_slot_moved_.store(v, std::memory_order_release); }
@@ -165,7 +177,7 @@ class ClusterManager {
   const RpcTlsConfig& GetTlsConfig() const { return tls_config_; }
 
  private:
-  void PublishLocalSlots(const ClusterTopology& topo);
+  void PublishLocalSlots(ValkeyModuleCtx* ctx, const ClusterTopology& topo);
   ClusterManager() = default;
   ~ClusterManager() { Shutdown(); }
 
@@ -196,6 +208,8 @@ class ClusterManager {
   std::atomic<uint64_t> partial_results_total_{0};
   std::atomic<bool> local_owned_slots_ready_{false};
   std::array<std::atomic<uint64_t>, 256> local_owned_slots_bits_{};
+  std::atomic<bool> has_local_legacy_importing_slots_{false};
+  std::array<std::atomic<uint64_t>, 256> local_legacy_importing_slots_bits_{};
 
   std::mutex detached_ctx_mu_;
   ValkeyModuleCtx* detached_ctx_ = nullptr;

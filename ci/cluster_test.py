@@ -21,6 +21,7 @@ import math
 import os
 import random
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -1934,6 +1935,126 @@ def test_search_cluster_phase70(
             prof_meta[mk] = prof_reply[1][idx_m + 1]
         assert len(prof_meta["shards"]) == 3
 
+        # 7f. Empty-named Hash field ("") projection pushdown parity (GROUPBY 1 @, SUM 1 @, raw LIMIT + GROUPBY)
+        blank_create = [
+            "FT.CREATE", "p106_blank", "ON", "HASH", "PREFIX", "1", "p106b:",
+            "SCHEMA", "", "TAG", "SORTABLE", "n", "NUMERIC",
+        ]
+        assert sa_raw.execute_command(*blank_create) == b"OK"
+        assert nodes_raw[0].execute_command(*blank_create) == b"OK"
+        for idx_b, val_b in enumerate((b"11", b"12", b"13")):
+            bk = f"p106b:{{b{idx_b}}}".encode()
+            bmap = {b"": val_b, b"n": str(idx_b).encode()}
+            sa_raw.hset(bk, mapping=bmap)
+            rc_raw.hset(bk, mapping=bmap)
+
+        blank_gb_cmd = [
+            "FT.AGGREGATE", "p106_blank", "*",
+            "FILTER", "@n >= 0",
+            "GROUPBY", "1", "@",
+            "REDUCE", "COUNT", "0", "AS", "c",
+            "SORTBY", "2", "@", "ASC",
+        ]
+        assert rows_to_dicts(nodes_raw[1].execute_command(*blank_gb_cmd)) == rows_to_dicts(
+            sa_raw.execute_command(*blank_gb_cmd)
+        )
+        assert len(rows_to_dicts(nodes_raw[1].execute_command(*blank_gb_cmd))) == 3
+
+        for blank_sum_cmd in (
+            ["FT.AGGREGATE", "p106_blank", "*", "GROUPBY", "0", "REDUCE", "SUM", "1", "@", "AS", "s"],
+            ["FT.AGGREGATE", "p106_blank", "*", "LIMIT", "0", "3", "GROUPBY", "0", "REDUCE", "SUM", "1", "@", "AS", "s"],
+        ):
+            exp_bs = rows_to_dicts(sa_raw.execute_command(*blank_sum_cmd))
+            got_bs = rows_to_dicts(nodes_raw[2].execute_command(*blank_sum_cmd))
+            assert got_bs == exp_bs and got_bs == [{"s": "36"}], (got_bs, exp_bs)
+
+        # 7g. Short TIMEOUT (5ms) on FT.PROFILE AGGREGATE must not be clamped up to 200ms
+        paused_pid = int(nodes[1].info("server")["process_id"])
+        unpause_ev = threading.Event()
+
+        def resume_paused_shard() -> None:
+            time.sleep(0.09)
+            os.kill(paused_pid, signal.SIGCONT)
+            unpause_ev.set()
+
+        os.kill(paused_pid, signal.SIGSTOP)
+        resume_thread = threading.Thread(target=resume_paused_shard, daemon=True)
+        resume_thread.start()
+        t_short0 = time.monotonic()
+        short_timed_out = False
+        try:
+            nodes_raw[0].execute_command(
+                "FT.PROFILE", "p106_blank", "AGGREGATE", "QUERY", "*",
+                "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt",
+                "TIMEOUT", "5",
+            )
+        except ResponseError as exc:
+            short_timed_out = "timeout" in str(exc).lower() or "timed out" in str(exc).lower()
+        finally:
+            t_short_ms = (time.monotonic() - t_short0) * 1000.0
+            resume_thread.join(timeout=2.0)
+            if not unpause_ev.is_set():
+                os.kill(paused_pid, signal.SIGCONT)
+        assert short_timed_out, "Expected FT.PROFILE AGGREGATE TIMEOUT 5 to fail while remote shard is paused"
+        assert t_short_ms < 70.0, f"Short TIMEOUT 5 took too long ({t_short_ms:.1f}ms)"
+
+        # 7h. Legacy MIGRATE window (after MIGRATE, before SETSLOT NODE) must not drop counts on AGGREGATE / PROFILE
+        mig_create = [
+            "FT.CREATE", "p106_migwin", "ON", "HASH", "PREFIX", "1", "p106m:",
+            "SCHEMA", "tag", "TAG",
+        ]
+        assert nodes[0].execute_command(*mig_create) == "OK"
+        # Pick 3 keys landing on node 0, node 1, node 2 respectively
+        node_keys: dict[int, tuple[str, int]] = {}
+        for probe in range(5000):
+            cand = f"p106m:k{probe}"
+            cslot = int(nodes[0].execute_command("CLUSTER", "KEYSLOT", cand))
+            owner_idx = 0 if cslot <= 5460 else (1 if cslot <= 10922 else 2)
+            if owner_idx not in node_keys:
+                node_keys[owner_idx] = (cand, cslot)
+            if len(node_keys) == 3:
+                break
+        assert len(node_keys) == 3
+        for owner_idx, (mk, _) in node_keys.items():
+            nodes[owner_idx].hset(mk, mapping={"tag": "live"})
+
+        def check_migwin_count(stage_label: str) -> None:
+            for qidx in (0, 1, 2):
+                agg_r = rows_to_dicts(nodes_raw[qidx].execute_command(
+                    "FT.AGGREGATE", "p106_migwin", "*", "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt"
+                ))
+                assert agg_r == [{"cnt": "3"}], f"{stage_label} node{qidx} FT.AGGREGATE got {agg_r}"
+                prof_r = nodes_raw[qidx].execute_command(
+                    "FT.PROFILE", "p106_migwin", "AGGREGATE", "QUERY", "*",
+                    "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt",
+                )
+                prof_d = rows_to_dicts([len(prof_r[0])] + prof_r[0])
+                assert prof_d == [{"cnt": "3"}], f"{stage_label} node{qidx} FT.PROFILE got {prof_d}"
+
+        check_migwin_count("before_migrate")
+        mig_key, mig_slot = node_keys[0]
+        src_nid = nodes[0].execute_command("CLUSTER", "MYID")
+        dst_nid = nodes[1].execute_command("CLUSTER", "MYID")
+        nodes[1].execute_command("CLUSTER", "SETSLOT", mig_slot, "IMPORTING", src_nid)
+        nodes[0].execute_command("CLUSTER", "SETSLOT", mig_slot, "MIGRATING", dst_nid)
+        migrate_keys(nodes[0], ports[1], [mig_key])
+        # Hold right inside the post-MIGRATE / pre-SETSLOT-NODE window
+        check_migwin_count("after_migrate_before_setslot_node")
+        # Also verify mid-cutover (SETSLOT NODE applied to destination first, before source/coordinator)
+        nodes[1].execute_command("CLUSTER", "SETSLOT", mig_slot, "NODE", dst_nid)
+        for n in (nodes[0], nodes[2]):
+            n.execute_command("CLUSTER", "SETSLOT", mig_slot, "NODE", dst_nid)
+        check_migwin_count("after_setslot_node")
+        # Move slot back to node 0 to keep cluster topology balanced for subsequent stages
+        nodes[0].execute_command("CLUSTER", "SETSLOT", mig_slot, "IMPORTING", dst_nid)
+        nodes[1].execute_command("CLUSTER", "SETSLOT", mig_slot, "MIGRATING", src_nid)
+        migrate_keys(nodes[1], ports[0], [mig_key])
+        for n in nodes:
+            n.execute_command("CLUSTER", "SETSLOT", mig_slot, "NODE", src_nid)
+
+        assert nodes[0].execute_command("FT.DROPINDEX", "p106_migwin") == "OK"
+        assert nodes[0].execute_command("FT.DROPINDEX", "p106_blank") == "OK"
+        assert sa.execute_command("FT.DROPINDEX", "p106_blank") == "OK"
         assert nodes[0].execute_command("FT.DROPINDEX", "p106_agg") == "OK"
         assert sa.execute_command("FT.DROPINDEX", "p106_agg") == "OK"
         print(
@@ -2023,6 +2144,10 @@ def test_search_cluster_phase71(
                     )
                     if not (isinstance(pres, list) and len(pres) == 2 and pres[0]):
                         query_errors.append(f"Malformed FT.PROFILE AGGREGATE reply during MIGRATE: {pres}")
+                        return
+                    cnt_row = dict(zip(pres[0][0][0::2], pres[0][0][1::2]))
+                    if int(cnt_row.get("cnt", -1)) != 600:
+                        query_errors.append(f"Unexpected FT.PROFILE AGGREGATE count during MIGRATE: {cnt_row}")
                         return
                     query_count[0] += 1
             except Exception as exc:

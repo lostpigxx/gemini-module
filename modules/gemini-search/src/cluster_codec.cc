@@ -139,6 +139,81 @@ uint16_t ComputeClusterHashSlot(std::string_view key) {
   return static_cast<uint16_t>(crc & 0x3FFFu);
 }
 
+namespace {
+
+bool FlagsContainMyself(std::string_view flags) {
+  while (!flags.empty()) {
+    size_t comma = flags.find(',');
+    std::string_view part = (comma == std::string_view::npos) ? flags : flags.substr(0, comma);
+    if (part == "myself") return true;
+    if (comma == std::string_view::npos) break;
+    flags.remove_prefix(comma + 1);
+  }
+  return false;
+}
+
+bool TryParseImportingSlotToken(std::string_view tok, uint16_t& slot_out) {
+  if (tok.size() < 6 || tok.front() != '[' || tok.back() != ']') return false;
+  size_t arrow = tok.find("-<-", 1);
+  if (arrow == std::string_view::npos || arrow == 1) return false;
+  std::string_view num = tok.substr(1, arrow - 1);
+  uint32_t val = 0;
+  for (char c : num) {
+    if (c < '0' || c > '9') return false;
+    val = val * 10u + static_cast<uint32_t>(c - '0');
+    if (val >= 16384u) return false;
+  }
+  slot_out = static_cast<uint16_t>(val);
+  return true;
+}
+
+std::string_view NextWsToken(std::string_view& line) {
+  while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.remove_prefix(1);
+  size_t sp = line.find_first_of(" \t");
+  if (sp == std::string_view::npos) {
+    std::string_view tok = line;
+    line = {};
+    return tok;
+  }
+  std::string_view tok = line.substr(0, sp);
+  line.remove_prefix(sp);
+  return tok;
+}
+
+}  // namespace
+
+bool ParseClusterNodesMyselfImportingSlots(std::string_view nodes_output,
+                                           std::array<uint64_t, 256>& out_bits) {
+  out_bits.fill(0);
+  bool found_any = false;
+  while (!nodes_output.empty()) {
+    size_t nl = nodes_output.find('\n');
+    std::string_view line = (nl == std::string_view::npos) ? nodes_output : nodes_output.substr(0, nl);
+    if (nl == std::string_view::npos) {
+      nodes_output = {};
+    } else {
+      nodes_output.remove_prefix(nl + 1);
+    }
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    if (line.empty()) continue;
+
+    (void)NextWsToken(line);  // id
+    (void)NextWsToken(line);  // endpoint
+    if (!FlagsContainMyself(NextWsToken(line))) continue;
+    for (int col = 3; col < 8; ++col) (void)NextWsToken(line);
+    while (!line.empty()) {
+      std::string_view tok = NextWsToken(line);
+      uint16_t slot = 0;
+      if (TryParseImportingSlotToken(tok, slot)) {
+        out_bits[slot >> 6] |= (1ULL << (slot & 63));
+        found_any = true;
+      }
+    }
+    break;
+  }
+  return found_any;
+}
+
 uint32_t ComputeCursorNodeTag(std::string_view node_id) {
   uint32_t h = ComputeCrc32(node_id);
   return ((h >> 8) & 0xFFFFFFu) | 1u;  // 24-bit non-zero tag
