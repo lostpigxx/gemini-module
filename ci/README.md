@@ -129,12 +129,12 @@ The suite restores both module and notification settings.
 ## JSON command regression cases
 
 Run `python3 ci/sdk_compat_test.py` with all nine modules built in `build/` and Valkey 9.1.5 on PATH.
-Both the integration and ARM64 smoke jobs replay [321 cases](fixtures/json_commands.jsonl) over RESP2 and RESP3.
+Both the integration and ARM64 smoke jobs replay [420 cases](fixtures/json_commands.jsonl) over RESP2 and RESP3.
 Each case sets key `k` to `initial`, sends `argv` and checks the reply or error plus the document read back
 by `JSON.GET k`, including after failed writes. A JSONL `null` denotes a missing reply or key. The string
 `"null"` denotes JSON text. Error strings follow redis-py, which strips the leading `ERR `.
 
-The inputs come from [PR #109](https://github.com/lostpigxx/gemini-module/pull/109#issuecomment-7756421215).
+The first 321 inputs come from [PR #109](https://github.com/lostpigxx/gemini-module/pull/109#issuecomment-7756421215).
 The original comparison used Redis 8.12.2 with ReJSON 81200 and `json-auto-create-deep-paths=no`.
 312 cases use those reference results. Nine pin the following GeminiJSON behavior explicitly.
 
@@ -142,8 +142,21 @@ The original comparison used Redis 8.12.2 with ReJSON 81200 and `json-auto-creat
 - 206 and 209 return object fields in request order.
 - 208, 210, 211, 213 and 215 name the missing legacy path in the error.
 
-CI needs no reference server. Keep case IDs stable and append new inputs with independently checked
-expectations. Update the case count in `test_json_commands` when extending the fixture.
+Cases 322–420 check the GeminiJSON contract. Each protocol prints a coverage table against
+`COMMAND LIST FILTERBY MODULE GeminiJSON`. It lists the original case count per command, the IDs of
+the new cases by `scenario`, and actual high-level redis-py calls made in `test_json_sdk`. Setup and
+readback commands are excluded. A zero in the SDK column means raw command coverage only.
+Each registered command needs all three scenarios.
+
+- `success` checks a matching path or a successful subcommand.
+- `miss` checks the command's no-match result and unchanged document. A missing parent in
+  `JSON.MERGE` reports `path does not exist` (356). An empty patch is a successful no-op (357).
+- `error` checks the exact exception text and final state, including rejected regular expressions.
+
+[Generated cases](json_limits.py) separately check nesting depth, regex cost, JSONPath steps and matches,
+and reply limits at the threshold and one unit beyond it. Structured replies count RESP framing.
+The test restores the previous byte budget. CI needs no reference server. Keep case IDs stable, append
+inputs with independently checked expectations, and update the case count in `test_json_commands`.
 
 ## Script Reference
 

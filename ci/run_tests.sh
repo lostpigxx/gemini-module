@@ -119,6 +119,8 @@ launch_job() {
     if [ "$rc" -eq 0 ]; then
       if [[ $name == GTest:* ]]; then
         grep -E '^CTest: |tests passed|^Total Test time' "$log_file" || true
+      elif [[ $name == "SDK Compat:"* ]]; then
+        grep -E '^GeminiJSON RESP|^\|( Command |---| JSON\.)|^  PASS: .*gemini-json ' "$log_file" || true
       elif [[ $name == Chaos:* || $name == *PSYNC ]]; then
         grep -E 'JSON \(keys|Live migrated|^PSYNC |Seed replicated|TAKEOVER local|Verified post-election' \
           "$log_file" || true
