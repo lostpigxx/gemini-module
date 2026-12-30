@@ -10,13 +10,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import redis
-from redis.backoff import NoBackoff
 from redis.crc import key_slot
-from redis.retry import Retry
 
 from ..valkey_runtime import require_runtime
 from .cluster_topology import ClusterTopology
 from .config import preset_config, validate_config
+from .outage_guard import PeerCheck, direct
 from .outage_trace import REDIS_PY, compact, exchange, outcome
 
 KEYS = {"json": ["json:vol:77"], "bloom": ["bf:evc:39", "cms:gold:0"],
@@ -48,12 +47,13 @@ def batch(keys, seq, wait):
     return commands
 
 
-def issue(client, keys, seq, wait):
+def issue(client, keys, seq, wait, guard=None):
     # One send, no MULTI, no redirection, no replay. WAIT and writes use the same socket.
     commands = batch(keys, seq, wait)
     row = {"seq": seq, "start_ns": time.time_ns(), "commands": commands}
-    results, row["received_ns"], error = exchange(client, commands)
     end = 1 + len(keys) * 2
+    wire = guard.encode(commands, row, end) if guard else commands
+    results, row["received_ns"], error = exchange(client, wire)
     row["replies"] = [results[i] if i < len(results) else error for i in range(1, end)]
     row["outcomes"] = [outcome(cmd[0], reply) for cmd, reply in zip(commands[1:end], row["replies"])]
     if results:
@@ -61,21 +61,35 @@ def issue(client, keys, seq, wait):
     if len(results) > end:
         info = results[end]
         row["replication"] = compact(info) if isinstance(info, dict) else repr(info)
+        if guard:
+            row["writer_run_id"] = info.get("run_id") if isinstance(info, dict) else None
     if wait and len(results) > end + 1:
         row["wait"] = results[end + 1]
     if error:
         return dict(row, unknown=repr(error), partial=results)
     if type(results[0]) is not int or results[-1] != results[0]:
+        if guard:
+            return dict(row, client_mismatch=repr(results[-1]))
         raise AssertionError(f"CLIENT ID mismatch: {results}")
     return row
 
 
-def write_window(client, keys, ready, wait, rows):
+def submit(client, keys, seq, wait, rows, guard):
+    row = issue(client, keys, seq, wait, guard)
+    rows.append(row)
+    if guard:
+        status = confirmation(row, rows[0], guard.peer["port"])
+        return guard.observe(row, status)
+    return True
+
+
+def write_window(client, keys, ready, wait, rows, guard=None):
     if not ready.wait(timeout=12):
         raise TimeoutError("outage not observed")
     for seq in range(2, 402):
-        row = issue(client, keys, seq, wait)
-        rows.append(row)
+        if not submit(client, keys, seq, wait, rows, guard):
+            break
+        row = rows[-1]
         if "unknown" in row or any(status in ("unexpected", "rejected") for status in row["outcomes"]):
             break
         if wait and row["wait"] != 1:
@@ -194,7 +208,7 @@ def confirmation(row, seed, replica_port, *, no_promotion=False):
     """Label transport failures separately from WAIT=0, including a disconnect after WAIT."""
     if "unknown" in row:
         return "incomplete_after_wait" if "wait" in row else "incomplete"
-    if row["client"] != seed["client"]:
+    if "client_mismatch" in row or row["client"] != seed["client"]:
         return "different_connection"
     problem = write_error(row, None if no_promotion else replica_port)
     if problem and problem != "outage_rejection":
@@ -257,8 +271,71 @@ def verify_recovery(keys, result):
     complete = any(r["confirmation"] in ("replica_ack", "not_requested", "wait_zero") for r in rows[1:])
     if not complete or any("unknown" in row for row in rows):
         errors.append("inconclusive write window")
+    if "peer_check" in result:
+        for name in ("peer_check", "continuation"):
+            if problem := result[name].get("error"):
+                errors.append(f"{name}: {problem}")
+        if any(r["decision"] == "reconcile" for r in rows):
+            errors.append("unconfirmed writes require reconciliation")
     if errors:
         raise AssertionError(errors)
+
+
+def start_stream(client, keys, guard, rows):
+    for key in keys:
+        if key.startswith("cms:"):
+            client.execute_command("CMS.INITBYDIM", key, 128, 4)
+        if key.startswith("bf:"):
+            client.execute_command("BF.RESERVE", key, 0.00001, 512)
+    if not submit(client, keys, 1, True, rows, guard):
+        raise AssertionError("unverified seed")
+
+
+def read_pair(shard, keys, rows, report, field="after"):
+    """A late CLUSTERDOWN is fatal, but preserve the other node's evidence. Never replay the writes."""
+    samples = report[field] = []
+    for node in (shard.primary, shard.replica):
+        try:
+            samples.append(readback(node, keys, rows))
+        except (redis.RedisError, OSError) as exc:
+            samples.append({"port": node.port, "read_error": repr(exc)})
+    if any("read_error" in data for data in samples):
+        for data in samples:
+            if "read_error" not in data:
+                data["strict_errors"] = check(keys, rows, data)
+        raise AssertionError("incomplete recovery readback")
+
+
+def continue_on_owner(shard, keys, ttl_ms, report):
+    """Exercise a fresh generation after recovery. Never replay or overwrite a disputed write."""
+    fresh = [key.split(":")[0] + ":after:" + control(key).removeprefix("counter:") for key in keys]
+    report.update(keys=fresh, batches=[])
+    rows = report["batches"]
+    guard = PeerCheck(shard, ttl_ms, report)
+    with direct(shard.primary.port) as client:
+        start_stream(client, fresh, guard, rows)
+    read_pair(shard, fresh, rows, report, field="readback")
+    for data in report["readback"]:
+        if errors := check(fresh, rows, data):
+            raise AssertionError(errors)
+    guard.audit(shard, rows)
+
+
+def finish_experiment(topo, shard, keys, rows, guard, result):
+    # Keep intact evidence on both paths even if the independent follow-up fails.
+    result["continuation"] = {}
+    try:
+        if any(topo.slot_owner_shard(key_slot(k.encode())) != 1 for k in keys):
+            raise AssertionError("slot no longer assigned to the expected shard")
+        guard.audit(shard, rows)
+    except (AssertionError, redis.RedisError, OSError, RuntimeError) as exc:
+        result["peer_check"]["error"] = repr(exc)
+        result["continuation"]["not_run"] = "unverified recovery"
+        return
+    try:
+        continue_on_owner(shard, keys, guard.ttl_ms, result["continuation"])
+    except (AssertionError, redis.RedisError, OSError, RuntimeError) as exc:
+        result["continuation"]["error"] = repr(exc)
 
 
 def run(topo, keys, wait, result):
@@ -272,18 +349,14 @@ def run(topo, keys, wait, result):
 
     shard = topo.shards[1]
     old = shard.primary
-    with redis.Redis(host="127.0.0.1", port=old.port, socket_timeout=10, single_connection_client=True,
-                     retry=Retry(NoBackoff(), 0)) as client:
+    guard = PeerCheck(shard, result["guard_ms"], result["peer_check"]) if "peer_check" in result else None
+    with direct(old.port) as client:
         for key in keys:
             slot = key_slot(key.encode())
             if key_slot(control(key).encode()) != slot or topo.slot_owner_shard(slot) != 1:
                 raise AssertionError(f"unexpected slot {slot} for {key}")
-            if key.startswith("cms:"):
-                client.execute_command("CMS.INITBYDIM", key, 128, 4)
-            if key.startswith("bf:"):
-                client.execute_command("BF.RESERVE", key, 0.00001, 512)
-        seed = issue(client, keys, 1, True)
-        rows.append(seed)
+        start_stream(client, keys, guard, rows)
+        seed = rows[0]
         if (confirmation(seed, seed, shard.replica.port) != "replica_ack"
                 or not set(seed["outcomes"]) <= {"success", "inserted"}):
             raise AssertionError(f"seed not acknowledged: {rows}")
@@ -292,14 +365,16 @@ def run(topo, keys, wait, result):
             if errors := check(keys, rows, data):
                 raise AssertionError(f"seed mismatch: {errors}")
         with ThreadPoolExecutor(max_workers=1) as pool:
-            worker = pool.submit(write_window, client, keys, ready, wait, rows)
+            worker = pool.submit(write_window, client, keys, ready, wait, rows, guard)
             seen, _ = topo.outage_shard(1, event=event)
             if not seen:
                 raise AssertionError("no CLUSTERDOWN")
             worker.result()
     if not topo.wait_converged(15):
         raise AssertionError("no convergence after recovery")
-    result["after"] = [readback(n, keys, rows) for n in (shard.primary, shard.replica)]
+    read_pair(shard, keys, rows, result)
+    if guard:
+        finish_experiment(topo, shard, keys, rows, guard, result)
     print(f"port {old.port} -> {shard.primary.port}, batches={len(rows) - 1}", flush=True)
     verify_recovery(keys, result)
 
@@ -308,10 +383,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("module", choices=KEYS)
     parser.add_argument("--wait", action="store_true")
+    parser.add_argument("--verify-peer", action="store_true", help="Check designated receiver after each WAIT")
+    parser.add_argument("--guard-ms", type=int, help="Experimental write lifetime, implies --verify-peer and --wait")
     parser.add_argument("--no-promotion", action="store_true", help="Separate control without automatic elections")
     parser.add_argument("--build-dir", default="build")
     parser.add_argument("--report-dir", required=True)
     args = parser.parse_args()
+    if args.guard_ms is not None and not 1 <= args.guard_ms <= 60000:
+        parser.error("--guard-ms must be in [1, 60000]")
+    if args.guard_ms or args.verify_peer:
+        args.wait = True
     cfg = preset_config("smoke")
     cfg.build_dir = args.build_dir
     cfg.report_dir = args.report_dir
@@ -330,6 +411,8 @@ def main():
     result = dict(redis_py=redis.__version__, protocol=2, wait=args.wait, retries=0, events=[], batches=[],
                   no_promotion=args.no_promotion, modules=cfg.modules,
                   slots={k: key_slot(k.encode()) for k in keys})
+    if args.guard_ms or args.verify_peer:
+        result.update(peer_check={}, guard_ms=args.guard_ms)
     try:
         topo.start()
         run(topo, keys, args.wait, result)
