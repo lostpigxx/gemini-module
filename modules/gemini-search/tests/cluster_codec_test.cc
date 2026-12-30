@@ -1341,11 +1341,20 @@ TEST(ClusterCodecTest, HybridDistanceOutOfFloatRangeAndInvalidHllRhoRejected) {
   req.index_name = "idx";
   req.query_str = "*";
   req.raw_zero_limit = true;
+  req.raw_has_projection = true;
+  req.raw_projected_fields = {"cat", "price", "sku"};
   std::string wire;
   EncodeAggMapRequest(req, wire);
   RpcAggMapRequest out_req;
   ASSERT_TRUE(DecodeAggMapRequest(wire, out_req));
   EXPECT_TRUE(out_req.raw_zero_limit);
+  EXPECT_TRUE(out_req.raw_has_projection);
+  EXPECT_EQ(out_req.raw_projected_fields, req.raw_projected_fields);
+  // Truncated projection payload must fail cleanly
+  for (size_t cut = 1; cut < wire.size(); ++cut) {
+    RpcAggMapRequest partial;
+    EXPECT_FALSE(DecodeAggMapRequest(std::string_view(wire.data(), cut), partial));
+  }
 
   // 4. Thread-safe concurrent ComputeCrc32
   std::vector<std::thread> threads;

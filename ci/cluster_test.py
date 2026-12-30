@@ -1749,9 +1749,196 @@ def test_search_cluster_phase70(
                 n.execute_command("FT.CONFIG", "SET", "CLUSTER_AGG_MAX_GROUPS", "100000")
 
         assert nodes[0].execute_command("FT.DROPINDEX", "p70_agg") == "OK"
+
+        # ── 7. Phase 106: Streaming shard Map, projection pushdown & cluster FT.PROFILE AGGREGATE ──
+        stream_create = [
+            "FT.CREATE", "p106_agg", "ON", "HASH", "PREFIX", "1", "p106:",
+            "SCHEMA",
+            "cat", "TAG", "SORTABLE",
+            "tag", "TAG", "SORTABLE",
+            "price", "NUMERIC", "SORTABLE",
+            "qty", "NUMERIC", "SORTABLE",
+            "blob", "TEXT",
+            "emb", "VECTOR", "FLAT", "6", "TYPE", "FLOAT32", "DIM", "4", "DISTANCE_METRIC", "L2",
+        ]
+        assert sa.execute_command(*stream_create) == "OK"
+        assert nodes[0].execute_command(*stream_create) == "OK"
+        stream_vecs = {}
+        for i in range(180):
+            k = f"p106:{i:04d}"
+            vb = struct.pack("<4f", float(i % 7), float((i * 3) % 11), float((i * 5) % 13), 1.0)
+            stream_vecs[i] = vb
+            mapping = {
+                b"cat": cats[i % len(cats)].encode(),
+                b"price": str(10 + (i * 7) % 300).encode(),
+                b"qty": str(1 + (i % 5)).encode(),
+                b"blob": (f"large_unused_payload_{i}_" * 32).encode(),
+                b"emb": vb,
+            }
+            if i % 5 == 0:
+                mapping[b"tag"] = b""  # explicit empty string value
+            elif i % 5 != 1:
+                mapping[b"tag"] = f"t_{i % 12}".encode()
+            # i % 5 == 1 intentionally omits 'tag' to verify missing vs empty parity
+            sa_raw.hset(k, mapping=mapping)
+            rc_raw.hset(k, mapping=mapping)
+
+        # Edge-case docs: missing group key, negative qty, and non-scalar/multi-valued NUMERIC SORTABLE fields
+        edge_docs = [
+            ("p106:edge_missing_cat", {b"price": b"120", b"qty": b"-7", b"tag": b"t_edge", b"emb": stream_vecs[0]}),
+            ("p106:edge_missing_qty", {b"cat": b"cloud", b"price": b"130", b"emb": stream_vecs[1]}),
+            ("p106:edge_multi_num", {b"cat": b"books", b"price": b"140", b"qty": b"10,20", b"emb": stream_vecs[2]}),
+            ("p106:edge_partial_num", {b"cat": b"home", b"price": b"150", b"qty": b"abc,15", b"emb": stream_vecs[3]}),
+        ]
+        for ek, emap in edge_docs:
+            sa_raw.hset(ek, mapping=emap)
+            rc_raw.hset(ek, mapping=emap)
+
+        # 7a. Numeric range + sortable dict streaming partial GROUPBY on shards (including non-scalar fallback)
+        range_stream_cmd = [
+            "FT.AGGREGATE", "p106_agg", "@price:[50 200]",
+            "GROUPBY", "1", "@cat",
+            "REDUCE", "COUNT", "0", "AS", "cnt",
+            "REDUCE", "SUM", "1", "@price", "AS", "sum_p",
+            "REDUCE", "AVG", "1", "@qty", "AS", "avg_q",
+            "REDUCE", "MIN", "1", "@qty", "AS", "min_q",
+            "REDUCE", "MAX", "1", "@qty", "AS", "max_q",
+            "SORTBY", "2", "@cat", "ASC",
+        ]
+        exp_rs = rows_to_dicts(sa_raw.execute_command(*range_stream_cmd))
+        got_rs = rows_to_dicts(nodes_raw[1].execute_command(*range_stream_cmd))
+        assert len(got_rs) == len(exp_rs) and len(got_rs) > 0
+        for g, e in zip(got_rs, exp_rs):
+            assert g["cat"] == e["cat"] and g["cnt"] == e["cnt"]
+            for fld in ("sum_p", "avg_q", "min_q", "max_q"):
+                assert abs(float(g[fld]) - float(e[fld])) <= 1e-5
+
+        # Compare streaming vs non-streaming (adding STDDEV forces BuildPartialGroups) on multi-valued numeric field
+        nonstream_check_cmd = range_stream_cmd[:-4] + [
+            "REDUCE", "STDDEV", "1", "@qty", "AS", "std_q",
+            "SORTBY", "2", "@cat", "ASC",
+        ]
+        got_ns = rows_to_dicts(nodes_raw[1].execute_command(*nonstream_check_cmd))
+        assert len(got_ns) == len(got_rs)
+        for gs, gn in zip(got_rs, got_ns):
+            assert gs["cat"] == gn["cat"] and gs["cnt"] == gn["cnt"]
+            for fld in ("sum_p", "avg_q", "min_q", "max_q"):
+                assert abs(float(gs[fld]) - float(gn[fld])) <= 1e-5
+
+        # 7b. General streaming partial GROUPBY with COUNT_DISTINCT (empty string vs missing field)
+        gen_stream_cmd = [
+            "FT.AGGREGATE", "p106_agg", "*",
+            "GROUPBY", "1", "@cat",
+            "REDUCE", "COUNT", "0", "AS", "cnt",
+            "REDUCE", "COUNT_DISTINCT", "1", "@tag", "AS", "cd_tag",
+            "REDUCE", "SUM", "1", "@qty", "AS", "sum_q",
+            "SORTBY", "2", "@cat", "ASC",
+        ]
+        exp_gs = rows_to_dicts(sa_raw.execute_command(*gen_stream_cmd))
+        got_gs = rows_to_dicts(nodes_raw[2].execute_command(*gen_stream_cmd))
+        assert len(got_gs) == len(exp_gs) == len(cats) + 1
+        for g, e in zip(got_gs, exp_gs):
+            assert g["cat"] == e["cat"] and g["cnt"] == e["cnt"]
+            assert g["cd_tag"] == e["cd_tag"] and g["sum_q"] == e["sum_q"]
+
+        # 7b-2. Empty GROUPBY 0, global GROUPBY 0 with reducers, and empty reducer alias parity
+        empty_gb_sa = sa_raw.execute_command("FT.AGGREGATE", "p106_agg", "@cat:{cloud}", "GROUPBY", "0")
+        empty_gb_cl = nodes_raw[0].execute_command("FT.AGGREGATE", "p106_agg", "@cat:{cloud}", "GROUPBY", "0")
+        assert empty_gb_sa[0] == empty_gb_cl[0] and empty_gb_sa[0] > 1
+
+        global_gb_cmd = [
+            "FT.AGGREGATE", "p106_agg", "*",
+            "GROUPBY", "0",
+            "REDUCE", "COUNT", "0", "AS", "cnt",
+            "REDUCE", "SUM", "1", "@qty", "AS", "",
+        ]
+        exp_gg = rows_to_dicts(sa_raw.execute_command(*global_gb_cmd))
+        got_gg = rows_to_dicts(nodes_raw[0].execute_command(*global_gb_cmd))
+        assert exp_gg == got_gg and "" in got_gg[0]
+
+        # 7c. Streaming GROUPBY still enforces CLUSTER_AGG_MAX_GROUPS
+        try:
+            for n in nodes:
+                assert n.execute_command("FT.CONFIG", "SET", "CLUSTER_AGG_MAX_GROUPS", "2") == "OK"
+            for q in ("@price:[50 200]", "*"):
+                try:
+                    nodes[0].execute_command(
+                        "FT.AGGREGATE", "p106_agg", q,
+                        "GROUPBY", "1", "@cat", "REDUCE", "COUNT", "0", "AS", "cnt"
+                    )
+                    raise AssertionError(f"Expected CLUSTER_AGG_MAX_GROUPS on streaming query {q}")
+                except ResponseError as e:
+                    assert "CLUSTER_AGG_MAX_GROUPS" in str(e), f"Unexpected error: {e}"
+        finally:
+            for n in nodes:
+                n.execute_command("FT.CONFIG", "SET", "CLUSTER_AGG_MAX_GROUPS", "100000")
+
+        # 7d. Projection pushdown on pre-APPLY/FILTER + GROUPBY, SORTBY MAX + GROUPBY, and KNN + GROUPBY
+        proj_cmds = [
+            [
+                "FT.AGGREGATE", "p106_agg", "*",
+                "APPLY", "@price * @qty", "AS", "rev",
+                "FILTER", "@rev >= 100 && exists(@tag)",
+                "GROUPBY", "1", "@cat",
+                "REDUCE", "SUM", "1", "@rev", "AS", "srev",
+                "SORTBY", "2", "@cat", "ASC",
+            ],
+            [
+                "FT.AGGREGATE", "p106_agg", "*",
+                "APPLY", "@price * 2", "AS", "price",
+                "SORTBY", "2", "@price", "DESC", "MAX", "30",
+                "GROUPBY", "1", "@cat",
+                "REDUCE", "COUNT", "0", "AS", "cnt",
+                "REDUCE", "MAX", "1", "@price", "AS", "max_p",
+                "SORTBY", "2", "@cat", "ASC",
+            ],
+            [
+                "FT.AGGREGATE", "p106_agg", "*=>[KNN 20 @emb $qv AS dist]",
+                "PARAMS", "2", "qv", stream_vecs[5],
+                "FILTER", "exists(@tag)",
+                "GROUPBY", "1", "@cat",
+                "REDUCE", "COUNT", "0", "AS", "cnt",
+                "REDUCE", "AVG", "1", "@dist", "AS", "avg_d",
+                "SORTBY", "4", "@cnt", "DESC", "@cat", "ASC",
+                "DIALECT", "2",
+            ],
+        ]
+        for pcmd in proj_cmds:
+            exp_p = rows_to_dicts(sa_raw.execute_command(*pcmd))
+            got_p = rows_to_dicts(nodes_raw[0].execute_command(*pcmd))
+            assert len(got_p) == len(exp_p) and len(got_p) > 0
+            for g, e in zip(got_p, exp_p):
+                assert g["cat"] == e["cat"]
+                for k_field, e_val in e.items():
+                    if k_field == "cat":
+                        continue
+                    assert abs(float(g[k_field]) - float(e_val)) <= 1e-4
+
+        # 7e. Cluster FT.PROFILE AGGREGATE parity and 3-shard breakdown
+        prof_reply = nodes_raw[1].execute_command(
+            "FT.PROFILE", "p106_agg", "AGGREGATE", "QUERY", "@price:[50 200]",
+            "GROUPBY", "1", "@cat",
+            "REDUCE", "COUNT", "0", "AS", "cnt",
+            "REDUCE", "SUM", "1", "@price", "AS", "sum_p",
+            "SORTBY", "2", "@cat", "ASC",
+        )
+        assert isinstance(prof_reply, list) and len(prof_reply) == 2
+        prof_rows = rows_to_dicts([len(prof_reply[0])] + prof_reply[0])
+        assert len(prof_rows) == len(exp_rs)
+        for g, e in zip(prof_rows, exp_rs):
+            assert g["cat"] == e["cat"] and g["cnt"] == e["cnt"]
+            assert abs(float(g["sum_p"]) - float(e["sum_p"])) <= 1e-5
+        prof_meta = {}
+        for idx_m in range(0, len(prof_reply[1]), 2):
+            mk = prof_reply[1][idx_m].decode() if isinstance(prof_reply[1][idx_m], bytes) else str(prof_reply[1][idx_m])
+            prof_meta[mk] = prof_reply[1][idx_m + 1]
+        assert len(prof_meta["shards"]) == 3
+
+        assert nodes[0].execute_command("FT.DROPINDEX", "p106_agg") == "OK"
+        assert sa.execute_command("FT.DROPINDEX", "p106_agg") == "OK"
         print(
-            "  PASS: gemini-search Phase 70 (FT.AGGREGATE all 12 reducers + pre/post pipeline + 2-level GROUPBY "
-            "+ KNN aggregate + cross-node FT.CURSOR READ/DEL/MAXIDLE + CLUSTER_AGG_MAX_GROUPS)"
+            "  PASS: gemini-search Phase 70 + 106 (FT.AGGREGATE all 12 reducers + streaming shard Map + "
+            "projection pushdown + FT.PROFILE AGGREGATE + cross-node FT.CURSOR + CLUSTER_AGG_MAX_GROUPS)"
         )
     finally:
         for nr in nodes_raw:
@@ -1829,6 +2016,13 @@ def test_search_cluster_phase71(
                     hids = hres[1:]
                     if len(hids) != len(set(hids)):
                         query_errors.append(f"Duplicate doc_ids in FT.HYBRID during MIGRATE: {hids}")
+                        return
+                    pres = q_node.execute_command(
+                        "FT.PROFILE", "p71_mig", "AGGREGATE", "QUERY", "*",
+                        "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt",
+                    )
+                    if not (isinstance(pres, list) and len(pres) == 2 and pres[0]):
+                        query_errors.append(f"Malformed FT.PROFILE AGGREGATE reply during MIGRATE: {pres}")
                         return
                     query_count[0] += 1
             except Exception as exc:

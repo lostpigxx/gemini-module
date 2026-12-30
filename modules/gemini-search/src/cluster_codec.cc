@@ -1913,6 +1913,10 @@ void EncodeAggMapRequest(const RpcAggMapRequest& req, std::string& out) {
     }
   }
   w.WriteBool(req.raw_zero_limit);
+  w.WriteBool(req.raw_has_projection);
+  if (req.raw_has_projection) {
+    w.WriteStringVec(req.raw_projected_fields);
+  }
   w.WriteVarUint(static_cast<uint64_t>(req.assigned_slots.size()));
   for (const auto& [lo, hi] : req.assigned_slots) {
     w.WriteU16(lo);
@@ -1936,7 +1940,12 @@ bool ReadAggMapLimits(BinaryReader& r, RpcAggMapRequest& out) {
       out.raw_sortby_keys.emplace_back(std::move(f), desc);
     }
   }
-  return r.ReadBool(out.raw_zero_limit);
+  if (!r.ReadBool(out.raw_zero_limit)) return false;
+  if (!r.ReadBool(out.raw_has_projection)) return false;
+  if (out.raw_has_projection) {
+    return r.ReadStringVec(out.raw_projected_fields, 4096, kMaxErrorMsgBytes);
+  }
+  return true;
 }
 }  // namespace
 

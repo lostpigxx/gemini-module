@@ -158,6 +158,7 @@ size_t NumericIndex::Size() const { return entries_.size(); }
 void NumericIndex::Clear() {
   id_to_str_.clear();
   ref_count_.clear();
+  non_scalar_docs_.clear();
   free_ids_.clear();
   str_to_id_.clear();
   entries_.clear();

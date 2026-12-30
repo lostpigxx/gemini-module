@@ -377,11 +377,12 @@ void ApplyAggSortby(std::vector<AggRow>& rows,
   }
 }
 
-void ApplyAggGroupby(std::vector<AggRow>& rows, const std::vector<std::string>& gb_fields,
-                     const std::vector<ReduceOp>& reducers) {
+bool ApplyAggGroupby(std::vector<AggRow>& rows, const std::vector<std::string>& gb_fields,
+                     const std::vector<ReduceOp>& reducers, std::string& error_out) {
   std::vector<PartialGroup> partial;
-  std::string ignored_err;
-  BuildPartialGroups(rows, gb_fields, reducers, /*max_groups=*/0, partial, ignored_err);
+  if (!BuildPartialGroups(rows, gb_fields, reducers, AggGroupLimits{}, partial, error_out)) {
+    return false;
+  }
 
   std::vector<AggRow> out;
   out.reserve(partial.size());
@@ -394,7 +395,53 @@ void ApplyAggGroupby(std::vector<AggRow>& rows, const std::vector<std::string>& 
     out.push_back(std::move(row));
   }
   rows = std::move(out);
+  return true;
 }
+
+void ApplyAggGroupby(std::vector<AggRow>& rows, const std::vector<std::string>& gb_fields,
+                     const std::vector<ReduceOp>& reducers) {
+  std::string ignored_err;
+  (void)ApplyAggGroupby(rows, gb_fields, reducers, ignored_err);
+}
+
+namespace {
+
+bool ExecuteApplyStage(std::vector<AggRow>& rows, const PipelineStage& stage, int64_t deadline_ms,
+                       std::string& error_out) {
+  ExprNode expr;
+  if (!ParseExpr(stage.apply_expr, expr, error_out)) return false;
+  for (size_t i = 0; i < rows.size(); i++) {
+    if (deadline_ms > 0 && (i & 1023) == 1023 && AggMonotonicMs() > deadline_ms) {
+      error_out = "ERR query timeout";
+      return false;
+    }
+    ExprValue val;
+    if (!TryEvalExpr(expr, rows[i], deadline_ms, val, error_out)) return false;
+    rows[i][stage.apply_alias] = val.AsString();
+  }
+  return true;
+}
+
+bool ExecuteFilterStage(std::vector<AggRow>& rows, const PipelineStage& stage, int64_t deadline_ms,
+                        std::string& error_out) {
+  ExprNode expr;
+  if (!ParseExpr(stage.filter_expr, expr, error_out)) return false;
+  std::vector<AggRow> kept;
+  kept.reserve(rows.size());
+  for (size_t i = 0; i < rows.size(); i++) {
+    if (deadline_ms > 0 && (i & 1023) == 1023 && AggMonotonicMs() > deadline_ms) {
+      error_out = "ERR query timeout";
+      return false;
+    }
+    ExprValue val;
+    if (!TryEvalExpr(expr, rows[i], deadline_ms, val, error_out)) return false;
+    if (val.Truthy()) kept.push_back(std::move(rows[i]));
+  }
+  rows = std::move(kept);
+  return true;
+}
+
+}  // namespace
 
 bool ExecuteAggPipelineStages(std::vector<AggRow>& rows, std::span<const PipelineStage> stages, int64_t deadline_ms,
                               std::string& error_out) {
@@ -406,42 +453,15 @@ bool ExecuteAggPipelineStages(std::vector<AggRow>& rows, std::span<const Pipelin
     switch (stage.type) {
       case PipelineStageType::kLoad:
         break;
-      case PipelineStageType::kApply: {
-        ExprNode expr;
-        if (!ParseExpr(stage.apply_expr, expr, error_out)) return false;
-        for (size_t i = 0; i < rows.size(); i++) {
-          if (deadline_ms > 0 && (i & 1023) == 1023 && AggMonotonicMs() > deadline_ms) {
-            error_out = "ERR query timeout";
-            return false;
-          }
-          ExprValue val;
-          if (!TryEvalExpr(expr, rows[i], deadline_ms, val, error_out)) return false;
-          rows[i][stage.apply_alias] = val.AsString();
-        }
+      case PipelineStageType::kApply:
+        if (!ExecuteApplyStage(rows, stage, deadline_ms, error_out)) return false;
         break;
-      }
-      case PipelineStageType::kFilter: {
-        ExprNode expr;
-        if (!ParseExpr(stage.filter_expr, expr, error_out)) return false;
-        std::vector<AggRow> kept;
-        kept.reserve(rows.size());
-        for (size_t i = 0; i < rows.size(); i++) {
-          if (deadline_ms > 0 && (i & 1023) == 1023 && AggMonotonicMs() > deadline_ms) {
-            error_out = "ERR query timeout";
-            return false;
-          }
-          ExprValue val;
-          if (!TryEvalExpr(expr, rows[i], deadline_ms, val, error_out)) return false;
-          if (val.Truthy()) {
-            kept.push_back(std::move(rows[i]));
-          }
-        }
-        rows = std::move(kept);
+      case PipelineStageType::kFilter:
+        if (!ExecuteFilterStage(rows, stage, deadline_ms, error_out)) return false;
         break;
-      }
       case PipelineStageType::kGroupby:
         if (stage.groupby_fields.empty() && stage.reducers.empty()) break;
-        ApplyAggGroupby(rows, stage.groupby_fields, stage.reducers);
+        if (!ApplyAggGroupby(rows, stage.groupby_fields, stage.reducers, error_out)) return false;
         break;
       case PipelineStageType::kSortby:
         ApplyAggSortby(rows, stage.sortby_keys, stage.sortby_max);
@@ -452,6 +472,231 @@ bool ExecuteAggPipelineStages(std::vector<AggRow>& rows, std::span<const Pipelin
     }
   }
   return true;
+}
+
+namespace {
+
+bool CollectExprRefsInto(const std::string& expr_str, const std::unordered_set<std::string>& produced,
+                         std::unordered_set<std::string>& needed) {
+  ExprNode node;
+  std::string parse_err;
+  if (!ParseExpr(expr_str, node, parse_err)) return false;
+  std::unordered_set<std::string> refs;
+  CollectExprFieldRefs(node, refs);
+  for (const auto& ref : refs) {
+    if (!produced.count(ref)) needed.insert(ref);
+  }
+  return true;
+}
+
+bool CollectStageInputRefs(const PipelineStage& stage, std::unordered_set<std::string>& produced,
+                           std::unordered_set<std::string>& needed) {
+  switch (stage.type) {
+    case PipelineStageType::kApply:
+      if (!CollectExprRefsInto(stage.apply_expr, produced, needed)) return false;
+      if (!stage.apply_alias.empty()) produced.insert(stage.apply_alias);
+      return true;
+    case PipelineStageType::kFilter:
+      return CollectExprRefsInto(stage.filter_expr, produced, needed);
+    case PipelineStageType::kSortby:
+      for (const auto& [key, desc] : stage.sortby_keys) {
+        (void)desc;
+        if (!key.empty() && !produced.count(key)) needed.insert(key);
+      }
+      return true;
+    case PipelineStageType::kLoad:
+    case PipelineStageType::kLimit:
+    case PipelineStageType::kGroupby:
+      return true;
+  }
+  return true;
+}
+
+void PopulateRawGroupbyProjection(const std::vector<PipelineStage>& stages, ClusterAggPlanSplit& split) {
+  constexpr size_t kMaxWireProjectedFields = 4096;
+  constexpr size_t kMaxWireFieldNameBytes = 4096;
+  for (size_t i = 0; i < stages.size(); ++i) {
+    if (stages[i].type != PipelineStageType::kGroupby) continue;
+    if (stages[i].groupby_fields.empty() && stages[i].reducers.empty()) continue;
+    auto projected = CollectRequiredFieldsBeforeGroupby(
+        std::span<const PipelineStage>(stages.data(), i), stages[i]);
+    if (!projected || projected->size() > kMaxWireProjectedFields) return;
+    for (const auto& f : *projected) {
+      if (f.size() > kMaxWireFieldNameBytes) return;
+    }
+    split.raw_has_projection = true;
+    split.raw_projected_fields = std::move(*projected);
+    return;
+  }
+}
+
+bool UpdateNumericReducer(PartialReducerState& st, const ReduceOp& op, const std::string& fval) {
+  double val = 0.0;
+  if (!TryParseAggDouble(fval, val)) return true;
+  if (op.func == ReduceFunc::kSum) {
+    st.sum += val;
+    st.has_val = true;
+  } else if (op.func == ReduceFunc::kAvg) {
+    st.sum += val;
+    st.count++;
+  } else if (op.func == ReduceFunc::kMin) {
+    if (!st.has_val || val < st.min_val) {
+      st.min_val = val;
+      st.has_val = true;
+    }
+  } else if (op.func == ReduceFunc::kMax) {
+    if (!st.has_val || val > st.max_val) {
+      st.max_val = val;
+      st.has_val = true;
+    }
+  } else if (op.func == ReduceFunc::kStddev) {
+    st.count++;
+    double delta = val - st.mean;
+    st.mean += delta / static_cast<double>(st.count);
+    double delta2 = val - st.mean;
+    st.m2 += delta * delta2;
+  } else if (op.func == ReduceFunc::kQuantile) {
+    st.quantile.Add(val);
+  }
+  return true;
+}
+
+void UpdateFirstValueReducer(PartialReducerState& st, const ReduceOp& op, const AggRow& row,
+                             const std::string& fval) {
+  if (!op.first_value_by.empty()) {
+    double sv = 0.0;
+    auto sit = row.find(op.first_value_by);
+    if (sit != row.end()) TryParseAggDouble(sit->second, sv);
+    if (!st.has_val ||
+        (op.first_value_desc ? (sv > st.first_sort_val) : (sv < st.first_sort_val)) ||
+        (sv == st.first_sort_val && fval < st.first_val)) {
+      st.has_val = true;
+      st.first_val = fval;
+      st.first_sort_val = sv;
+    }
+  } else if (!st.has_val) {
+    st.has_val = true;
+    st.first_val = fval;
+  }
+}
+
+void UpdateRandomSampleReducer(PartialReducerState& st, const ReduceOp& op, const std::string& fval,
+                               std::mt19937_64& rng) {
+  size_t k = (op.random_sample_count > 0) ? static_cast<size_t>(op.random_sample_count) : 0;
+  st.count++;
+  if (k == 0) return;
+  if (st.str_vals.size() < k) {
+    st.str_vals.push_back(fval);
+    return;
+  }
+  uint64_t j = rng() % st.count;
+  if (j < k) st.str_vals[static_cast<size_t>(j)] = fval;
+}
+
+bool UpdatePartialReducer(PartialReducerState& st, const ReduceOp& op, const AggRow& row,
+                          std::unordered_set<std::string>& dset, std::mt19937_64& rng,
+                          const AggGroupLimits& limits, std::string& error_out) {
+  if (op.func == ReduceFunc::kCount) {
+    st.count++;
+    return true;
+  }
+  auto fit = row.find(op.field);
+  if (fit == row.end()) return true;
+  const std::string& fval = fit->second;
+
+  switch (op.func) {
+    case ReduceFunc::kCount:
+      return true;
+    case ReduceFunc::kCountDistinct:
+      if (dset.find(fval) != dset.end()) return true;
+      if (limits.max_distinct_per_group > 0 && dset.size() >= limits.max_distinct_per_group) {
+        error_out =
+            "ERR aggregate exceeded COUNT_DISTINCT per-group limit (use COUNT_DISTINCTISH for high cardinality)";
+        return false;
+      }
+      dset.insert(fval);
+      st.str_vals.push_back(fval);
+      return true;
+    case ReduceFunc::kCountDistinctish:
+      st.hll.Add(fval);
+      return true;
+    case ReduceFunc::kTolist:
+      if (limits.max_list_per_group > 0 && st.str_vals.size() >= limits.max_list_per_group) {
+        error_out = "ERR aggregate exceeded TOLIST per-group limit";
+        return false;
+      }
+      st.str_vals.push_back(fval);
+      return true;
+    case ReduceFunc::kFirstValue:
+      UpdateFirstValueReducer(st, op, row, fval);
+      return true;
+    case ReduceFunc::kRandomSample:
+      UpdateRandomSampleReducer(st, op, fval, rng);
+      return true;
+    case ReduceFunc::kSum:
+    case ReduceFunc::kAvg:
+    case ReduceFunc::kMin:
+    case ReduceFunc::kMax:
+    case ReduceFunc::kStddev:
+    case ReduceFunc::kQuantile:
+      return UpdateNumericReducer(st, op, fval);
+  }
+  return true;
+}
+
+bool MergeGroupReducerWithLimits(PartialReducerState& dst, const PartialReducerState& src, const ReduceOp& op,
+                                 std::unordered_set<std::string>& dset, const AggGroupLimits& limits,
+                                 std::string& error_out) {
+  if (op.func == ReduceFunc::kCountDistinct) {
+    const size_t max_merged = limits.max_distinct_per_group == 0
+                                  ? 0
+                                  : (limits.max_distinct_per_group > std::numeric_limits<size_t>::max() / 2
+                                         ? std::numeric_limits<size_t>::max()
+                                         : limits.max_distinct_per_group * 2);
+    for (const auto& v : src.str_vals) {
+      if (dset.find(v) != dset.end()) continue;
+      if (max_merged > 0 && dset.size() >= max_merged) {
+        error_out = "ERR cluster aggregate exceeded COUNT_DISTINCT per-group limit "
+                    "(use COUNT_DISTINCTISH for high cardinality)";
+        return false;
+      }
+      dset.insert(v);
+    }
+    return true;
+  }
+  if (op.func == ReduceFunc::kTolist) {
+    if (limits.max_list_per_group > 0 &&
+        (dst.str_vals.size() > limits.max_list_per_group ||
+         src.str_vals.size() > limits.max_list_per_group - dst.str_vals.size())) {
+      error_out = "ERR cluster aggregate exceeded TOLIST per-group limit";
+      return false;
+    }
+    dst.str_vals.insert(dst.str_vals.end(), src.str_vals.begin(), src.str_vals.end());
+    return true;
+  }
+  MergeReducerState(dst, src, op);
+  return true;
+}
+
+}  // namespace
+
+std::optional<std::vector<std::string>> CollectRequiredFieldsBeforeGroupby(
+    std::span<const PipelineStage> pre_stages, const PipelineStage& groupby_stage) {
+  std::unordered_set<std::string> produced;
+  std::unordered_set<std::string> needed;
+  for (const auto& stage : pre_stages) {
+    if (!CollectStageInputRefs(stage, produced, needed)) return std::nullopt;
+  }
+  for (const auto& gf : groupby_stage.groupby_fields) {
+    if (!gf.empty() && !produced.count(gf)) needed.insert(gf);
+  }
+  for (const auto& op : groupby_stage.reducers) {
+    if (!op.field.empty() && !produced.count(op.field)) needed.insert(op.field);
+    if (!op.first_value_by.empty() && !produced.count(op.first_value_by)) needed.insert(op.first_value_by);
+  }
+  std::vector<std::string> out(needed.begin(), needed.end());
+  std::sort(out.begin(), out.end());
+  return out;
 }
 
 // ============================================================================
@@ -466,6 +711,7 @@ ClusterAggPlanSplit SplitAggPipeline(const std::vector<PipelineStage>& stages, b
   if (has_knn) {
     split.mode = ClusterAggPlanSplit::Mode::kRawRows;
     split.reduce_stages = stages;
+    PopulateRawGroupbyProjection(stages, split);
     return split;
   }
 
@@ -588,6 +834,7 @@ ClusterAggPlanSplit SplitAggPipeline(const std::vector<PipelineStage>& stages, b
   for (size_t i = cut; i < stages.size(); i++) {
     split.reduce_stages.push_back(stages[i]);
   }
+  PopulateRawGroupbyProjection(stages, split);
   return split;
 }
 
@@ -597,7 +844,7 @@ ClusterAggPlanSplit SplitAggPipeline(const std::vector<PipelineStage>& stages, b
 
 bool BuildPartialGroups(const std::vector<AggRow>& rows,
                         const std::vector<std::string>& gb_fields,
-                        const std::vector<ReduceOp>& reducers, size_t max_groups,
+                        const std::vector<ReduceOp>& reducers, const AggGroupLimits& limits,
                         std::vector<PartialGroup>& out_groups, std::string& error_out) {
   out_groups.clear();
 
@@ -613,7 +860,7 @@ bool BuildPartialGroups(const std::vector<AggRow>& rows,
     auto git = group_idx.find(gk);
     size_t gi = 0;
     if (git == group_idx.end()) {
-      if (max_groups > 0 && out_groups.size() >= max_groups) {
+      if (limits.max_groups > 0 && out_groups.size() >= limits.max_groups) {
         error_out = "ERR cluster aggregate exceeded CLUSTER_AGG_MAX_GROUPS limit";
         return false;
       }
@@ -639,106 +886,9 @@ bool BuildPartialGroups(const std::vector<AggRow>& rows,
 
     auto& pg = out_groups[gi];
     for (size_t ri = 0; ri < reducers.size(); ri++) {
-      const auto& op = reducers[ri];
-      auto& st = pg.reducers[ri];
-
-      if (op.func == ReduceFunc::kCount) {
-        st.count++;
-        continue;
-      }
-
-      auto fit = row.find(op.field);
-      if (fit == row.end()) continue;
-      const std::string& fval = fit->second;
-
-      switch (op.func) {
-        case ReduceFunc::kCount:
-          break;
-        case ReduceFunc::kCountDistinct: {
-          auto& dset = distinct_sets[gi][ri];
-          if (dset.size() < kMaxPartialDistinctPerGroup && dset.insert(fval).second) {
-            st.str_vals.push_back(fval);
-          }
-          break;
-        }
-        case ReduceFunc::kCountDistinctish: {
-          st.hll.Add(fval);
-          break;
-        }
-        case ReduceFunc::kTolist: {
-          if (st.str_vals.size() < kMaxPartialListPerGroup) {
-            st.str_vals.push_back(fval);
-          }
-          break;
-        }
-        case ReduceFunc::kFirstValue: {
-          if (!op.first_value_by.empty()) {
-            double sv = 0.0;
-            auto sit = row.find(op.first_value_by);
-            if (sit != row.end()) TryParseAggDouble(sit->second, sv);
-            if (!st.has_val ||
-                (op.first_value_desc ? (sv > st.first_sort_val) : (sv < st.first_sort_val)) ||
-                (sv == st.first_sort_val && fval < st.first_val)) {
-              st.has_val = true;
-              st.first_val = fval;
-              st.first_sort_val = sv;
-            }
-          } else if (!st.has_val) {
-            st.has_val = true;
-            st.first_val = fval;
-          }
-          break;
-        }
-        case ReduceFunc::kRandomSample: {
-          size_t k = (op.random_sample_count > 0) ? static_cast<size_t>(op.random_sample_count) : 0;
-          st.count++;
-          if (k == 0) break;
-          if (st.str_vals.size() < k) {
-            st.str_vals.push_back(fval);
-          } else {
-            uint64_t j = rng() % st.count;
-            if (j < k) {
-              st.str_vals[static_cast<size_t>(j)] = fval;
-            }
-          }
-          break;
-        }
-        case ReduceFunc::kSum:
-        case ReduceFunc::kAvg:
-        case ReduceFunc::kMin:
-        case ReduceFunc::kMax:
-        case ReduceFunc::kStddev:
-        case ReduceFunc::kQuantile: {
-          double val = 0.0;
-          if (!TryParseAggDouble(fval, val)) break;
-          if (op.func == ReduceFunc::kSum) {
-            st.sum += val;
-            st.has_val = true;
-          } else if (op.func == ReduceFunc::kAvg) {
-            st.sum += val;
-            st.count++;
-          } else if (op.func == ReduceFunc::kMin) {
-            if (!st.has_val || val < st.min_val) {
-              st.min_val = val;
-              st.has_val = true;
-            }
-          } else if (op.func == ReduceFunc::kMax) {
-            if (!st.has_val || val > st.max_val) {
-              st.max_val = val;
-              st.has_val = true;
-            }
-          } else if (op.func == ReduceFunc::kStddev) {
-            // Welford's online algorithm -> exact Chan triple (count, mean, m2)
-            st.count++;
-            double delta = val - st.mean;
-            st.mean += delta / static_cast<double>(st.count);
-            double delta2 = val - st.mean;
-            st.m2 += delta * delta2;
-          } else if (op.func == ReduceFunc::kQuantile) {
-            st.quantile.Add(val);
-          }
-          break;
-        }
+      if (!UpdatePartialReducer(pg.reducers[ri], reducers[ri], row, distinct_sets[gi][ri], rng, limits, error_out)) {
+        out_groups.clear();
+        return false;
       }
     }
   }
@@ -753,6 +903,15 @@ bool BuildPartialGroups(const std::vector<AggRow>& rows,
     }
   }
   return true;
+}
+
+bool BuildPartialGroups(const std::vector<AggRow>& rows,
+                        const std::vector<std::string>& gb_fields,
+                        const std::vector<ReduceOp>& reducers, size_t max_groups,
+                        std::vector<PartialGroup>& out_groups, std::string& error_out) {
+  AggGroupLimits limits;
+  limits.max_groups = max_groups;
+  return BuildPartialGroups(rows, gb_fields, reducers, limits, out_groups, error_out);
 }
 
 void MergeReducerState(PartialReducerState& dst, const PartialReducerState& src,
@@ -802,26 +961,11 @@ void MergeReducerState(PartialReducerState& dst, const PartialReducerState& src,
       break;
     }
     case ReduceFunc::kCountDistinct: {
-      // Deduplicate before truncating so repeated values across shards never crowd out new unique values.
-      constexpr size_t kMaxMergedDistinct = kMaxPartialDistinctPerGroup * 2;
-      if (dst.str_vals.size() + src.str_vals.size() <= kMaxMergedDistinct) {
-        dst.str_vals.insert(dst.str_vals.end(), src.str_vals.begin(), src.str_vals.end());
-      } else {
-        std::unordered_set<std::string> seen;
-        seen.reserve(std::min(kMaxMergedDistinct, dst.str_vals.size() + src.str_vals.size()));
-        std::vector<std::string> deduped;
-        deduped.reserve(std::min(kMaxMergedDistinct, dst.str_vals.size() + src.str_vals.size()));
-        for (const auto& v : dst.str_vals) {
-          if (seen.size() < kMaxMergedDistinct && seen.insert(v).second) {
-            deduped.push_back(v);
-          }
-        }
-        for (const auto& v : src.str_vals) {
-          if (seen.size() < kMaxMergedDistinct && seen.insert(v).second) {
-            deduped.push_back(v);
-          }
-        }
-        dst.str_vals = std::move(deduped);
+      // Uncapped direct merge for callers invoking MergeReducerState directly;
+      // MergeAndFinalizeGroups enforces explicit per-group limits before returning.
+      std::unordered_set<std::string> seen(dst.str_vals.begin(), dst.str_vals.end());
+      for (const auto& v : src.str_vals) {
+        if (seen.insert(v).second) dst.str_vals.push_back(v);
       }
       break;
     }
@@ -830,11 +974,7 @@ void MergeReducerState(PartialReducerState& dst, const PartialReducerState& src,
       break;
     }
     case ReduceFunc::kTolist: {
-      for (const auto& v : src.str_vals) {
-        if (dst.str_vals.size() < kMaxPartialListPerGroup) {
-          dst.str_vals.push_back(v);
-        }
-      }
+      dst.str_vals.insert(dst.str_vals.end(), src.str_vals.begin(), src.str_vals.end());
       break;
     }
     case ReduceFunc::kFirstValue: {
@@ -1013,21 +1153,20 @@ std::string FinalizeReducerState(PartialReducerState& st, const ReduceOp& op) {
 }
 
 bool MergeAndFinalizeGroups(const std::vector<std::vector<PartialGroup>>& shard_groups,
-                            const std::vector<ReduceOp>& reducers, size_t max_groups,
+                            const std::vector<ReduceOp>& reducers, const AggGroupLimits& limits,
                             std::vector<AggRow>& out_rows, std::string& error_out) {
   out_rows.clear();
   std::vector<PartialGroup> merged;
   std::unordered_map<std::string, size_t> group_idx;
   // O(1) incremental dedup for kCountDistinct across all shards so duplicates never consume quota
   std::vector<std::vector<std::unordered_set<std::string>>> distinct_sets;
-  constexpr size_t kMaxMergedDistinct = kMaxPartialDistinctPerGroup * 2;
 
   for (const auto& sgroups : shard_groups) {
     for (const auto& sg : sgroups) {
       auto git = group_idx.find(sg.group_key);
       size_t gi = 0;
       if (git == group_idx.end()) {
-        if (max_groups > 0 && merged.size() >= max_groups) {
+        if (limits.max_groups > 0 && merged.size() >= limits.max_groups) {
           error_out = "ERR cluster aggregate exceeded CLUSTER_AGG_MAX_GROUPS limit";
           return false;
         }
@@ -1048,15 +1187,9 @@ bool MergeAndFinalizeGroups(const std::vector<std::vector<PartialGroup>>& shard_
 
       auto& dst = merged[gi];
       for (size_t ri = 0; ri < reducers.size() && ri < sg.reducers.size(); ri++) {
-        if (reducers[ri].func == ReduceFunc::kCountDistinct) {
-          auto& dset = distinct_sets[gi][ri];
-          for (const auto& v : sg.reducers[ri].str_vals) {
-            if (dset.size() < kMaxMergedDistinct) {
-              dset.insert(v);
-            }
-          }
-        } else {
-          MergeReducerState(dst.reducers[ri], sg.reducers[ri], reducers[ri]);
+        if (!MergeGroupReducerWithLimits(dst.reducers[ri], sg.reducers[ri], reducers[ri],
+                                         distinct_sets[gi][ri], limits, error_out)) {
+          return false;
         }
       }
     }
@@ -1077,6 +1210,14 @@ bool MergeAndFinalizeGroups(const std::vector<std::vector<PartialGroup>>& shard_
     out_rows.push_back(std::move(row));
   }
   return true;
+}
+
+bool MergeAndFinalizeGroups(const std::vector<std::vector<PartialGroup>>& shard_groups,
+                            const std::vector<ReduceOp>& reducers, size_t max_groups,
+                            std::vector<AggRow>& out_rows, std::string& error_out) {
+  AggGroupLimits limits;
+  limits.max_groups = max_groups;
+  return MergeAndFinalizeGroups(shard_groups, reducers, limits, out_rows, error_out);
 }
 
 }  // namespace gemini_search

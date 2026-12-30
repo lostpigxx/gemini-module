@@ -10,6 +10,7 @@
 
 class SortableColumn {
   gemini_search::RmUnorderedMap<std::string, double> num_values_;
+  gemini_search::RmUnorderedSet<std::string> non_scalar_numeric_docs_;
   // Dictionary-encoded string column: avoids storing duplicate string copies per document
   // and enables O(1) array-indexed GROUPBY aggregation on low-cardinality TAG/TEXT fields.
   gemini_search::RmVector<std::string> dict_vals_;
@@ -75,8 +76,15 @@ class SortableColumn {
     return (it != doc_dict_ids_.end()) ? it->second : kMissingDictId;
   }
 
-  void SetNumeric(const std::string& doc_id, double value) {
+  bool HasOnlyScalarNumerics() const { return non_scalar_numeric_docs_.empty(); }
+
+  void SetNumeric(const std::string& doc_id, double value, bool exact_scalar = true) {
     num_values_[doc_id] = value;
+    if (exact_scalar) {
+      non_scalar_numeric_docs_.erase(doc_id);
+    } else {
+      non_scalar_numeric_docs_.insert(doc_id);
+    }
   }
   void SetString(const std::string& doc_id, const std::string& value) {
     auto existing = doc_dict_ids_.find(doc_id);
@@ -110,6 +118,7 @@ class SortableColumn {
   }
   void Remove(const std::string& doc_id) {
     num_values_.erase(doc_id);
+    non_scalar_numeric_docs_.erase(doc_id);
     auto it = doc_dict_ids_.find(doc_id);
     if (it != doc_dict_ids_.end()) {
       uint32_t old_id = it->second;
@@ -135,6 +144,7 @@ class SortableColumn {
   size_t Size() const { return num_values_.size() + doc_dict_ids_.size(); }
   void Clear() {
     num_values_.clear();
+    non_scalar_numeric_docs_.clear();
     dict_vals_.clear();
     dict_refcounts_.clear();
     dict_to_id_.clear();

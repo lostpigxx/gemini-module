@@ -585,6 +585,8 @@ struct RpcAggMapRequest {
   bool raw_zero_limit = false;
   bool raw_has_sortby = false;
   std::vector<std::pair<std::string, bool>> raw_sortby_keys;
+  bool raw_has_projection = false;
+  std::vector<std::string> raw_projected_fields;
   std::vector<std::pair<uint16_t, uint16_t>> assigned_slots;
 };
 

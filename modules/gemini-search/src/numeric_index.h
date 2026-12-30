@@ -21,6 +21,7 @@ class NumericIndex {
   gemini_search::RmVector<double> doc_val_;
   gemini_search::RmVector<uint8_t> doc_val_state_;
   gemini_search::RmUnorderedMap<uint32_t, gemini_search::RmVector<double>> doc_multi_vals_;
+  gemini_search::RmUnorderedSet<std::string> non_scalar_docs_;
 
   uint32_t InternDoc(const std::string& doc_id);
   void ReleaseDocRef(uint32_t did);
@@ -36,6 +37,10 @@ class NumericIndex {
 
   // Returns true if no document currently has multiple values indexed in this numeric field.
   bool HasSingleValuePerDoc() const { return doc_multi_vals_.empty(); }
+  // Returns true if every indexed numeric entry comes from a single scalar numeric string.
+  bool HasExactScalarValues() const { return doc_multi_vals_.empty() && non_scalar_docs_.empty(); }
+  void MarkNonScalarDoc(const std::string& doc_id) { non_scalar_docs_.insert(doc_id); }
+  void ClearNonScalarDoc(const std::string& doc_id) { non_scalar_docs_.erase(doc_id); }
 
   // Zero-copy streaming iteration over (doc_id, value) pairs in [min, max].
   // When HasSingleValuePerDoc() is true, each matching doc_id is visited at most once
