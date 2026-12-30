@@ -256,6 +256,12 @@ The repository provides two tiers of soak testing:
 
 ### 2. Full-Stack Soak (`ci/soak_full/`)
 
+For replication and failover tests, use the [Q1 recovery criteria](../doc/release-readiness.md#q1-故障与恢复预算) and [C2 evidence requirements](../doc/release-readiness.md#c2-按根因修复并证明能捕获回归).
+Keep the raw failure, per-command replies, same-slot native controls and replication history.
+Report lost writes (RPO) separately from time to restore service (RTO).
+An old primary can acknowledge a write before asynchronous replication reaches the promoted replica.
+Neither a `WAIT` result nor matching values after recovery can explain a rollback on its own.
+
 For a one-hour run, open **Actions → Soak → Run workflow**, select `main` and start the workflow. Two native Linux runners build the modules and run `mini --profile default` in parallel on x86_64 and ARM64 with Valkey 9.1.5. Each job has a 90-minute timeout and continues independently if its peer fails. Soak has no schedule, push, PR or Release trigger.
 
 Each job shows the report summary and uploads `soak-mini-linux-<arch>-attempt-<n>` for 14 days. The artifact includes `report.md`, `metrics.csv`, `metrics.sqlite`, `console.log` and any available failure diagnostics. The `disk.csv` file records free space in the workspace and `/tmp` every 30 seconds.
