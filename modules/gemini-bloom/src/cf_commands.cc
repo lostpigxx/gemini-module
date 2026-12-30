@@ -402,7 +402,17 @@ struct CuckooTransfer {
   static constexpr auto Lookup = GetFilter;
   static constexpr auto HeaderSize = CfComputeHeaderSize;
   static constexpr auto Encode = CfSerializeHeader;
-  static constexpr auto Decode = CfDeserializeHeader;
+  static CuckooChain* Decode(const void* data, size_t size) {
+    auto* filter = CfDeserializeHeader(data, size);
+    // Valkey can continue loading an AOF after a command returns an error.
+    // Surface an actionable warning only during recovery, never on client input.
+    if (!filter && (ValkeyModule_GetContextFlags(nullptr) & VALKEYMODULE_CTX_FLAGS_LOADING)) {
+      ValkeyModule_Log(nullptr, "warning",
+                       "GeminiBloom: CF.LOADCHUNK header rejected during recovery. CF keys may be missing. "
+                       "Only v2 dumps are supported. Rebuild old filters from source data.");
+    }
+    return filter;
+  }
   static ValkeyModuleType* Type() { return CuckooType; }
 
   static auto Bytes(auto& layer) {

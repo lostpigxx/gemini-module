@@ -12,17 +12,18 @@ All notable changes to `gemini-module` are documented in this file.
 
 ### Independent module versions
 
-- Each library reports its own version, development status, build type and Git SHA. A sibling JSON file records the linked library's SHA256. Bitmap, Bloom and JSON now register their independent 1.0.0 targets as `10000` in `MODULE LIST`. The other six retain `10502`. All nine remain unstable. Persistence formats are unchanged.
+- Each library reports its own version, development status, build type and Git SHA. A sibling JSON file records the linked library's SHA256. Bitmap, Bloom and JSON now register their independent 1.0.0 targets as `10000` in `MODULE LIST`. The other six retain `10502`. All nine remain unstable. Independent version reporting itself does not alter persistence formats.
 - Incremental builds now refresh the module Git SHA after consecutive commits in a regular checkout, including when CMake runs from the build directory.
 
 ### Release readiness tracking
 
 - Updated the [shared tracker](doc/release-readiness.md) with independent 1.0.0 acceptance plans for Bitmap, Bloom and JSON, including all three deployment topologies and all five Bloom data structures. No release or version change was made.
 
-### Bloom Cuckoo filter deletion
+### Bloom Cuckoo filter precision and deletion
 
-- `CF.DEL` now selects the matching layer with the most buckets. A legal deletion preserves the remaining occurrences across layers, including after v1 restore. The encoding and cumulative `CF.INFO` counters are unchanged.
-- Added a [B2 precision check](ci/bloom_cf_accuracy.py). The existing maximum `CF.COUNT` overestimate still exceeds the Q1 budget for one seed.
+- **Breaking change.** CF uses 16-bit fingerprints, RDB encoding 2 and a versioned SCANDUMP header. [Rebuild v1 filters offline from source data](modules/gemini-bloom/README.md#rebuilding-cuckoo-filters). Old command AOFs can load with missing or changed keys. Do not reuse old data directories or mix builds.
+- Slot storage doubles. Capacity is limited to 2^29 items before bucket rounding. The 1 GiB layer and 2 GiB chain limits remain in effect.
+- `CF.DEL` selects the matching layer with the most buckets to preserve remaining occurrences after legal deletions. The [B2 precision check](ci/bloom_cf_accuracy.py) covers both former overcount cases and cross-layer collisions with unchanged budgets.
 
 ### Bitmap command regression coverage
 

@@ -14,22 +14,34 @@
 // command documentation on redis.io; no RediSearch/RedisBloom source was
 // consulted.
 //
-// Each item is represented by a single-byte fingerprint stored in one of
+// Each item is represented by a 16-bit little-endian fingerprint stored in one of
 // `bucketSize_` slots within one of two candidate buckets. A slot value of
 // 0 means "empty" — the fingerprint hash is forced away from 0 so 0 never
 // collides with a real fingerprint.
 
-constexpr uint64_t kCfMaxBuckets = 1ULL << 30;
 constexpr uint32_t kCfMaxBucketSize = 255;
 constexpr uint32_t kCfMaxIterations = 65535;
 constexpr uint32_t kCfMaxLayers = 65535;
 constexpr uint64_t kCfMaxLayerDataSize = 1ULL * 1024 * 1024 * 1024;
 constexpr uint64_t kCfMaxTotalDataSize = 2ULL * 1024 * 1024 * 1024;
 
+using CfTag = uint16_t;
+constexpr uint64_t kCfSlotBytes = sizeof(CfTag);
+constexpr uint64_t kCfMaxBuckets = kCfMaxLayerDataSize / kCfSlotBytes;
+
+// Zero denotes an invalid layout. Validate dimensions before multiplying.
+// This byte count is shared by allocation, RDB and SCANDUMP.
+constexpr uint64_t CfLayerDataSize(uint64_t numBuckets, uint32_t bucketSize) {
+  if (numBuckets == 0 || numBuckets > kCfMaxBuckets || (numBuckets & (numBuckets - 1)) != 0) return 0;
+  if (bucketSize == 0 || bucketSize > kCfMaxBucketSize) return 0;
+  const uint64_t bytes = numBuckets * bucketSize * kCfSlotBytes;
+  return bytes <= kCfMaxLayerDataSize ? bytes : 0;
+}
+
 // Precomputed per-item hash pair so CuckooChain hashes an item only once
 // across all layers in the chain.
 struct CfItemHash {
-  uint8_t fp;
+  CfTag fp;
   uint32_t rawIndex;
 };
 
@@ -51,7 +63,7 @@ public:
   static std::optional<CuckooFilter> Create(uint64_t numBuckets, uint32_t bucketSize,
                                              uint32_t maxIterations);
   // Zero-copy constructor for RDB load: adopts an already-allocated bucket
-  // buffer of size numBuckets * bucketSize (takes ownership on success).
+  // buffer of size CfLayerDataSize(numBuckets, bucketSize) (takes ownership on success).
   static std::optional<CuckooFilter> FromLoadedBuffer(uint64_t numBuckets, uint32_t bucketSize,
                                                       uint32_t maxIterations, uint8_t* adoptedBuf);
 
@@ -87,14 +99,14 @@ public:
   uint64_t NumItems() const { return numItems_; }
   const uint8_t* GetBucketArray() const { return buckets_; }
   uint8_t* GetBucketArray() { return buckets_; }
-  uint64_t GetDataSize() const { return numBuckets_ * static_cast<uint64_t>(bucketSize_); }
+  uint64_t GetDataSize() const { return CfLayerDataSize(numBuckets_, bucketSize_); }
 
-private:
-  uint8_t* SlotsOf(uint64_t bucketIndex) { return buckets_ + bucketIndex * bucketSize_; }
-  const uint8_t* SlotsOf(uint64_t bucketIndex) const { return buckets_ + bucketIndex * bucketSize_; }
+ private:
+  uint8_t* SlotsOf(uint64_t bucketIndex) { return buckets_ + bucketIndex * bucketSize_ * kCfSlotBytes; }
+  const uint8_t* SlotsOf(uint64_t bucketIndex) const { return buckets_ + bucketIndex * bucketSize_ * kCfSlotBytes; }
 
   // Returns the slot index within the bucket holding `fp`, or -1 if absent.
-  int FindSlot(uint64_t bucketIndex, uint8_t fp) const;
+  int FindSlot(uint64_t bucketIndex, CfTag fp) const;
   // Returns the slot index of the first empty (zero) slot, or -1 if full.
   int FindEmptySlot(uint64_t bucketIndex) const;
 
@@ -108,6 +120,6 @@ private:
 // --- Fingerprint / candidate-bucket derivation ---
 // Exposed for unit testing of the partial-key symmetry property.
 
-uint8_t CfFingerprint(std::span<const std::byte> item);
+CfTag CfFingerprint(std::span<const std::byte> item);
 uint64_t CfIndexOf(std::span<const std::byte> item, uint64_t numBuckets);
-uint64_t CfAltIndex(uint64_t index, uint8_t fp, uint64_t numBuckets);
+uint64_t CfAltIndex(uint64_t index, CfTag fp, uint64_t numBuckets);

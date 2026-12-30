@@ -22,9 +22,14 @@ ELF dependencies are in manifest.json. The support matrix below takes precedence
 
 ## Upgrade and rollback rehearsal
 
+> **Bloom CF exception.** When upgrading from 8-bit CF v1 to 16-bit CF v2, never mount an old data directory
+> on the new stack, even a copy. A command AOF can load with missing or changed CF keys. Rebuild offline
+> from the authoritative source multiset in a fresh environment. Follow the Cuckoo filter rebuild procedure
+> in the packaged README.md and verify contents before cutover. Keep all peers on the same build.
+
 Quiesce writes. Save the old executable, module, configuration, RDB, entire AOF directory and checksums together.
-Restore an isolated copy with the old stack first. Test the new stack on another copy, verify application reads and
-writes, persist and restart. Verify replication and slot ownership for distributed deployments. If a check fails,
+Restore an isolated copy with the old stack first. For compatible formats, test the new stack on another copy,
+verify application reads and writes, persist and restart. Verify replication and slot ownership for distributed deployments. If a check fails,
 stop the new stack and restore the verified old stack and matching backup into a clean directory. Check the data
 and topology before resuming writes. Reconcile any post-backup writes separately.
 

@@ -7,7 +7,7 @@ Probabilistic data structures for **Valkey 9.1.5+**, bundled into a single `gemi
 | Data Type | RDB Type Name | RedisBloom RDB Compatibility | AOF Rewrite Replay |
 |---|---|---|---|
 | **Scalable Bloom Filter** | `MBbloom--` | Compatible (bidirectional RDB migration) | `BF.LOADCHUNK` |
-| **Scaling Cuckoo Filter** | `MBcuckoo-` | Command-compatible (private RDB format) | `CF.LOADCHUNK` |
+| **Scaling Cuckoo Filter** | `MBcuckoo-` | Command-compatible (private RDB v2) | `CF.LOADCHUNK` |
 | **Count-Min Sketch** | `MBcms----` | Command-compatible (private RDB format) | `CMS.LOADCHUNK` (internal) |
 | **Top-K (HeavyKeeper)** | `MBtopk---` | Command-compatible (private RDB format) | `TOPK.LOADCHUNK` (internal) |
 | **T-Digest** | `MBtdigest` | Command-compatible (private RDB format) | `TDIGEST.LOADCHUNK` (internal) |
@@ -32,6 +32,10 @@ Probabilistic data structures for **Valkey 9.1.5+**, bundled into a single `gemi
 | `BF.LOADCHUNK key iterator data` | `write deny-oom` | Restore filter chunks produced by `BF.SCANDUMP`. |
 
 ### Cuckoo Filter (`CF.*`)
+
+> **Breaking storage change. Rebuild v1 filters offline before cutover.** A server can start from an old
+> command AOF with missing or changed CF keys. Never open a v1 data directory with v2 or replicate between
+> versions. Read the [rebuild procedure](#rebuilding-cuckoo-filters) before changing any node.
 
 | Command | Flags | Description |
 |---|---|---|
@@ -61,6 +65,34 @@ strength of either reply can remove another item's fingerprint. A successful `CF
 Keep the source stable during a dump. If the final layer counts disagree with the header, the import
 fails and removes the incomplete destination. Retry from the header with a consistent dump.
 `COPY`, RDB and AOF preserve the next expected layer of an unfinished import.
+
+Each slot stores a 16-bit fingerprint. For bucket size `b`, a layer with requested capacity `n` uses
+`2 × b × bit_ceil(ceil(n / b))` bytes of bucket storage. The limits remain 1 GiB per layer and 2 GiB
+per chain, excluding metadata. The initial-size setting, `CF.RESERVE` and the `CAPACITY` option of
+`CF.INSERT` and `CF.INSERTNX` accept up to 2^29 slots. Creation checks the rounded layout again.
+For example, a capacity of 402,653,185
+with bucket size 3 would need 1.5 GiB and fails even though each individual setting is in range.
+Budget for copies, growth and recovery as well as the resident data.
+
+#### Rebuilding Cuckoo filters
+
+1. Stop writes and save a consistent application source of live items **including multiplicities**,
+   the filter configuration and expirations. Keep the old server, module and data directory together
+   for rollback. A v1 fingerprint cannot recover an item or its missing bits. Without source data,
+   keep running the matching v1 stack until a verified rebuild is possible.
+2. Start an isolated empty deployment on one build. Check `INFO GeminiBloom` for
+   `GeminiBloom_cf_rdb_version` equal to 2 and `GeminiBloom_cf_fingerprint_bits` equal to 16.
+   Recreate keys from the application source with `CF.RESERVE` and `CF.INSERT`, checking every reply.
+   Preserve other data separately. Reapply expirations and reconcile any writes since the snapshot.
+3. Compare membership and counts to the source multiset, verify replicas, persist, restart and verify again
+   before switching traffic. Historical cumulative counters start over on rebuild. For rollback, restore
+   the old deployment from its matching backup and reconcile later writes from the source.
+
+RDB, DUMP/RESTORE, MIGRATE and SCANDUMP use incompatible encodings across v1 and v2. Rewritten command
+AOFs carry LOADCHUNK headers. Valkey 9.1.5 may log errors yet finish loading with CF keys missing.
+An incremental command AOF can lack any format marker and produce different `CF.INSERTNX` decisions with
+no error. The same risk applies to incremental replication. Never use mixed builds, rolling upgrades,
+cross-version slot moves, old AOF replay or cross-version snapshots as a conversion path.
 
 ### Count-Min Sketch (`CMS.*`)
 
@@ -139,7 +171,7 @@ Use native `GeminiBloom.*` settings in `valkey.conf` or on the server command li
 | `GeminiBloom.bf-initial-size` | `100` | `1 .. 2^30` | Default initial capacity for auto-created Bloom filters |
 | `GeminiBloom.bf-expansion` | `2` | `1 .. 32768` | Default scaling expansion factor for Bloom filters |
 | `GeminiBloom.cf-bucket-size` | `2` | `1 .. 255` | Default bucket size for auto-created Cuckoo filters |
-| `GeminiBloom.cf-initial-size` | `1024` | `1 .. 2^30` | Default initial capacity for auto-created Cuckoo filters |
+| `GeminiBloom.cf-initial-size` | `1024` | `1 .. 2^29` | Default initial capacity for auto-created Cuckoo filters |
 | `GeminiBloom.cf-max-iterations` | `20` | `1 .. 65535` | Default max kick iterations before scaling a Cuckoo filter |
 | `GeminiBloom.cf-expansion` | `1` | `0 .. 32768` | Default expansion factor for Cuckoo filters (`0` = non-scaling) |
 | `GeminiBloom.cf-max-expansions` | `32` | `1 .. 65535` | Default maximum number of filter expansions for Cuckoo filters |

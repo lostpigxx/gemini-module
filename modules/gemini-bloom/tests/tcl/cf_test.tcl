@@ -537,6 +537,61 @@ test "CF.COUNT on missing key is 0" {
 
 puts "\n=== CF.INFO ==="
 
+test_assert "CF v2 reports format, accounts for two bytes per slot and enforces rounded bounds" {
+  set module_info [r INFO GeminiBloom]
+  foreach field {cf_rdb_version:2 cf_fingerprint_bits:16} {
+    if {[string first "GeminiBloom_$field\r\n" $module_info] < 0} { error "Missing metadata $field" }
+  }
+  r CF.RESERVE cf_size_small 16 BUCKETSIZE 4
+  r CF.RESERVE cf_size_large 32 BUCKETSIZE 4
+  set small [dict get [r CF.INFO cf_size_small] Size]
+  set large [dict get [r CF.INFO cf_size_large] Size]
+  if {$large - $small != 32} { error "Expected 2 bytes per slot, sizes $small and $large" }
+  if {[string length [lindex [r CF.SCANDUMP cf_size_small 1] 1]] != 32} { error "Unexpected layer size" }
+  foreach cmd {
+    {CF.RESERVE cf_huge 536870913}
+    {CF.INSERT cf_huge CAPACITY 536870913 ITEMS item}
+    {CF.RESERVE cf_huge 402653185 BUCKETSIZE 3}
+    {CONFIG SET GeminiBloom.cf-initial-size 536870913}
+  } {
+    if {![catch {r {*}$cmd}]} { error "Accepted out-of-range $cmd" }
+    if {[r EXISTS cf_huge]} { error "Invalid capacity left a key" }
+  }
+}
+
+test_assert "CF defaults enforce the rounded layer limit when creating a key" {
+  set oldSize [lindex [r CONFIG GET GeminiBloom.cf-initial-size] 1]
+  set oldBucket [lindex [r CONFIG GET GeminiBloom.cf-bucket-size] 1]
+  set failed [catch {
+    r CONFIG SET GeminiBloom.cf-initial-size 402653185
+    r CONFIG SET GeminiBloom.cf-bucket-size 3
+    foreach cmd {{CF.ADD cf_huge item} {CF.INSERT cf_huge ITEMS item}} {
+      if {![catch {r {*}$cmd}]} { error "Created an oversized filter using $cmd" }
+      if {[r EXISTS cf_huge]} { error "Oversized defaults left a key" }
+    }
+  } err opts]
+  r CONFIG SET GeminiBloom.cf-initial-size $oldSize
+  r CONFIG SET GeminiBloom.cf-bucket-size $oldBucket
+  if {$failed} { return -options $opts $err }
+}
+
+test_assert "CF v2 rejects legacy wire headers before installing a key" {
+  # Header and first layer from the v1 two-layer Q1 collision fixture.
+  set legacy [binary format H* 0200000000000000000000000000000002000000010000001400000002000000200000000100000000000000010000000000000002000000000000000200000000000000]
+  if {![catch {r CF.LOADCHUNK cf_legacy 1 $legacy} err] || ![string match "*corrupted header*" $err]} {
+    error "Legacy header unexpectedly accepted: $err"
+  }
+  if {[r EXISTS cf_legacy]} { error "Legacy header left a partial key" }
+  r CF.RESERVE cf_v2_src 1 BUCKETSIZE 1 EXPANSION 2
+  r CF.ADD cf_v2_src 57
+  r CF.LOADCHUNK cf_legacy {*}[r CF.SCANDUMP cf_v2_src 0]
+  if {![catch {r CF.LOADCHUNK cf_legacy 2 [binary format H* 8f]} err] ||
+      ![string match "*length mismatch*" $err]} {
+    error "Legacy layer unexpectedly accepted: $err"
+  }
+  if {[r EXISTS cf_legacy]} { error "Legacy layer left a partial key" }
+}
+
 test "CF.INFO returns full info (8 fields)" {
   r DEL info_basic
   r CF.RESERVE info_basic 1000
@@ -704,12 +759,12 @@ proc reject_changed_dump {} {
     r CF.RESERVE cf_changing $capacity BUCKETSIZE 1 EXPANSION 2
     # Both layouts have two buckets in the final layer. For the two-layer
     # case, fill a one-bucket filter first and restore its first layer.
-    if {$last == 2} { r CF.ADD cf_changing 0 }
-    r CF.ADD cf_changing 775
+    if {$last == 2} { r CF.ADD cf_changing 57 }
+    r CF.ADD cf_changing 141
     r CF.LOADCHUNK cf_inconsistent {*}[r CF.SCANDUMP cf_changing 0]
     if {$last == 2} { r CF.LOADCHUNK cf_inconsistent {*}[r CF.SCANDUMP cf_changing 1] }
     # The two items occupy disjoint buckets in the final layer.
-    r CF.ADD cf_changing 0
+    r CF.ADD cf_changing 57
     if {![catch {r CF.LOADCHUNK cf_inconsistent {*}[r CF.SCANDUMP cf_changing $last]} err] ||
         ![string match "*item count does not match*" $err]} {
       error "Expected an inconsistent import to fail, got $err"
@@ -724,8 +779,8 @@ proc copy_partial_cf {} {
   for {set i 0} {$i < 100} {incr i} { r CF.ADD cf_stable "persist:$i" }
   r CF.DEL cf_stable persist:0
   r CF.RESERVE cf_collision 1 BUCKETSIZE 1 MAXITERATIONS 20 EXPANSION 2
-  r CF.ADD cf_collision 0
-  r CF.ADD cf_collision 775
+  r CF.ADD cf_collision 57
+  r CF.ADD cf_collision 141
   foreach {src dst} {cf_stable cf_partial cf_collision cf_pending} {
     r CF.LOADCHUNK $dst {*}[r CF.SCANDUMP $src 0]
     r CF.LOADCHUNK $dst {*}[r CF.SCANDUMP $src 1]
@@ -749,7 +804,7 @@ proc finish_partial_cf {} {
     }
     if {[r DEBUG DIGEST-VALUE $dst] ne [r DEBUG DIGEST-VALUE $src]} { error "$dst changed during import" }
     if {$src eq "cf_collision"} {
-      if {[r CF.DEL $dst 775] != 1 || [r CF.EXISTS $dst 0] != 1 || [r CF.COUNT $dst 0] != 1} {
+      if {[r CF.DEL $dst 141] != 1 || [r CF.EXISTS $dst 57] != 1 || [r CF.COUNT $dst 57] != 1} {
         error "Lost survivor after completing $dst"
       }
       set info [r CF.INFO $dst]
@@ -1118,6 +1173,10 @@ test_assert "Cuckoo data replicates to a replica" {
 test_assert "Command-based AOF rewrite preserves an incomplete Cuckoo import and its copy" {
   reject_changed_dump
   copy_partial_cf
+  r CF.RESERVE cf_aof_v2 16384 BUCKETSIZE 4 MAXITERATIONS 20 EXPANSION 2
+  set keys {}
+  foreach id {490 815 490 815 8874 8874 8874 9824} { lappend keys "p:20261230:$id" }
+  if {[r CF.INSERT cf_aof_v2 ITEMS {*}$keys] ne "1 1 1 1 1 1 1 1"} { error "Fixture insert failed" }
   r CONFIG SET aof-use-rdb-preamble no
   r CONFIG SET appendonly yes
   for {set i 0} {$i < 150} {incr i} {
@@ -1126,11 +1185,18 @@ test_assert "Command-based AOF rewrite preserves an incomplete Cuckoo import and
     after 100
   }
   if {$i == 150 || ![string match "*aof_last_bgrewrite_status:ok*" $info]} { error "AOF rewrite failed" }
+  if {[r CF.DEL cf_aof_v2 p:20261230:490] != 1} { error "Incremental delete failed" }
+  if {[r CF.ADD cf_aof_v2 p:20261230:815] != 1} { error "Incremental add failed" }
+  set expected_dump [r DUMP cf_aof_v2]
   catch {redis_command $redis_fd SHUTDOWN NOSAVE}
   close $redis_fd
   set port [find_free_port]
   set redis_fd [start_redis $port $::test_dir cf_tcl_test.rdb --appendonly yes --aof-use-rdb-preamble no]
   if {[r EXISTS cf_inconsistent]} { error "Rejected import reappeared after command AOF" }
+  if {[r DUMP cf_aof_v2] ne $expected_dump} { error "CF v2 changed on command AOF restart" }
+  foreach {id count} {490 1 815 3 8874 3 9824 1} {
+    if {[r CF.COUNT cf_aof_v2 p:20261230:$id] != $count} { error "Wrong AOF multiplicity for $id" }
+  }
   finish_partial_cf
 }
 
