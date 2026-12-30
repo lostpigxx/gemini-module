@@ -152,14 +152,22 @@ bool CuckooChain::Contains(std::span<const std::byte> item) const {
 }
 
 bool CuckooChain::Delete(std::span<const std::byte> item) {
-  CfItemHash h = CfHashItem(item);
+  const CfItemHash h = CfHashItem(item);
+  // Delete from the most specific matching bucket pair. The XOR alternate
+  // commutes with masking to a smaller power of two. Thus a collision at
+  // this resolution is also a collision at every coarser resolution. If
+  // this slot represents another item, that item can take the requested
+  // copy's slot, preserving a distinct slot per surviving occurrence.
+  // v1 imports validate powers of two but need not order layers by size.
+  CuckooFilter* best = nullptr;
   for (auto& layer : Layers()) {
-    if (layer.cuckoo.Delete(h)) {
-      totalDeleted_++;
-      return true;
-    }
+    auto& filter = layer.cuckoo;
+    if (best && filter.NumBuckets() <= best->NumBuckets()) continue;
+    if (filter.Contains(h)) best = &filter;
   }
-  return false;
+  if (!best || !best->Delete(h)) return false;
+  ++totalDeleted_;
+  return true;
 }
 
 uint64_t CuckooChain::Count(std::span<const std::byte> item) const {

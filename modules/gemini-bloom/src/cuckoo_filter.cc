@@ -7,6 +7,7 @@
 #include <bit>
 #include <climits>
 #include <cstring>
+#include <utility>
 
 namespace {
 
@@ -35,6 +36,13 @@ constexpr std::array<uint32_t, 256> BuildAltHashLut() {
 }
 
 constexpr std::array<uint32_t, 256> kCfAltHashLut = BuildAltHashLut();
+
+// Every lookup, deletion and relocation must use the same pair at each
+// power-of-two resolution. CuckooChain::Delete relies on this projection.
+std::pair<uint64_t, uint64_t> CandidateBuckets(CfItemHash h, uint64_t numBuckets) {
+  const uint64_t first = h.rawIndex & (numBuckets - 1);
+  return {first, CfAltIndex(first, h.fp, numBuckets)};
+}
 
 // splitmix64 — a fast, stateless bit-mixer used here purely to pick a
 // pseudo-random victim bucket/slot during the kick loop. Using a
@@ -220,9 +228,7 @@ std::optional<bool> CuckooFilter::Insert(std::span<const std::byte> item) {
 
 std::optional<bool> CuckooFilter::Insert(CfItemHash h) {
   uint8_t fp = h.fp;
-  uint64_t mask = numBuckets_ - 1;
-  uint64_t i1 = static_cast<uint64_t>(h.rawIndex) & mask;
-  uint64_t i2 = i1 ^ (static_cast<uint64_t>(kCfAltHashLut[fp]) & mask);
+  const auto [i1, i2] = CandidateBuckets(h, numBuckets_);
 
   if (int slot = FindEmptySlot(i1); slot >= 0) {
     SlotsOf(i1)[slot] = fp;
@@ -270,7 +276,7 @@ std::optional<bool> CuckooFilter::Insert(CfItemHash h) {
     history[numKicks++] = {curIndex, victimSlot, evicted};
     slots[victimSlot] = curFp;
     curFp = evicted;
-    curIndex = curIndex ^ (static_cast<uint64_t>(kCfAltHashLut[curFp]) & mask);
+    curIndex = CfAltIndex(curIndex, curFp, numBuckets_);
 
     if (int slot = FindEmptySlot(curIndex); slot >= 0) {
       SlotsOf(curIndex)[slot] = curFp;
@@ -293,9 +299,7 @@ bool CuckooFilter::Contains(std::span<const std::byte> item) const {
 
 bool CuckooFilter::Contains(CfItemHash h) const {
   uint8_t fp = h.fp;
-  uint64_t mask = numBuckets_ - 1;
-  uint64_t i1 = static_cast<uint64_t>(h.rawIndex) & mask;
-  uint64_t i2 = i1 ^ (static_cast<uint64_t>(kCfAltHashLut[fp]) & mask);
+  const auto [i1, i2] = CandidateBuckets(h, numBuckets_);
   return FindSlot(i1, fp) >= 0 || FindSlot(i2, fp) >= 0;
 }
 
@@ -305,9 +309,7 @@ bool CuckooFilter::Delete(std::span<const std::byte> item) {
 
 bool CuckooFilter::Delete(CfItemHash h) {
   uint8_t fp = h.fp;
-  uint64_t mask = numBuckets_ - 1;
-  uint64_t i1 = static_cast<uint64_t>(h.rawIndex) & mask;
-  uint64_t i2 = i1 ^ (static_cast<uint64_t>(kCfAltHashLut[fp]) & mask);
+  const auto [i1, i2] = CandidateBuckets(h, numBuckets_);
 
   if (int slot = FindSlot(i1, fp); slot >= 0) {
     SlotsOf(i1)[slot] = 0;
@@ -348,9 +350,7 @@ uint64_t CuckooFilter::Count(std::span<const std::byte> item) const {
 
 uint64_t CuckooFilter::Count(CfItemHash h) const {
   uint8_t fp = h.fp;
-  uint64_t mask = numBuckets_ - 1;
-  uint64_t i1 = static_cast<uint64_t>(h.rawIndex) & mask;
-  uint64_t i2 = i1 ^ (static_cast<uint64_t>(kCfAltHashLut[fp]) & mask);
+  const auto [i1, i2] = CandidateBuckets(h, numBuckets_);
 
   auto CountBucket = [this, fp](uint64_t bIdx) -> uint64_t {
     const uint8_t* s = SlotsOf(bIdx);

@@ -273,3 +273,15 @@ TEST(CuckooFilterTest, SwarBucketSizesInsertCountDeleteRecount) {
     EXPECT_EQ(filter->NumItems(), afterDel) << "bucketSize=" << bs;
   }
 }
+
+TEST(CfHashTest, AlternateBucketProjectsToEverySmallerResolution) {
+  for (unsigned fp = 1; fp <= 255; ++fp) {
+    const uint64_t primary = 0x2acdda53;
+    const auto alternate = CfAltIndex(primary, static_cast<uint8_t>(fp), kCfMaxBuckets);
+    for (uint64_t n = 1; n <= kCfMaxBuckets; n *= 2) {
+      const uint64_t mask = n - 1;
+      EXPECT_EQ(CfAltIndex(primary & mask, static_cast<uint8_t>(fp), n), alternate & mask);
+      EXPECT_EQ(CfAltIndex(alternate & mask, static_cast<uint8_t>(fp), n), primary & mask);
+    }
+  }
+}

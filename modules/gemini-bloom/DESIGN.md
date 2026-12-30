@@ -734,6 +734,7 @@ tclsh modules/gemini-bloom/tests/tcl/bloom_test.tcl ./build/gemini_bloom.so
 
 ### 10.1 Cuckoo Filter（`CF.*` / `MBcuckoo-`）
 - **结构**：可扩展链 `CuckooChain` 管理多层 2 的幂桶数组 `CuckooFilter`，每槽 1 字节非零指纹（0 表示空槽），支持 `CF.DEL` 与 `CF.COUNT`。
+- **跨层删除**　每个成功插入且未删除的副本必须能对应一个独立的匹配槽。删除已知仍有副本的项时，选命中层中桶数最多的一层。v1 导入校验桶数为 2 的幂，但不要求层按大小排列。对相同指纹，备选桶由主桶与固定哈希异或后取低位得到。两个候选桶在大层重合（含主备互换）时，取更少低位后在任意小层仍重合。因此即使删到另一个项的槽，该项也能对应到待删副本在同层或更小层的槽。其余副本无需移动，`COUNT` 对合法操作序列保持不低于实际副本数。逆向推断不成立，先删小层会丢掉只在小层命中的项。删除需扫描各层元数据，额外空间为常量，桶布局和编码不变。
 - **内存与扩容保护**：单层上限 `1 GiB`（`kCfMaxLayerDataSize`）、总上限 `2 GiB`（`kCfMaxTotalDataSize`）、最大层数上限统一为 `kCfMaxLayers = 65535`（构造、扩容、配置、RDB 及 `SCANDUMP`/`LOADCHUNK` 共用同一常量）；非 2 的幂 `EXPANSION` 通过 `std::bit_ceil` 对齐保证扩容必成功。
 - **性能优化**：链级单次哈希（`CfHashItem`）+ 倒序查层；`CfAltIndex` 编译期 256 项 `constexpr` LUT 消除单字节哈希；64 槽栈上踢出历史消除踢出循环热路径堆分配；无借位 64-bit SWAR 并行桶匹配与计数。
 

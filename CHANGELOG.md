@@ -15,6 +15,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 - Updated the [shared tracker](doc/release-readiness.md) with independent 1.0.0 acceptance plans for Bitmap, Bloom and JSON, including all three deployment topologies and all five Bloom data structures. No release or version change was made.
 
+### Bloom Cuckoo filter deletion
+
+- `CF.DEL` now selects the matching layer with the most buckets. A legal deletion preserves the remaining occurrences across layers, including after v1 restore. The encoding and cumulative `CF.INFO` counters are unchanged.
+- Added a [B2 precision check](ci/bloom_cf_accuracy.py). The existing maximum `CF.COUNT` overestimate still exceeds the Q1 budget for one seed.
+
 ### Bitmap command regression coverage
 
 - The SDK suite checks Bitmap replies against Python sets over RESP2 and RESP3, including unsigned ID types, pagination, cursor termination and the effects of `RB.OP` on contents, TTLs and keyspace notifications.

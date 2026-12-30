@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "cf_chain.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -116,7 +117,7 @@ TEST(CuckooChainTest, MaxExpansionsReachedReturnsNullopt) {
   free(mem);
 }
 
-TEST(CuckooChainTest, DeleteHitsFirstMatchingLayer) {
+TEST(CuckooChainTest, DeleteSingleOccurrence) {
   auto* mem = static_cast<CuckooChain*>(malloc(sizeof(CuckooChain)));
   new (mem) CuckooChain(1024, 2, 20, 2, 32);
 
@@ -368,4 +369,80 @@ TEST(CuckooChainTest, ExpandsToMaxLayersAndRejectsNextWithoutMutation) {
   EXPECT_EQ(chain.NumLayers(), kCfMaxLayers);
   EXPECT_EQ(chain.TotalItems(), kCfMaxLayers);
   EXPECT_EQ(chain.Count(ToSpan(item)), kCfMaxLayers);
+}
+
+// Q1 B2: 0 and 775 share a fingerprint, but their two-bucket paths are disjoint.
+TEST(CuckooChainTest, LegalDeletePreservesCrossLayerCollision) {
+  const std::string items[] = {"0", "775"};
+  ASSERT_EQ(CfFingerprint(ToSpan(items[0])), CfFingerprint(ToSpan(items[1])));
+  for (int first : {0, 1}) {
+    for (int victim : {0, 1}) {
+      for (uint32_t bucketSize : {1u, 2u}) {
+        SCOPED_TRACE(::testing::Message() << first << '/' << victim << '/' << bucketSize);
+        CuckooChain chain(bucketSize, bucketSize, 20, 2, 32);
+        ASSERT_TRUE(chain.Add(ToSpan(items[first])).has_value());
+        ASSERT_TRUE(chain.Add(ToSpan(items[1 - first])).has_value());
+        ASSERT_EQ(chain.NumLayers(), bucketSize == 1 ? 2u : 1u);
+        ASSERT_TRUE(chain.Delete(ToSpan(items[victim])));
+        EXPECT_TRUE(chain.Contains(ToSpan(items[1 - victim])));
+        EXPECT_EQ(chain.Count(ToSpan(items[1 - victim])), 1u);
+        EXPECT_EQ(chain.TotalItems(), 2u);
+        EXPECT_EQ(chain.TotalDeleted(), 1u);
+        EXPECT_TRUE(chain.HasConsistentItemCount());
+      }
+    }
+  }
+}
+
+TEST(CuckooChainTest, EveryLegalOrderPreservesDuplicateMultiplicity) {
+  // Exercise equal and increasing layer sizes, including rounded expansion.
+  // Replay every insertion/deletion order for three copies of each value.
+  const std::string items[] = {"0", "775"};
+  for (uint32_t expansion : {1u, 2u, 3u}) {
+    std::string inserts = "000111";
+    do {
+      std::string deletes = "000111";
+      do {
+        SCOPED_TRACE(::testing::Message() << expansion << '/' << inserts << '/' << deletes);
+        CuckooChain chain(1, 1, 20, expansion, 6);
+        uint64_t live[2] = {};
+        for (char id : inserts) {
+          ASSERT_TRUE(chain.Add(ToSpan(items[id - '0'])).has_value());
+          ++live[id - '0'];
+        }
+        ASSERT_GE(chain.NumLayers(), 3u);
+        for (char id : deletes) {
+          ASSERT_TRUE(chain.Delete(ToSpan(items[id - '0'])));
+          --live[id - '0'];
+          ASSERT_TRUE(chain.HasConsistentItemCount());
+          ASSERT_EQ(chain.TotalItems(), inserts.size());
+          ASSERT_EQ(chain.TotalDeleted(), inserts.size() - live[0] - live[1]);
+          for (int i : {0, 1}) {
+            if (live[i]) {
+              ASSERT_TRUE(chain.Contains(ToSpan(items[i])));
+            }
+            ASSERT_GE(chain.Count(ToSpan(items[i])), live[i]);
+          }
+        }
+        for (const auto& item : items) ASSERT_EQ(chain.Count(ToSpan(item)), 0u);
+      } while (std::next_permutation(deletes.begin(), deletes.end()));
+    } while (std::next_permutation(inserts.begin(), inserts.end()));
+  }
+}
+
+TEST(CuckooChainTest, RejectedCollisionContributesNoOccurrence) {
+  CuckooChain chain(1, 1, 20, 2, 2);
+  ASSERT_TRUE(chain.Add(ToSpan("0")).has_value());
+  ASSERT_TRUE(chain.Add(ToSpan("775")).has_value());
+  ASSERT_FALSE(chain.Add(ToSpan("775")).has_value());
+  ASSERT_EQ(chain.TotalItems(), 2u);
+  ASSERT_TRUE(chain.Delete(ToSpan("775")));
+  EXPECT_TRUE(chain.Contains(ToSpan("0")));
+  EXPECT_EQ(chain.Count(ToSpan("0")), 1u);
+  ASSERT_TRUE(chain.Add(ToSpan("775")).has_value());
+  ASSERT_TRUE(chain.Delete(ToSpan("0")));
+  EXPECT_EQ(chain.Count(ToSpan("775")), 1u);
+  EXPECT_EQ(chain.TotalItems(), 3u);
+  EXPECT_EQ(chain.TotalDeleted(), 2u);
+  EXPECT_TRUE(chain.HasConsistentItemCount());
 }
