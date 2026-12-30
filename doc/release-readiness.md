@@ -55,18 +55,18 @@
 
 ### V1 独立版本与运行时身份
 
-**V1 源码验证完成，待 V2 接入。** [版本清单](../ci/module-versions.csv) 是九库产品版本、稳定状态、库名和验收资格的唯一来源。[CMake](../cmake/GeminiVersions.cmake) 按目标生成私有[版本头](../include/gemini_version.h.in)。Bitmap、Bloom、JSON 分别以 `1.0.0` 参加验收，另外六库保留 `1.5.2`。九库均为 `unstable`、`development`，包括 CMake 的 `Release` 构建。Syncer 保留 Cargo 版本，数据编码仍由模块维护。三个目标模块在 `MODULE LIST` 中从旧值 `10502` 变为 `10000`，不得凭数字大小判断升级兼容性或稳定性。
+**V1 源码验证完成，已接入 V2。** [版本清单](../ci/module-versions.csv) 是九库产品版本、稳定状态、库名和验收资格的唯一来源。[CMake](../cmake/GeminiVersions.cmake) 按目标生成私有[版本头](../include/gemini_version.h.in)。Bitmap、Bloom、JSON 分别以 `1.0.0` 参加验收，另外六库保留 `1.5.2`。九库均为 `unstable`、`development`，包括 CMake 的 `Release` 构建。Syncer 保留 Cargo 版本，数据编码仍由模块维护。三个目标模块在 `MODULE LIST` 中从旧值 `10502` 变为 `10000`，不得凭数字大小判断升级兼容性或稳定性。
 
 **2026-12-29，`codex/v1-module-versions`。** 从 `72c508c` 开始。旧镜像在 Bitmap 注册整数处失败（得到 `10502`）。本地临时验证提交 `b1298de71ca41696fbe37bfe1f27545720ab4cc3` 在 Linux ARM64、Valkey 9.1.5、GCC 14.2、CMake 3.31.6 下用 [Dockerfile](../Dockerfile.valkey9) 禁网无缓存构建。九库 `sha256sum build/gemini_*.so | sha256sum` 为 `f167b762e238c7e6d7fa7f8cf197b14484d7a703279223ee3e2c6176aa6b432b`。这些摘要只标识本地验证构建。
 
 - [九库回归](../ci/module_versions_test.py) 核对了 `MODULE LIST`、模块 `INFO`、加载日志、构建清单和动态库 SHA256。导出符号、smoke（含 RESP2/3 SDK 和 Tcl 重启）及临时 JSON 兼容模式验证通过。临时篡改 JSON 的清单摘要后测试失败。
 - [干净和增量构建](../ci/README.md#module-build-identity) 在同一目录只改 JSON，依次验证 `1.99.99`、`2.0.0`、`214748.36.47`。其余八库的版本、状态、修改时间和摘要不变，九库的编码版本不变。14 个无效输入均被拒绝，含分量溢出、整数冲突和预发布后缀。
 - 2026-12-29，[#215 复审回归](https://github.com/lostpigxx/gemini-module/pull/215#issuecomment-8180930613)。在上述 Linux ARM64 环境用 Git 2.47.3、Ninja 1.12.1 运行 `--git-head`，`7aa81c8` 在普通仓库第二次提交后仍报告上次 SHA。修复后，临时仓库从 `f1faafd` 经 `d6cb62c` 到 `dcacaa0` 的两次增量构建中，九库版本头、构建清单、`INFO` 和日志均与各次 HEAD 一致。另核对了从构建目录配置和独立工作树的 HEAD 依赖。
-- V2 读取与库同目录的 `gemini_<模块>.so.json`，复核动态库 SHA256、完整提交 SHA 和模块身份，再补归档所需的平台、工具和格式证据。`acceptance_eligible` 仅允许参加验收，不能授权发布。`unknown` SHA 仅适用开发诊断。未验 x86_64 或最终归档，发布工作流未改。
+- V2 读取与库同目录的 `gemini_<模块>.so.json`，复核动态库 SHA256、完整提交 SHA 和模块身份，再补归档所需的平台、工具和格式证据。`acceptance_eligible` 仅允许参加验收，不能授权发布。`unknown` SHA 仅适用开发诊断。V1 当时未验 x86_64 或最终归档，发布工作流在 V2 调整。
 
 ### V2 单模块归档和发布保护
 
-**依赖 V1。** [现有工作流](../.github/workflows/release.yml)接受全局 `v*`，剥离版本后缀，重新构建后固定打包九个库。演练只列目录和校验和。先使演练安全，再实现按模块选择与验证。同步更新[工作流说明](github_actions.md)。
+**已接入 V1，待双架构 CI。** [只读演练](../.github/workflows/release.yml)已移除标签触发及发布任务。[验包工具](../ci/module_package.py)复核单库身份、库和归档的 SHA256、清单、编码、平台与随包文档。常规 CI 复用两个原生构建，按模块执行[正反例](../ci/module_package_test.py)。按[工作流说明](github_actions.md)取得同一提交的归档和独立摘要后交 T1。批准列表为空，开发包不能转为正式包。
 
 - 分开内部构建和正式发布。内部演练按模块及提交生成本地验收包，无发布写权限。正式发布仅接受明确选中的模块和完整正式版本，拒绝全局标签、任何预发布后缀、未获准模块、清单不符、未知 SHA、缺失报告和重复覆盖。所有正反例用本地输入或只读演练验证，禁止推送测试标签。
 - 在 Linux x86_64、ARM64 分别构建。每个归档只含一个目标动态库及其说明、支持矩阵、依赖、许可、升级回退和已知限制。清单记录模块、版本、目标平台、提交、格式、构建工具和 SHA256。保留全仓 CI。
@@ -381,6 +381,8 @@ bash ci/run_full_soak.sh smoke --profile cluster-failover --seed 20261229 --keep
 按发生顺序追加。每行填入日期、任务编号与模块、PR 或提交、环境与产物摘要、结果、未验证项及下一步。验收报告按架构、拓扑、协议及数据结构给出明细。后续决策以最新记录为准。
 
 2026-12-29，`codex/v1-module-versions` 的九库构建和运行时证据见 [V1 记录](#v1-独立版本与运行时身份)。
+
+2026-12-30，V2，`codex/v2-module-packaging` 基于 `823c405`，在 Linux ARM64、Valkey 9.1.5、GNU 14.2.0、CMake 3.31.6 离线容器用基线 SHA 构建。库文件缺少执行位时 Valkey 拒绝加载，固定为 `0755` 后，三库分别从归档提取并单独加载通过。Bitmap、Bloom、JSON 归档 SHA256 前缀依次为 `54cbd5c57d75`、`fd12e9856a25`、`76f7c367a629`。错模块、错架构、篡改、夹带其他库、缺件、报告不符、非法标签及重复覆盖都被拒绝。只选 JSON 生成相同字节。临时移除归档摘要核验后，反例按预期失败。九库导出和 smoke 通过。尚未实测 x86_64、手动演练或成品生产矩阵。等待本 PR 原生双架构 CI，换提交后按新摘要重验。
 
 | 日期 | 对象与范围 | 构建、环境与证据 | 结论与未验证项 | 下一步 |
 |---|---|---|---|---|

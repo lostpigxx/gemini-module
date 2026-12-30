@@ -4,7 +4,7 @@
 
 ## 告警和阻断条件
 
-[Maintainability](../.github/workflows/ci.yml) 独立于编译、clang-format、clang-tidy 和运行时测试。PR 比较 GitHub 检出的合并结果与目标分支的 `base.sha`。推送 main 时比较推送前后的代码。标签和手动调用的 Release 只输出快照。基准提交无效或没有解析到任何函数时，检查失败。
+[Maintainability](../.github/workflows/ci.yml) 独立于编译、clang-format、clang-tidy 和运行时测试。PR 比较 GitHub 检出的合并结果与目标分支的 `base.sha`。推送 main 时比较推送前后的代码。手动调用的单模块演练只输出快照。基准提交无效或没有解析到任何函数时，检查失败。
 
 | 检查 | 新代码 | 已有代码 |
 | --- | --- | --- |

@@ -2,6 +2,11 @@ name: CI
 
 on:
   workflow_call:
+    inputs:
+      module:
+        type: string
+        description: Single internal package to retain for acceptance
+        required: true
   push:
     branches: [main]
   pull_request:
@@ -11,7 +16,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.module }}
   cancel-in-progress: true
 
 env:
@@ -118,16 +123,30 @@ jobs:
 
       - name: Load ARM64 Release modules and verify RESP2, RESP3 and persistence
         run: |
+          mkdir packages
           docker run --rm --platform linux/arm64 \
             -v "$PWD/ci:/work/ci:ro" -v "$PWD/build:/work/build:ro" -w /work \
-            -e CI_MODE=smoke -e SKIP_BUILD=1 -e JOB_TIMEOUT_SEC=120 \
+            -v "$PWD/modules:/work/modules:ro" -v "$PWD/LICENSE:/work/LICENSE:ro" \
+            -v "$PWD/.github/workflows:/work/.github/workflows:ro" -v "$PWD/packages:/work/packages" \
+            -e GITHUB_SHA -e PACKAGE_MODULE -e CI_MODE=smoke -e SKIP_BUILD=1 -e JOB_TIMEOUT_SEC=120 \
             -e EXPECTED_SERVER="Valkey server v=9.1.5 " \
             --entrypoint bash valkey/valkey:9.1.5 -ec '
               test "$(uname -m)" = aarch64
               apt-get update
-              apt-get install -y --no-install-recommends python3-redis tcl procps openssl libstdc++6 libzstd1 zlib1g
+              apt-get install -y --no-install-recommends python3-redis tcl procps openssl libstdc++6 libzstd1 zlib1g binutils
+              python3 ci/module_package_test.py build linux-arm64 "$GITHUB_SHA" packages "$PACKAGE_MODULE"
               bash ci/run_tests.sh
             '
+        env:
+          PACKAGE_MODULE: ${{ inputs.module }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name == 'workflow_dispatch' && inputs.module != ''
+        with:
+          name: acceptance-${{ inputs.module }}-linux-arm64-${{ github.sha }}-${{ github.run_attempt }}
+          path: packages/
+          if-no-files-found: error
+          retention-days: 14
 
   # ── Linux Ubuntu 22.04: Bitmap & TimeSeries AVX2 SIMD GTest ─────────
   linux-bitmap-avx2:
@@ -265,6 +284,19 @@ jobs:
           ccache --zero-stats
           bash ci/run_tests.sh
           ccache --show-stats
+
+      - name: Check internal packages on the native x86_64 build
+        env:
+          PACKAGE_MODULE: ${{ inputs.module }}
+        run: python3 ci/module_package_test.py build linux-x86_64 "$GITHUB_SHA" packages "$PACKAGE_MODULE"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name == 'workflow_dispatch' && inputs.module != ''
+        with:
+          name: acceptance-${{ inputs.module }}-linux-x86_64-${{ github.sha }}-${{ github.run_attempt }}
+          path: packages/
+          if-no-files-found: error
+          retention-days: 14
 
   # ── Linux Valkey 9.1.5: Rust gemini-crdt-syncer Unit / E2E / Ops / Soak / MQ ──
   linux-crdt-syncer:
