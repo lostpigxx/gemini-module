@@ -56,6 +56,19 @@ def bootstrap_json(
         )
 
 
+def _check_document(key, doc, rec, *, allow_rollback=False):
+    """Only read-only operations can observe a known failover tail without updating the model."""
+    if doc.get("_k") != key:
+        raise AssertionError(f"Corrupted JSON _k on {key}: got={doc.get('_k')}")
+    got_v = doc.get("_v")
+    if got_v != rec.version:
+        if allow_rollback and isinstance(got_v, int) and rec.acked_version <= got_v < rec.version:
+            return
+        raise AssertionError(f"Stale/mismatched JSON _v on {key}: got={got_v} expected={rec.version}")
+    if digest_obj(doc) != rec.digest:
+        raise AssertionError(f"JSON digest mismatch on {key}")
+
+
 def step_json(
     r: redis.Redis,
     cfg: SoakConfig,
@@ -96,8 +109,8 @@ def step_json(
         shadow.put(key, module, kclass, ver, digest=digest_obj(doc), ttl_deadline=ttl_dl, meta=meta)
         return "json.set"
 
-    if action == 3:
-        # JSON.NUMINCRBY + JSON.TOGGLE + JSON.ARRAPPEND + JSON.ARRTRIM in MULTI/EXEC
+    if action in (3, 4):
+        # Never adopt a stale version or a partially applied pipeline as the next expected document.
         raw = r.execute_command("JSON.GET", key, "$")
         if raw is None:
             if kclass == "gold" and not shadow.allkeys_eviction_active:
@@ -105,8 +118,12 @@ def step_json(
             shadow.delete(key)
             return "json.miss"
         doc = json.loads(raw)[0]
+        _check_document(key, doc, rec)
+        new_ver = rec.version + 1
+
+    if action == 3:
+        # Cluster sends these commands without MULTI/EXEC.
         delta = rng.randint(1, 15)
-        new_ver = doc["_v"] + 1
         pipe = r.pipeline(transaction=not hasattr(r, "nodes_manager"))
         pipe.execute_command("JSON.NUMINCRBY", key, "$.price", str(delta))
         pipe.execute_command("JSON.SET", key, "$._v", str(new_ver))
@@ -124,13 +141,6 @@ def step_json(
         return "json.multi_mutate"
 
     if action == 4:
-        # JSON.MERGE
-        raw = r.execute_command("JSON.GET", key, "$")
-        if raw is None:
-            shadow.delete(key)
-            return "json.miss"
-        doc = json.loads(raw)[0]
-        new_ver = doc["_v"] + 1
         # Include an indexed field ('price') so even if a vol key expires between JSON.GET
         # and JSON.MERGE, the recreated doc still satisfies idx_j's schema.
         patch = {"_v": new_ver, "price": doc["price"], "flag": True}
@@ -165,17 +175,5 @@ def step_json(
         shadow.delete(key)
         return "json.read_miss"
     got = json.loads(raw)[0]
-    if got.get("_k") != key:
-        raise AssertionError(f"Corrupted JSON _k on {key}: got={got.get('_k')}")
-    got_v = got.get("_v")
-    if got_v != rec.version:
-        if (
-            shadow.unreconciled_failover
-            and isinstance(got_v, int)
-            and rec.acked_version <= got_v < rec.version
-        ):
-            return "json.read"
-        raise AssertionError(f"Stale/mismatched JSON _v on {key}: got={got_v} expected={rec.version}")
-    if digest_obj(got) != rec.digest:
-        raise AssertionError(f"JSON digest mismatch on {key}")
+    _check_document(key, got, rec, allow_rollback=shadow.unreconciled_failover)
     return "json.read"

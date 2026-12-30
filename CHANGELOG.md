@@ -51,6 +51,12 @@ All notable changes to `gemini-module` are documented in this file.
 - `include/gemini_chunk_staging.h`: Split `ChunkStagingTable::FeedImpl` (CCN 55 → 13, NLOC 128 → 35) into five private helpers (`ResolveKeyScopedInteractive`, `ValidateContinuationOrder`, `CheckInteractiveLimits`, `StartChunkSequence`, and `AppendContinuationChunk`) with documented input, ownership, and failure-state invariants, reducing `include/` CCN > 25 functions from 1 to 0 with unchanged behavior.
 - `tests/gemini_common_test.cc`: Add unit tests covering invalid chunk index/total bounds, 3-chunk transfers, `next_idx` out-of-order erasure, chunk-0 replacement vs continuation byte-budget enforcement and `max_entries` interaction, exact chunk-0 retry TTL refresh and single-chunk conflict semantics, replay vs interactive ownership/eviction isolation, and streaming callback failure cleanup.
 
+### Cluster recovery regressions
+
+- JSON mutations now check the document against the expected version and digest before modifying it. A shard recovery fails when replicas do not catch up. Optional traces now include indexed HASH writes.
+- [C2](doc/release-readiness.md#c2-分片恢复回归) checks acknowledged writes and the full set of successful replies on both nodes. It also detects repeated increments, substituted Bitmap members and elections back to the original port. Rollbacks after successful replies still block Cluster acceptance for Bitmap, Bloom and JSON.
+- The single-writer probe now fails on unexpected command rejections, including when another write in the same batch receives a replica acknowledgement. Only fully successful batches with a verified acknowledgement extend the confirmed prefix. Both nodes must still retain every successful write in a partial batch.
+
 ### Cluster outage diagnostics
 
 - Add opt-in [per-command traces and single-module controls](doc/soak/outage-evidence.md) for shard recovery. After failover, the probes observed rollback of JSON, BF, CMS, Bitmap and same-slot native counter writes that the former primary had reported as successful. Cluster acceptance remains blocked.
