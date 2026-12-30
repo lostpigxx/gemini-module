@@ -13,9 +13,10 @@ import redis
 from redis.crc import key_slot
 
 from ..valkey_runtime import require_runtime
+from . import outage_native
 from .cluster_topology import ClusterTopology
 from .config import preset_config, validate_config
-from .outage_guard import PeerCheck, direct
+from .outage_guard import PeerCheck, direct, pair
 from .outage_trace import REDIS_PY, compact, exchange, outcome
 
 KEYS = {"json": ["json:vol:77"], "bloom": ["bf:evc:39", "cms:gold:0"],
@@ -47,13 +48,16 @@ def batch(keys, seq, wait):
     return commands
 
 
-def issue(client, keys, seq, wait, guard=None):
+def issue(client, keys, seq, wait, guard=None, native=False):
     # One send, no MULTI, no redirection, no replay. WAIT and writes use the same socket.
     commands = batch(keys, seq, wait)
     row = {"seq": seq, "start_ns": time.time_ns(), "commands": commands}
     end = 1 + len(keys) * 2
-    wire = guard.encode(commands, row, end) if guard else commands
-    results, row["received_ns"], error = exchange(client, wire)
+    if native:
+        results, row["received_ns"], error = outage_native.capture(client, commands, row, end)
+    else:
+        wire = guard.encode(commands, row, end) if guard else commands
+        results, row["received_ns"], error = exchange(client, wire)
     row["replies"] = [results[i] if i < len(results) else error for i in range(1, end)]
     row["outcomes"] = [outcome(cmd[0], reply) for cmd, reply in zip(commands[1:end], row["replies"])]
     if results:
@@ -68,26 +72,28 @@ def issue(client, keys, seq, wait, guard=None):
     if error:
         return dict(row, unknown=repr(error), partial=results)
     if type(results[0]) is not int or results[-1] != results[0]:
-        if guard:
+        if guard or native:
             return dict(row, client_mismatch=repr(results[-1]))
         raise AssertionError(f"CLIENT ID mismatch: {results}")
     return row
 
 
-def submit(client, keys, seq, wait, rows, guard):
-    row = issue(client, keys, seq, wait, guard)
+def submit(client, keys, seq, wait, rows, guard, native=False):
+    row = issue(client, keys, seq, wait, guard, native)
     rows.append(row)
+    if native and ("client_mismatch" in row or row.get("client") != rows[0].get("client")):
+        return False
     if guard:
         status = confirmation(row, rows[0], guard.peer["port"])
         return guard.observe(row, status)
     return True
 
 
-def write_window(client, keys, ready, wait, rows, guard=None):
+def write_window(client, keys, ready, wait, rows, guard=None, native=False):
     if not ready.wait(timeout=12):
         raise TimeoutError("outage not observed")
     for seq in range(2, 402):
-        if not submit(client, keys, seq, wait, rows, guard):
+        if not submit(client, keys, seq, wait, rows, guard, native):
             break
         row = rows[-1]
         if "unknown" in row or any(status in ("unexpected", "rejected") for status in row["outcomes"]):
@@ -97,7 +103,7 @@ def write_window(client, keys, ready, wait, rows, guard=None):
         time.sleep(0.0005)
 
 
-def readback(node, keys, rows):
+def readback(node, keys, rows, native=False):
     with node.connect() as client:
         client.execute_command("READONLY")
         data = {"port": node.port, "replication": compact(client.info("replication"))}
@@ -106,9 +112,19 @@ def readback(node, keys, rows):
         for index, key in enumerate(keys):
             counter = client.get(control(key))
             data[control(key)] = int(counter) if counter is not None else None
+            if native:
+                data[control(key) + ".pttl"] = client.pttl(control(key))
             data[key + ".pttl"] = client.pttl(key)
             if data[key + ".pttl"] == -2:
                 data[key] = None
+            elif native and key.startswith("json:"):
+                doc = json.loads(client.execute_command("JSON.GET", key, "$"))[0]
+                data[key + ".fields"] = sorted(doc)
+                data[key] = doc.get("_v")
+            elif native and key.startswith("hidx:"):
+                fields = client.hgetall(key)
+                data[key + ".fields"] = sorted(k.decode() for k in fields)
+                data[key] = int(fields[b"_v"]) if b"_v" in fields else None
             elif key.startswith("json:"):
                 data[key] = json.loads(client.execute_command("JSON.GET", key, "$._v"))[0]
             elif key.startswith("hidx:"):
@@ -260,7 +276,7 @@ def verify_recovery(keys, result):
     for data in (primary, replica):
         data["strict_errors"] = check(keys, rows, data)
         data["wait_prefix_errors"] = check(keys, rows, data, through=prefix) if prefix else None
-        if data["strict_errors"] or data["wait_prefix_errors"]:
+        if data["wait_prefix_errors"] or (data["strict_errors"] and "native" not in result):
             errors.append(f"port {data['port']}: {data['strict_errors']} (prefix: {data['wait_prefix_errors']})")
     if primary["replication"]["role"] != "master" or replica["replication"]["role"] != "slave":
         errors.append("unexpected roles after recovery")
@@ -279,15 +295,17 @@ def verify_recovery(keys, result):
             errors.append("unconfirmed writes require reconciliation")
     if errors:
         raise AssertionError(errors)
+    if "native" in result:
+        outage_native.reconcile(result, keys, control, check)
 
 
-def start_stream(client, keys, guard, rows):
+def start_stream(client, keys, guard, rows, native=False):
     for key in keys:
         if key.startswith("cms:"):
             client.execute_command("CMS.INITBYDIM", key, 128, 4)
         if key.startswith("bf:"):
             client.execute_command("BF.RESERVE", key, 0.00001, 512)
-    if not submit(client, keys, 1, True, rows, guard):
+    if not submit(client, keys, 1, True, rows, guard, native):
         raise AssertionError("unverified seed")
 
 
@@ -296,7 +314,7 @@ def read_pair(shard, keys, rows, report, field="after"):
     samples = report[field] = []
     for node in (shard.primary, shard.replica):
         try:
-            samples.append(readback(node, keys, rows))
+            samples.append(readback(node, keys, rows, native="native" in report))
         except (redis.RedisError, OSError) as exc:
             samples.append({"port": node.port, "read_error": repr(exc)})
     if any("read_error" in data for data in samples):
@@ -306,9 +324,13 @@ def read_pair(shard, keys, rows, report, field="after"):
         raise AssertionError("incomplete recovery readback")
 
 
+def fresh_keys(keys):
+    return [key.split(":")[0] + ":after:" + control(key).removeprefix("counter:") for key in keys]
+
+
 def continue_on_owner(shard, keys, ttl_ms, report):
     """Exercise a fresh generation after recovery. Never replay or overwrite a disputed write."""
-    fresh = [key.split(":")[0] + ":after:" + control(key).removeprefix("counter:") for key in keys]
+    fresh = fresh_keys(keys)
     report.update(keys=fresh, batches=[])
     rows = report["batches"]
     guard = PeerCheck(shard, ttl_ms, report)
@@ -338,11 +360,63 @@ def finish_experiment(topo, shard, keys, rows, guard, result):
         result["continuation"]["error"] = repr(exc)
 
 
+def measure_routes(topo, shard, keys, result):
+    """Test the same slots with fresh keys. Leave every disputed write and model untouched."""
+    fresh = fresh_keys(keys)
+    rows = []
+    evidence = result["native"]
+    report = evidence["rto"] = dict(keys=fresh, batches=rows)
+    if "after" not in evidence:
+        raise AssertionError("cannot verify recovery routes without a known owner")
+    owner, peer = evidence["after"]
+
+    def verify():
+        if any(topo.slot_owner_shard(key_slot(k.encode())) != 1 for k in fresh):
+            raise AssertionError("slot moved during RTO check")
+        if not rows:
+            start_stream(client, fresh, None, rows)
+        else:
+            rows.append(issue(client, fresh, len(rows) + 1, False))
+        row = rows[-1]
+        status = confirmation(row, rows[0], peer["port"])
+        if status != ("replica_ack" if len(rows) == 1 else "not_requested"):
+            raise AssertionError(f"RTO probe failed: {status}")
+        info = row["replication"]
+        if info["role"] != "master" or info["master_replid"] != owner["master_replid"]:
+            raise AssertionError("RTO writer changed history")
+        row["readback"] = readback(shard.primary, fresh, rows)
+        if errors := check(fresh, rows, row["readback"]):
+            raise AssertionError(errors)
+
+    with direct(owner["port"]) as client:
+        outage_native.stable_window(report, result["recovery"], evidence["clock"], verify)
+
+
+def finish_native(topo, shard, keys, result, started):
+    """Keep replay and RTO verdicts separate, even when one fails."""
+    evidence = result["native"]
+    try:
+        verify_recovery(keys, result)
+    except AssertionError as exc:
+        evidence["rpo_error"] = repr(exc)
+    evidence["reconcile_ns"] = time.monotonic_ns() - started
+    try:
+        measure_routes(topo, shard, keys, result)
+    except (AssertionError, redis.RedisError, OSError, RuntimeError) as exc:
+        evidence["rto_error"] = repr(exc)
+    failures = [evidence[k] for k in ("rpo_error", "rto_error") if k in evidence]
+    if failures:
+        raise AssertionError(failures)
+
+
 def run(topo, keys, wait, result):
     ready = threading.Event()
     rows = result["batches"]
+    native = "native" in result
 
     def event(name):
+        if native:
+            result["native"]["clock"][name] = time.monotonic_ns()
         result["events"].append([name, time.time_ns()])
         if name == "down":
             ready.set()
@@ -350,39 +424,55 @@ def run(topo, keys, wait, result):
     shard = topo.shards[1]
     old = shard.primary
     guard = PeerCheck(shard, result["guard_ms"], result["peer_check"]) if "peer_check" in result else None
+    if native:
+        result["native"].update(before=pair(shard), clock={})
     with direct(old.port) as client:
         for key in keys:
             slot = key_slot(key.encode())
             if key_slot(control(key).encode()) != slot or topo.slot_owner_shard(slot) != 1:
                 raise AssertionError(f"unexpected slot {slot} for {key}")
-        start_stream(client, keys, guard, rows)
+        start_stream(client, keys, guard, rows, native)
         seed = rows[0]
         if (confirmation(seed, seed, shard.replica.port) != "replica_ack"
                 or not set(seed["outcomes"]) <= {"success", "inserted"}):
             raise AssertionError(f"seed not acknowledged: {rows}")
-        result["before"] = [readback(n, keys, rows) for n in (old, shard.replica)]
+        result["before"] = [readback(n, keys, rows, native) for n in (old, shard.replica)]
         for data in result["before"]:
             if errors := check(keys, rows, data):
                 raise AssertionError(f"seed mismatch: {errors}")
         with ThreadPoolExecutor(max_workers=1) as pool:
-            worker = pool.submit(write_window, client, keys, ready, wait, rows, guard)
+            worker = pool.submit(write_window, client, keys, ready, wait, rows, guard, native)
+            if native:
+                result["native"]["clock"]["inject"] = time.monotonic_ns()
             seen, _ = topo.outage_shard(1, event=event)
             if not seen:
                 raise AssertionError("no CLUSTERDOWN")
             worker.result()
     if not topo.wait_converged(15):
         raise AssertionError("no convergence after recovery")
+    started = time.monotonic_ns()
     read_pair(shard, keys, rows, result)
+    if native:
+        try:
+            if any(topo.slot_owner_shard(key_slot(k.encode())) != 1 for k in keys):
+                raise AssertionError("slot moved during outage")
+            result["native"]["after"] = pair(shard)
+        except (AssertionError, redis.RedisError, OSError, RuntimeError) as exc:
+            result["native"]["pair_error"] = repr(exc)
     if guard:
         finish_experiment(topo, shard, keys, rows, guard, result)
     print(f"port {old.port} -> {shard.primary.port}, batches={len(rows) - 1}", flush=True)
-    verify_recovery(keys, result)
+    if native:
+        finish_native(topo, shard, keys, result, started)
+    else:
+        verify_recovery(keys, result)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("module", choices=KEYS)
     parser.add_argument("--wait", action="store_true")
+    parser.add_argument("--native-tail", action="store_true", help="Compare each write to the takeover position")
     parser.add_argument("--verify-peer", action="store_true", help="Check designated receiver after each WAIT")
     parser.add_argument("--guard-ms", type=int, help="Experimental write lifetime, implies --verify-peer and --wait")
     parser.add_argument("--no-promotion", action="store_true", help="Separate control without automatic elections")
@@ -392,6 +482,8 @@ def main():
     if args.guard_ms is not None and not 1 <= args.guard_ms <= 60000:
         parser.error("--guard-ms must be in [1, 60000]")
     if args.guard_ms or args.verify_peer:
+        if args.native_tail:
+            parser.error("--native-tail cannot be combined with --guard-ms or --verify-peer")
         args.wait = True
     cfg = preset_config("smoke")
     cfg.build_dir = args.build_dir
@@ -413,6 +505,8 @@ def main():
                   slots={k: key_slot(k.encode()) for k in keys})
     if args.guard_ms or args.verify_peer:
         result.update(peer_check={}, guard_ms=args.guard_ms)
+    if args.native_tail:
+        result["native"] = {}
     try:
         topo.start()
         run(topo, keys, args.wait, result)

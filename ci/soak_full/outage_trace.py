@@ -20,7 +20,7 @@ def compact(info):
     return {k: info[k] for k in fields if k in info}
 
 
-def exchange(client, commands):
+def exchange(client, commands, *, monotonic=None):
     """Send once on an exclusively held socket. Preserve parsed replies even on partial reads."""
     conn = client.connection
     replies = []
@@ -33,6 +33,8 @@ def exchange(client, commands):
             except redis.ResponseError as error:
                 replies.append(error)
             times.append(time.time_ns())
+            if monotonic is not None:
+                monotonic.append(time.monotonic_ns())
     except (redis.ConnectionError, redis.TimeoutError) as error:
         conn.disconnect()
         return replies, times, error
