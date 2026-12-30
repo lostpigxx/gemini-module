@@ -18,10 +18,19 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = "ci/module-versions.csv"
 
 
+def version_number(version):
+    if not re.fullmatch(r"(0|[1-9]\d{0,5})(\.(0|[1-9]\d?)){2}", version, re.ASCII):
+        raise ValueError("invalid version")
+    major, minor, patch = map(int, version.split("."))
+    number = major * 10000 + minor * 100 + patch
+    if number > 2147483647:
+        raise ValueError("version overflows module number")
+    return number
+
+
 def check_module(row, build, registered, server):
     library = build / row["library"]
-    major, minor, patch = map(int, row["version"].split("."))
-    number = major * 10000 + minor * 100 + patch
+    number = version_number(row["version"])
     module = registered[str(library)]
     name = module["name"]
     assert name.lower() == "gemini" + row["module"], module
@@ -48,22 +57,36 @@ def check_module(row, build, registered, server):
     return manifest, formats, library.stat().st_mtime_ns
 
 
-def check_runtime(build, source=ROOT):
+def version_rows(source=ROOT):
+    if not __debug__:
+        raise RuntimeError("Python assertions are disabled")
     with (source / SOURCE).open() as stream:
         rows = list(csv.DictReader(stream))
     assert len(rows) == len({row["module"] for row in rows}) == 9
     assert all(row["library"] == f'gemini_{row["module"]}.so' for row in rows)
     assert {row["module"] for row in rows if row["acceptance_eligible"] == "true"} == {"bitmap", "bloom", "json"}
+    return rows
+
+
+def check_runtime(build, source=ROOT, module=None):
+    rows = version_rows(source)
+    if module is not None:
+        rows = [row for row in rows if row["module"] == module]
+        assert len(rows) == 1, module
     with tempfile.TemporaryDirectory() as directory:
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         command = [os.environ.get("VALKEY_SERVER_BIN", "valkey-server"), "--port", str(port),
-                   "--dir", directory, "--save", "", "--GeminiCRDT.site-id", "versions"]
+                   "--dir", directory, "--save", ""]
+        if any(row["module"] == "crdt" for row in rows):
+            command.extend(["--GeminiCRDT.site-id", "versions"])
         for row in rows:
             command.extend(["--loadmodule", str(build / row["library"])])
         server = SoakServer(command, port, directory, RespClient, timeout=15)
         try:
+            if module is not None:
+                assert "valkey_version:9.1.5" in server.client.cmd("INFO", "SERVER").splitlines()
             modules = [dict(zip(item[::2], item[1::2])) for item in server.client.cmd("MODULE", "LIST")]
             registered = {item["path"]: item for item in modules if item["name"].startswith("Gemini")}
             assert len(registered) == len(rows), registered

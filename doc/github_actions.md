@@ -8,11 +8,11 @@
 
 | Workflow 文件 | 名称 | 触发条件 | 并发策略 | 作用 |
 | --- | --- | --- | --- | --- |
-| `.github/workflows/ci.yml` | **CI** | `push` 到 `main`、`pull_request` 到 `main`、Release 调用 | 同一分支重复推送自动取消旧任务（`cancel-in-progress: true`） | 增量可维护性检查、Clang 静态分析、模糊测试、Rust 同步服务验证、Linux x86_64 和 ARM64 编译及运行时测试，x86_64 另跑完整集成、兼容、集群、原子槽迁移、Chaos 和 Soak 测试 |
+| `.github/workflows/ci.yml` | **CI** | `push` 到 `main`、`pull_request` 到 `main`、单模块演练调用 | 同一分支重复推送自动取消旧任务（`cancel-in-progress: true`） | 增量可维护性检查、Clang 静态分析、模糊测试、Rust 同步服务验证、Linux x86_64 和 ARM64 编译及运行时测试，x86_64 另跑完整集成、兼容、集群、原子槽迁移、Chaos 和 Soak 测试 |
 | `.github/workflows/soak.yml` | **Soak** | 仅手动触发 | 两个架构并行，单边失败时另一边继续 | Linux x86_64 和 ARM64 分别运行九模块 `mini` 长测 1 小时 |
-| `.github/workflows/release.yml` | **Release** | `push` 任意 `v*` 标签（如 `v1.5.0`）或手动演练 | 默认并行 | 校验版本号，为两种 Linux 架构打包 9 个模块并生成 `SHA256SUMS.txt`，仅在推送标签时发布 GitHub Release |
+| `.github/workflows/release.yml` | **Module package rehearsal** | 手动选择分支和一个模块 | 按分支、模块并发 | 调用全量 CI，为一次内部验收保留两个原生架构的归档及报告 |
 
-> Release 通过 `workflow_call` 对标签指向的提交重新执行完整 CI。CI 通过后才会构建发布包。只有 `publish-release` 可写入仓库内容，其他任务使用只读权限。外部 Action 均固定到提交 SHA。
+> 工作流均使用只读仓库权限，外部 Action 固定到提交 SHA。没有标签触发器或正式发布任务。
 
 ---
 
@@ -37,7 +37,7 @@
 - Valkey 9.1.5 运行时容器使用镜像发行版的 `python3-redis`（RESP2 与 RESP3 双路径均覆盖）。
 - 两种架构均核验 `EXPECTED_SERVER="Valkey server v=9.1.5 "`，x86_64 完整集成还要求 OpenSSL 与参考模块 `/opt/redisbloom.so`（`REQUIRE_REDISBLOOM=1`）。Python 断言关闭、CTest 选集为空、
   非正并发数或超时均报错。`SKIP_BUILD=1` 只适用于 `smoke`、`integration`、`soak`、`integration-and-soak`。
-- 集成阶段优先启动九模块迁槽和三节点集群，Soak 交错安排 20 秒和 30 秒的任务。PR 设置 `SKIP_SOAK_ON_FAILURE=1`，集成失败时输出日志并跳过 Soak。main 和 Release 继续收集两阶段结果。
+- 集成阶段优先启动九模块迁槽和三节点集群，Soak 交错安排 20 秒和 30 秒的任务。PR 设置 `SKIP_SOAK_ON_FAILURE=1`，集成失败时输出日志并跳过 Soak。main 和单模块演练继续收集两阶段结果。
 - 迁槽时先隔离回放 B2 的本地 AOF，再让副本重新入群。正向和反向都检查两个主节点的四种查询。Bloom 每跳核对 RDB 代次，CRDT 逐个验证六个写线程的执行结果。
 - Linux 运行器按任务回收派生进程。失败时打印子任务日志并保留本机临时目录，托管 runner 销毁后只能查看已打印部分。
 - 集群脚本以客户端端口为一组加锁，同时探测默认总线、测试总线和 RPC 端口。锁只协调遵守同一协议的任务。
@@ -73,22 +73,27 @@ CI_MODE=smoke SKIP_BUILD=1 EXPECTED_SERVER="Valkey server v=9.1.5 " bash ci/run_
 
 ---
 
-## 3. Release 流水线详解（`.github/workflows/release.yml`）
+## 3. 单模块内部演练（`.github/workflows/release.yml`）
 
-> **当前限制**　下文描述现有的九库打包流程，尚不支持[按模块独立验收与发布](release-readiness.md)。不要推送全局标签进行测试。手动演练不会发布，也不能替代独立成品验收。
+常规 PR 和 main 在 `linux-arm64-gtest` 和 `linux-valkey9-runtime` 中分别复用本机编译的九库，运行[验包与反例](../ci/module_package_test.py)。每个架构各验 Bitmap、Bloom、JSON 三个包，摘要输出到日志，常规运行不上传归档。
 
-- **触发方式**　现有流程监听 `v*` 标签推送，并与根目录 `CMakeLists.txt` 的项目版本比对。
-- **手动演练** 在 Actions → Release → Run workflow 选择分支。流程使用 `v<项目版本>-dry-run` 打包，运行只读的 `dry-run` 任务下载并检查两个归档和 SHA256 校验和。演练不会创建标签或发布 Release。
-- **preflight** 只校验一次版本号，去掉标签的 `v` 前缀与预发布后缀后须与 CMake 版本相同。校验失败会跳过全部 CI 和打包。
-- **ci** 复用同一提交的 `ci.yml`，失败或取消时跳过构建和发布。
-- **build-artifacts** 在 Linux x86_64 和 ARM64 上并行打包，设置 `fail-fast: false` 以便分别查看构建结果。
+需要给 [T1](release-readiness.md#t1-独立成品测试入口) 留包时，手动选择分支和一个模块。只读工作流调用该提交的完整 CI，仅为选中的模块打包。两个架构分别保留 14 天的 Actions artifact，名称包含模块、架构、提交与尝试次数。使用前确认整轮 CI 成功。每份包含一个 `.tar.gz` 和同名附加 `.report.json` 的单库加载报告。不能用一侧的成功代替另一侧。不要用标签演练。
 
-| Runner | 产物名 | 打包内容 |
-| --- | --- | --- |
-| `ubuntu-22.04` | `gemini-module-<tag>-linux-x86_64.tar.gz` | `gemini_bloom.so`、`gemini_json.so`、`gemini_search.so`、`gemini_bitmap.so`、`gemini_timeseries.so`、`gemini_graph.so`、`gemini_ratelimit.so`、`gemini_queue.so`、`gemini_crdt.so`、`LICENSE`、`README.md`、`CHANGELOG.md` |
-| `ubuntu-22.04-arm` | `gemini-module-<tag>-linux-arm64.tar.gz` | 同上 |
+### 离线复现
 
-- **标签推送专用的 `publish-release`** 等待两种架构全部构建成功后，检查两个归档是否可读，生成并校验 `SHA256SUMS.txt`，再通过 `softprops/action-gh-release@v3.0.6` 创建或更新对应标签的 GitHub Release。
+在目标原生 Linux 的干净检出中准备 Release 构建，使用 Valkey 9.1.5、Python 3.10+ 及 binutils。以下示例选中一个模块，输出目录应为空。核验下载的归档时跳过构建和打包，填写对应工作流的完整提交及日志中独立记录的归档 SHA256，保持源码文档和版本清单与该提交一致。
+
+```bash
+sha=$(git rev-parse HEAD)
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target gemini_json -j2
+python3 ci/module_package.py json "$sha" packages pack linux-arm64 build
+python3 ci/module_package.py json "$sha" packages verify linux-arm64 "$archive_sha256"
+```
+
+- x86_64 改用 `linux-x86_64`。在已有三库构建上运行 `python3 ci/module_package_test.py build linux-arm64 "$sha" packages` 可复现整组正反例。
+- [打包工具](../ci/module_package.py)仅在 `pack` 加载受信任的本地编译结果。它核对 [V1](../ci/module-versions.csv) 身份、单库加载、编码版本和 ELF 架构，补充构建工具、动态依赖及库 SHA256。包中只允许目标库、`manifest.json`、模块 README、LICENSE 和[验收及回退说明](../ci/package-guide.md)。`verify` 不执行包内代码。必须从独立可信的日志取摘要，不能用收到的文件自证。
+- 正式交付保持关闭。离线 `handoff` 仅接受形如 `json/v1.0.0` 的精确模块标签字符串，必须匹配版本、提交、稳定构建、双架构及另外审定的 D1 报告摘要。D1 由模块身份字段、`result=accepted` 和按平台列出归档 SHA256 的 `archives` 组成。当前批准列表为空，内部包不具备交付资格。将来独立授权后也只允许把两份验证过的原字节写到全新目录，禁止重编、重封或覆盖。工具不访问 GitHub、不创建标签、不发布。
 
 ---
 
