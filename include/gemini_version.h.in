@@ -1,13 +1,14 @@
 #pragma once
 
-// Auto-generated from CMakeLists.txt — do not edit directly.
-#define GEMINI_MODULE_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
-#define GEMINI_MODULE_VERSION_MINOR @PROJECT_VERSION_MINOR@
-#define GEMINI_MODULE_VERSION_PATCH @PROJECT_VERSION_PATCH@
+// Generated privately for @target@. Only the module entry point includes this header.
+#define GEMINI_MODULE_VERSION_NUM @number@
+#define GEMINI_MODULE_BUILD_STRING \
+  "@version@ (@stability@, @build_kind@, " GEMINI_BUILD_TYPE ", git=@GEMINI_MODULE_GIT_SHA@)"
 
-// Redis/Valkey module integer version (MMmmpp, e.g., 1.5.0 -> 10500).
-#define GEMINI_MODULE_VERSION_NUM \
-  (GEMINI_MODULE_VERSION_MAJOR * 10000 + GEMINI_MODULE_VERSION_MINOR * 100 + GEMINI_MODULE_VERSION_PATCH)
-
-#define GEMINI_MODULE_VERSION_STRING "@PROJECT_VERSION@"
-#define GEMINI_MODULE_GIT_SHA "@GEMINI_MODULE_GIT_SHA@"
+inline void AddGeminiVersionInfo(ValkeyModuleInfoCtx* ctx) {
+  ValkeyModule_InfoAddFieldCString(ctx, "version", "@version@");
+  ValkeyModule_InfoAddFieldCString(ctx, "git_sha", "@GEMINI_MODULE_GIT_SHA@");
+  ValkeyModule_InfoAddFieldCString(ctx, "stability", "@stability@");
+  ValkeyModule_InfoAddFieldCString(ctx, "build_kind", "@build_kind@");
+  ValkeyModule_InfoAddFieldCString(ctx, "build_type", GEMINI_BUILD_TYPE);
+}

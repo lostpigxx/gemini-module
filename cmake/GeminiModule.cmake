@@ -46,6 +46,7 @@ function(gemini_add_module)
     ${ARG_MODULE_SOURCES}
     ${ARG_CORE_SOURCES}
   )
+  gemini_configure_version(${ARG_NAME} ${ARG_SHORT_NAME})
   target_include_directories(${ARG_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
   )

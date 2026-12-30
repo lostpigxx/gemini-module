@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > All modules currently remain **unstable**. Commands, configuration and internal RDB/AOF/AUX/RPC formats can change on `main` without compatibility with historical snapshots.
 
+### Independent module versions
+
+- Each library reports its own version, development status, build type and Git SHA. A sibling JSON file records the linked library's SHA256. Bitmap, Bloom and JSON now register their independent 1.0.0 targets as `10000` in `MODULE LIST`. The other six retain `10502`. All nine remain unstable. Persistence formats are unchanged.
+- Incremental builds now refresh the module Git SHA after consecutive commits in a regular checkout, including when CMake runs from the build directory.
+
 ### Release readiness tracking
 
 - Updated the [shared tracker](doc/release-readiness.md) with independent 1.0.0 acceptance plans for Bitmap, Bloom and JSON, including all three deployment topologies and all five Bloom data structures. No release or version change was made.

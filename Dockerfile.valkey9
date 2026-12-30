@@ -6,13 +6,14 @@ ENV EXPECTED_SERVER="Valkey server v=9.1.5 "
 RUN valkey-server --version | grep -F "$EXPECTED_SERVER"
 
 COPY deps/ /opt/deps/
+ARG BUILD_JOBS
 
 # Build reference RedisBloom 2.6.25 offline for compatibility and RDB migration tests.
 RUN cd /opt/deps && tar xzf redisbloom-2.6.25.tar.gz \
     && cd redisbloom-2.6.25 \
     && printf '#!/bin/sh\nexit 0\n' > deps/readies/bin/getpy3 \
     && chmod +x deps/readies/bin/getpy3 \
-    && make -j$(nproc) \
+    && make -j"${BUILD_JOBS:-$(nproc)}" \
     && cp bin/*/redisbloom.so /opt/redisbloom.so \
     && cd / && rm -rf /opt/deps/redisbloom-2.6.25
 
@@ -21,6 +22,8 @@ ENV REQUIRE_REDISBLOOM="1"
 WORKDIR /src
 COPY . .
 
-RUN cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build -j$(nproc)
+ARG GEMINI_MODULE_GIT_SHA=unknown
+RUN cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGEMINI_MODULE_GIT_SHA="$GEMINI_MODULE_GIT_SHA" \
+    && cmake --build build -j"${BUILD_JOBS:-$(nproc)}"
 
 CMD ["bash", "ci/run_tests.sh"]

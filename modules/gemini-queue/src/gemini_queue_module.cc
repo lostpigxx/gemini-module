@@ -221,8 +221,7 @@ extern "C" GEMINI_MODULE_EXPORT int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, Va
   ValkeyModule_RegisterInfoFunc(ctx, [](ValkeyModuleInfoCtx* ictx, int for_crash_report) {
     const auto& m = GetQueueMetrics();
     ValkeyModule_InfoAddSection(ictx, "info");
-    ValkeyModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
-    ValkeyModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
+    AddGeminiVersionInfo(ictx);
     ValkeyModule_InfoAddFieldCString(ictx, "type", kQueueTypeName);
     ValkeyModule_InfoAddFieldLongLong(ictx, "rdb_version", kQueueRdbEncVer);
     ValkeyModule_InfoAddFieldULongLong(ictx, "enqueued", m.enqueued.load(std::memory_order_relaxed));
@@ -258,8 +257,8 @@ extern "C" GEMINI_MODULE_EXPORT int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, Va
   });
 
   ValkeyModule_Log(ctx, "notice",
-                  "GeminiQueue v%s loaded (type=%s, RDB=v%d, Native Delayed / Priority / DAG Task Queue)",
-                  GEMINI_MODULE_VERSION_STRING, kQueueTypeName, kQueueRdbEncVer);
+                   "GeminiQueue v%s loaded (type=%s, RDB=v%d, Native Delayed / Priority / DAG Task Queue)",
+                   GEMINI_MODULE_BUILD_STRING, kQueueTypeName, kQueueRdbEncVer);
   return VALKEYMODULE_OK;
 }
 

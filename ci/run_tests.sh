@@ -228,6 +228,7 @@ fi
 
 # Exercise the same module load, RESP2/3 and persistence checks on both architectures.
 launch_smoke_tests() {
+  launch_job "Module versions and build identity" python3 ci/module_versions_test.py "$BUILD_DIR"
   launch_job "Tcl: server lifecycle and AOF deadlines" tclsh ci/restart_test.tcl "./$BUILD_DIR/gemini_json.so"
   launch_job "SDK Compat: redis-py (RESP2 & RESP3)" \
     python3 ci/sdk_compat_test.py "./$BUILD_DIR/gemini_bloom.so" "./$BUILD_DIR/gemini_json.so" "./$BUILD_DIR/gemini_search.so" "./$BUILD_DIR/gemini_bitmap.so" "./$BUILD_DIR/gemini_timeseries.so" "./$BUILD_DIR/gemini_graph.so" "./$BUILD_DIR/gemini_ratelimit.so" "./$BUILD_DIR/gemini_queue.so" "./$BUILD_DIR/gemini_crdt.so"

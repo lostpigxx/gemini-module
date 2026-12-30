@@ -53,11 +53,14 @@
 
 ### V1 独立版本与运行时身份
 
-**可立即开始。** 现有 [CMake](../CMakeLists.txt) 只生成一份 [版本头](../include/gemini_version.h.in)。各动态库用相同宏注册，历史构建都可能显示 `1.5.2`。实现者检查各模块 `src/gemini_*_module.cc`、构建目标、运行时测试和离线 Docker 构建。
+**V1 源码验证完成，待 V2 接入。** [版本清单](../ci/module-versions.csv) 是九库产品版本、稳定状态、库名和验收资格的唯一来源。[CMake](../cmake/GeminiVersions.cmake) 按目标生成私有[版本头](../include/gemini_version.h.in)。Bitmap、Bloom、JSON 分别以 `1.0.0` 参加验收，另外六库保留 `1.5.2`。九库均为 `unstable`、`development`，包括 CMake 的 `Release` 构建。Syncer 保留 Cargo 版本，数据编码仍由模块维护。三个目标模块在 `MODULE LIST` 中从旧值 `10502` 变为 `10000`，不得凭数字大小判断升级兼容性或稳定性。
 
-- 建立一份机器可读的版本清单，每个模块单独记录版本、稳定状态、库名和打包资格。本轮只有 Bitmap、Bloom、JSON 可以进入正式包验收。按构建目标生成版本信息。版本配置只由构建与发布逻辑读取，进度仍只维护在本页。Syncer 保留 Cargo 版本和独立交付边界。
-- 区分产品版本、提交 SHA、构建类型和数据编码版本。内部构建用 SHA 和产物摘要追踪，不生成预发布标签或 Release。未放行的主线构建可明确识别为开发构建。`MODULE LIST` 的整数不能单独证明稳定性。
-- **验收**　在同一构建目录先编译九库，再仅改变临时副本中一个模块的版本，验证其他模块的版本、状态和格式不变。比对 `MODULE LIST`、模块 `INFO`、日志和归档清单。覆盖干净构建、增量构建和离线 Docker。旧值 `10502` 到 `1.0.0` 对应的 `10000` 数字会变小，工具不得用大小关系推断能否升级。检查分量进位和整数编码冲突。
+**2026-12-29，`codex/v1-module-versions`。** 从 `72c508c` 开始。旧镜像在 Bitmap 注册整数处失败（得到 `10502`）。本地临时验证提交 `b1298de71ca41696fbe37bfe1f27545720ab4cc3` 在 Linux ARM64、Valkey 9.1.5、GCC 14.2、CMake 3.31.6 下用 [Dockerfile](../Dockerfile.valkey9) 禁网无缓存构建。九库 `sha256sum build/gemini_*.so | sha256sum` 为 `f167b762e238c7e6d7fa7f8cf197b14484d7a703279223ee3e2c6176aa6b432b`。这些摘要只标识本地验证构建。
+
+- [九库回归](../ci/module_versions_test.py) 核对了 `MODULE LIST`、模块 `INFO`、加载日志、构建清单和动态库 SHA256。导出符号、smoke（含 RESP2/3 SDK 和 Tcl 重启）及临时 JSON 兼容模式验证通过。临时篡改 JSON 的清单摘要后测试失败。
+- [干净和增量构建](../ci/README.md#module-build-identity) 在同一目录只改 JSON，依次验证 `1.99.99`、`2.0.0`、`214748.36.47`。其余八库的版本、状态、修改时间和摘要不变，九库的编码版本不变。14 个无效输入均被拒绝，含分量溢出、整数冲突和预发布后缀。
+- 2026-12-29，[#215 复审回归](https://github.com/lostpigxx/gemini-module/pull/215#issuecomment-8180930613)。在上述 Linux ARM64 环境用 Git 2.47.3、Ninja 1.12.1 运行 `--git-head`，`7aa81c8` 在普通仓库第二次提交后仍报告上次 SHA。修复后，临时仓库从 `f1faafd` 经 `d6cb62c` 到 `dcacaa0` 的两次增量构建中，九库版本头、构建清单、`INFO` 和日志均与各次 HEAD 一致。另核对了从构建目录配置和独立工作树的 HEAD 依赖。
+- V2 读取与库同目录的 `gemini_<模块>.so.json`，复核动态库 SHA256、完整提交 SHA 和模块身份，再补归档所需的平台、工具和格式证据。`acceptance_eligible` 仅允许参加验收，不能授权发布。`unknown` SHA 仅适用开发诊断。未验 x86_64 或最终归档，发布工作流未改。
 
 ### V2 单模块归档和发布保护
 
@@ -368,6 +371,8 @@ bash ci/run_full_soak.sh smoke --profile cluster-failover --seed 20261229 --keep
 ## 进展记录
 
 按发生顺序追加。每行填入日期、任务编号与模块、PR 或提交、环境与产物摘要、结果、未验证项及下一步。验收报告按架构、拓扑、协议及数据结构给出明细。后续决策以最新记录为准。
+
+2026-12-29，`codex/v1-module-versions` 的九库构建和运行时证据见 [V1 记录](#v1-独立版本与运行时身份)。
 
 | 日期 | 对象与范围 | 构建、环境与证据 | 结论与未验证项 | 下一步 |
 |---|---|---|---|---|

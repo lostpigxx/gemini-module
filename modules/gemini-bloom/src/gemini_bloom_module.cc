@@ -310,8 +310,12 @@ extern "C" GEMINI_MODULE_EXPORT int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx,
 
   ValkeyModule_RegisterInfoFunc(ctx, [](ValkeyModuleInfoCtx* ictx, int /*for_crash_report*/) {
     ValkeyModule_InfoAddSection(ictx, "config");
-    ValkeyModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
-    ValkeyModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
+    AddGeminiVersionInfo(ictx);
+    ValkeyModule_InfoAddFieldLongLong(ictx, "bf_rdb_version", kCurrentEncVer);
+    ValkeyModule_InfoAddFieldLongLong(ictx, "cf_rdb_version", kCfEncVerCurrent);
+    ValkeyModule_InfoAddFieldLongLong(ictx, "cms_rdb_version", kCmsEncVerCurrent);
+    ValkeyModule_InfoAddFieldLongLong(ictx, "topk_rdb_version", kTopkEncVerCurrent);
+    ValkeyModule_InfoAddFieldLongLong(ictx, "tdigest_rdb_version", kTdigestEncVerCurrent);
     ValkeyModule_InfoAddFieldDouble(ictx, "bf_default_error_rate", g_bloomConfig.defaultErrorRate);
     ValkeyModule_InfoAddFieldULongLong(ictx, "bf_default_capacity", g_bloomConfig.defaultCapacity);
     ValkeyModule_InfoAddFieldULongLong(ictx, "bf_default_expansion", g_bloomConfig.defaultExpansion);
@@ -320,6 +324,6 @@ extern "C" GEMINI_MODULE_EXPORT int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx,
     ValkeyModule_InfoAddFieldULongLong(ictx, "cf_default_expansion", g_cfConfig.defaultExpansion);
   });
 
-  ValkeyModule_Log(ctx, "notice", "GeminiBloom v%s module loaded", GEMINI_MODULE_VERSION_STRING);
+  ValkeyModule_Log(ctx, "notice", "GeminiBloom v%s module loaded", GEMINI_MODULE_BUILD_STRING);
   return VALKEYMODULE_OK;
 }

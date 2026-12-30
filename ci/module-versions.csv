@@ -1,0 +1,10 @@
+module,library,version,stability,acceptance_eligible
+bitmap,gemini_bitmap.so,1.0.0,unstable,true
+bloom,gemini_bloom.so,1.0.0,unstable,true
+json,gemini_json.so,1.0.0,unstable,true
+crdt,gemini_crdt.so,1.5.2,unstable,false
+graph,gemini_graph.so,1.5.2,unstable,false
+queue,gemini_queue.so,1.5.2,unstable,false
+ratelimit,gemini_ratelimit.so,1.5.2,unstable,false
+search,gemini_search.so,1.5.2,unstable,false
+timeseries,gemini_timeseries.so,1.5.2,unstable,false

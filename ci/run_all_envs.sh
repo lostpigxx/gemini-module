@@ -28,7 +28,9 @@ for env in ${ENVS:-valkey9}; do
         continue
       fi
     fi
-    set -- --network=none --pull=false --build-arg "VALKEY9_DEPS_IMAGE=$deps_image"
+    sha=$(git rev-parse --verify HEAD 2>/dev/null || echo unknown)
+    set -- --network=none --pull=false --build-arg "VALKEY9_DEPS_IMAGE=$deps_image" \
+      --build-arg "GEMINI_MODULE_GIT_SHA=$sha"
   fi
   if ! docker build "$@" -f "Dockerfile.$env" -t "gemini-module:$env" .; then
     red "FAIL: docker build $env"
