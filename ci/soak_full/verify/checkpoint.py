@@ -479,6 +479,9 @@ class CheckpointVerifier:
             if not self.topo.wait_converged(timeout_sec=30.0):
                 raise AssertionError("I14: Cluster replicas failed to converge during checkpoint")
             self.topo.wait_lazyfree_drained(timeout_sec=20.0)
+            if self.pool.outage_trace:
+                trace, self.pool.outage_trace = self.pool.outage_trace, None
+                trace.finish(label)
 
             p_conns = [s.primary.connect(decode_responses=False, timeout=20.0) for s in self.topo.shards]
             r_conns = [s.replica.connect(decode_responses=False, timeout=20.0) for s in self.topo.shards]

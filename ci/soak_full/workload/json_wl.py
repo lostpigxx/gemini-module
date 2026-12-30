@@ -64,6 +64,7 @@ def step_json(
     rng: random.Random,
     worker_id: int,
     num_workers: int,
+    trace=None,
 ) -> str:
     b = cfg.budget
     indexed = rng.random() < 0.5
@@ -74,6 +75,8 @@ def step_json(
     module = "json_idx" if indexed else "json"
     key = f"{prefix}:{kclass}:{idx}"
 
+    if trace:
+        r = trace.bind(key)
     action = rng.randrange(10)
     rec = shadow.get(key)
 

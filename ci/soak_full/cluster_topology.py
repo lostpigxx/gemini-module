@@ -11,7 +11,7 @@ import socket
 import tempfile
 import threading
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import redis
 from redis.cluster import RedisCluster
@@ -253,7 +253,7 @@ class ClusterTopology(BaseTopology):
 
         self.refresh_roles()
 
-        if not check_rpc:
+        if not check_rpc or "search" not in self.cfg.modules:
             return
 
         # Wait for full gemini-search RPC peer discovery across all primaries
@@ -479,7 +479,9 @@ class ClusterTopology(BaseTopology):
         self.wait_converged(timeout_sec=30.0)
         return f"shard={shard_idx} new_primary={shard.primary.name}:{shard.primary.port}"
 
-    def outage_shard(self, shard_idx: int, hold_sec: float = 6.0) -> Tuple[bool, str]:
+    def outage_shard(
+        self, shard_idx: int, hold_sec: float = 6.0, event: Optional[Callable[[str], None]] = None
+    ) -> Tuple[bool, str]:
         """Briefly SIGSTOP both primary & replica of a shard to trigger CLUSTERDOWN, then SIGCONT."""
         shard = self.shards[shard_idx]
         p_pid = shard.primary.pid()
@@ -492,6 +494,8 @@ class ClusterTopology(BaseTopology):
         try:
             os.kill(p_pid, signal.SIGSTOP)
             os.kill(r_pid, signal.SIGSTOP)
+            if event:
+                event("pause")
             deadline = time.monotonic() + max(hold_sec, 6.0)
             while time.monotonic() < deadline:
                 try:
@@ -504,6 +508,8 @@ class ClusterTopology(BaseTopology):
                 except Exception:
                     pass
                 time.sleep(0.15)
+            if event:
+                event("down" if clusterdown_seen else "no_down")
             # Keep down briefly so in-flight workers observe CLUSTERDOWN / timeouts
             time.sleep(0.4)
         finally:
@@ -514,6 +520,8 @@ class ClusterTopology(BaseTopology):
                 except OSError:
                     pass
 
+        if event:
+            event("resume")
         self.wait_cluster_ok(timeout_sec=30.0)
         self.wait_converged(timeout_sec=30.0)
         return clusterdown_seen, f"shard={shard_idx} outage recovered (clusterdown_seen={clusterdown_seen})"

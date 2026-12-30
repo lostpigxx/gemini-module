@@ -79,6 +79,7 @@ def step_bloom(
     rng: random.Random,
     worker_id: int,
     num_workers: int,
+    trace=None,
 ) -> str:
     """Execute one randomized gemini-bloom operation and verify inline invariants."""
     b = cfg.budget
@@ -89,6 +90,8 @@ def step_bloom(
     if choice < 4:
         # BF write + exists invariant
         key = f"bf:{kclass}:{idx}"
+        if trace:
+            r = trace.bind(key)
         rec = shadow.get(key)
         existed = bool(r.exists(key))
         ver = (rec.version + 1) if rec else 1
@@ -116,6 +119,8 @@ def step_bloom(
             r.expire(key, ttl)
             ttl_dl = time.time() + ttl
         shadow.put(key, "bf", kclass, ver, ttl_deadline=ttl_dl, meta={"items": items})
+        if trace:
+            trace.rebuilt = recreated
         # Inline zero-false-negative check (guard against vol/evc expiring between BF.ADD and BF.EXISTS)
         if r.execute_command("BF.EXISTS", key, item) != 1:
             if kclass == "gold" and not shadow.allkeys_eviction_active:
@@ -190,8 +195,11 @@ def step_bloom(
     if choice == 6:
         # CMS incrby + query (never undercounts)
         cmsk = f"cms:{skclass}:{sidx}"
+        if trace:
+            r = trace.bind(cmsk)
         rec = shadow.get(cmsk)
-        if not r.exists(cmsk):
+        existed = bool(r.exists(cmsk))
+        if not existed:
             r.execute_command("CMS.INITBYDIM", cmsk, 128, 4)
             hot = 0
         else:
@@ -203,6 +211,8 @@ def step_bloom(
         if q < hot:
             raise AssertionError(f"CMS undercount on {cmsk}: got {q} < {hot}")
         shadow.put(cmsk, "cms", skclass, (rec.version + 1) if rec else 1, meta={"hot": hot})
+        if trace:
+            trace.rebuilt = not existed
         return "bloom.cms"
 
     if choice == 7:

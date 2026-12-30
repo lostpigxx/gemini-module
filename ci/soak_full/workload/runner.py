@@ -173,6 +173,7 @@ class WorkerPool:
         self._fatal_lock = threading.Lock()
         self.fatal_error: Optional[Tuple[str, BaseException]] = None
         self.allow_transient_disconnect: bool = False
+        self.outage_trace = None
         self.expect_memory_pressure = False
         self._replica_role_epoch = 0
 
@@ -300,7 +301,11 @@ class WorkerPool:
             return step(*args, read_conn=read_conn)
         if module == "noise":
             return step_noise(conn, self.cfg, self.shadow, rng, wid, self.cfg.workers)
-        return {"json": step_json, "bloom": step_bloom, "bitmap": step_bitmap, "graph": step_graph}[module](*args)
+        step = {"json": step_json, "bloom": step_bloom, "bitmap": step_bitmap, "graph": step_graph}[module]
+        if self.outage_trace and module in ("json", "bloom"):
+            with self.outage_trace.request(conn, wid) as request:
+                return step(*args, trace=request)
+        return step(*args)
 
     def _master_worker(self, wid: int, proto: int) -> None:
         if isinstance(self.topo, ClusterTopology):
