@@ -17,6 +17,7 @@ All notable changes to `gemini-module` are documented in this file.
 
 ### Release readiness tracking
 
+- Defined how to compare module writes with native commands during asynchronous failover. The [Q1 and C2 criteria](doc/release-readiness.md#q1-故障与恢复预算) require evidence for every missing write and separate data loss from recovery time. Default write behavior is unchanged.
 - Updated the [shared tracker](doc/release-readiness.md) with independent 1.0.0 acceptance plans for Bitmap, Bloom and JSON, including all three deployment topologies and all five Bloom data structures. No release or version change was made.
 
 ### Bloom Cuckoo filter precision and deletion
