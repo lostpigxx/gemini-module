@@ -292,7 +292,7 @@ stateDiagram-v2
 |--------|------|----------------|
 | E1 主动过期风暴 | 在 1s 窗口内让 500k 个 key（三种 module 类型混合）同时到期；`hz` 分别为 10 / 100 | active expire cycle 不导致延迟尖刺 > 阈值（参考 `latency-monitor`）；`expired_keys` 计数正确；search 收到 `expired` 通知后从索引中移除文档 |
 | E2 惰性过期 | 大量 key 到期后立刻用 `FT.SEARCH` / `FT.AGGREGATE` / `JSON.GET` / `BF.EXISTS` **直接访问** | **严格断言**（对标 RediSearch 2.10+ / Redis 8）：访问已逻辑过期的 key 一律视为不存在；**`FT.SEARCH` / `FT.AGGREGATE` 不得返回已逻辑过期但尚未物理删除的文档** |
-| E3 TTL 变更 | EXPIRE / PEXPIRE / EXPIREAT / PERSIST / `EXPIRE … NX/XX/GT/LT`、`SET … KEEPTTL` 类比（对 module key 再 JSON.SET 是否保留 TTL） | module 写命令后 TTL 保持语义与原生类型一致（JSON.SET 不清除 TTL）；PERSIST 后 key 不再过期 |
+| E3 TTL 变更 | EXPIRE / PEXPIRE / EXPIREAT / PERSIST / `EXPIRE … NX/XX/GT/LT`、`SET … KEEPTTL` 类比（对 module key 再 JSON.SET 是否保留 TTL） | JSON.SET 覆盖根文档（含 Lua 调用）清除旧 TTL，子路径更新保留原绝对到期时间。新建 vol 文档单独执行 EXPIRE，PERSIST 后 key 不再过期 |
 | E4 过期 + 大 value | 让 256MB 的 BF、4MB 的 JSON 过期（`lazyfree-lazy-expire yes`） | 释放走 bio 线程（free_effort2 > 阈值）；主线程无阻塞；**module free 回调在 bio 线程中执行时不访问共享可变状态**（ASan/TSan 变体中重点观察） |
 | E5 复制侧过期 | replica 上读取 master 上已过期但 DEL 尚未传播的 key | **严格断言**（对标 RediSearch 2.10+ / Redis 8）：replica 上 `JSON.GET` / `BF.EXISTS` 返回空，且 **`FT.SEARCH` / `FT.AGGREGATE` 同样不得返回已逻辑过期的文档** |
 | E6 过期 + 游标 | AGGREGATE WITHCURSOR 期间结果集中的 key 大量过期 | 游标继续读不崩溃，结果不包含已删除 doc 的脏字段 |
@@ -533,7 +533,7 @@ ci/soak_full/
 | Q4 | search 的异步索引（timer 驱动的 initial scan / JSON 恢复）是否有可观测的"已完成/待处理数"指标？静默窗口需要它 | `FT.INFO` 提供 `indexing`（0/1）和 `percent_indexed` | 需确认 `FT.INFO` 字段是否已完整覆盖 initial scan 与 JSON 异步恢复 | §6.2 |
 | Q5 | 各 module 的 `free` 回调在 lazyfree（bio 线程）中执行是否安全？ | RediSearch 2.x 索引不在 keyspace 中，不走 key 的 lazyfree；document key 的删除通过主线程 keyspace notification 处理 | **已修复**：Standalone 索引不再是 keyspace key，不会触发 `FreeSearch` 进入 bio 线程；同时 `search_rdb.cc` 中所有 `GetIndexEntry` 裸指针已全部改为 `GetIndexEntryShared` + 加锁，兼容加载旧版 RDB 时也无 UAF 风险。bloom/json 的 `free` 回调仅释放自身对象。 | E4、AD5 |
 | Q6 | 所有写命令是否都注册了 `write deny-oom`？只读命令是否都注册了 `readonly`？（会影响 `noeviction` 阶段和 replica 读） | 写命令标 `write deny-oom`，读命令标 `readonly` | 待核查三个 module 全部命令 flags | P3 noeviction |
-| Q7 | `JSON.SET` / `BF.ADD` 等命令对已有 TTL 的 key 是否保留 TTL？ | RedisJSON / RedisBloom 默认保留已有 TTL | 待确认三个 module 一致性 | E3 |
+| Q7 | `JSON.SET` / `BF.ADD` 等命令对已有 TTL 的 key 是否保留 TTL？ | 按命令、根覆盖和子路径分别核对 | [JSON.SET 回归](../../ci/soak_full/test_json_expiry.py)覆盖根替换与子路径。BF.ADD 单独核验 | E3 |
 | Q8 | `JSON.DEBUG MEMORY` / `MEMORY USAGE` 允许的统计误差是多少？ | 估算值，允许一定偏差 | 需定下 soak 报警阈值（当前草案 30%） | EV-C |
 | Q9 | 游标（`FT.CURSOR`）在 failover、`DEBUG RELOAD`、`FLUSHDB` 之后的预期行为 | 游标纯内存态，重启/切换/FLUSH 后失效并返回错误 | 待确认 `FT.CURSOR READ` 返回明确错误而非崩溃 | E6、FO、AD1 |
 

@@ -460,6 +460,10 @@ RESP2、RESP3 下每对键的 `DUMP` 和全部 `CF.SCANDUMP` 分块逐字节相�
 
 **已有证据。** [321 条固定输入](https://github.com/lostpigxx/gemini-module/blob/8e5f938b2a1f8bfd088a0799f02befaeb06efd9f/ci/fixtures/json_commands.jsonl)在 RESP2 和 RESP3 分别检查返回、报错和最终文档。这批样本覆盖 ARRINDEX、DEL、GET、MSET、NUMINCRBY、SET 六类命令，其他命令还有独立的 Tcl 和 SDK 测试。[混合快照用例](https://github.com/lostpigxx/gemini-module/blob/8e5f938b2a1f8bfd088a0799f02befaeb06efd9f/modules/gemini-json/tests/tcl/json_test.tcl#L1623)已覆盖原生和 COMPAT 模式之间切换。
 
+**C2 JSON 根覆盖与到期时间。** `codex/c2-json-ttl` 基于 `8ad5a46`。在 [#230 复审](https://github.com/lostpigxx/gemini-module/pull/230#issuecomment-8242975294) 中，`jidx:vol:85` 的模型仍有期限，故障前后主从实测均为 `PTTL=-1`。无故障时直接覆盖根文档或用 Lua 调用根 SET 都能复现。按[命令回归](../modules/gemini-json/tests/tcl/json_test.tcl)同步模型，成功覆盖根文档清掉旧期限，新建 vol 文档的独立 EXPIRE 成功后才记新期限。子路径更新和本次对象 MERGE 保留原期限。模块和复制行为未变，历史写入路径仍缺逐笔证据。
+
+Linux ARM64、Valkey 9.1.5、redis-py 6.1.0、RESP2，运行 `python3 -m unittest ci.soak_full.test_json_expiry`。旧实现 6 个子用例失败。修复后 4 项专项、83 项工具测试（含专项）和九库 `cluster-failover` smoke 种子 `20261231` 一轮通过。仅加载 JSON 的三主三从用绝对过期时间核对两个节点和取证记录。临时恢复旧期限时同样 6 个子用例失败。未验 x86_64、最终包、全量种子和长稳，C2 仍阻塞。
+
 **集群差异。** 两次失败时三个分片的主从摘要校验和索引数量校验均已通过。I4 对比的是[客户端读数和测试模型](https://github.com/lostpigxx/gemini-module/blob/8e5f938b2a1f8bfd088a0799f02befaeb06efd9f/ci/soak_full/verify/checkpoint.py#L538)。[集群写入负载](https://github.com/lostpigxx/gemini-module/blob/8e5f938b2a1f8bfd088a0799f02befaeb06efd9f/ci/soak_full/workload/json_wl.py#L96)在多步更新时使用非事务流水线，操作完成后才更新模型。需记录故障窗口内各条命令的回复、服务端实际写入顺序、槽归属及复制确认点，区分部分执行、重试、测试模型偏差和数据回退。现有证据不足以认定已确认写入丢失，也不能靠重跑通过消除此项。
 
 | 编号 | 执行范围 | 交付与通过条件 |
@@ -635,6 +639,8 @@ bash ci/run_full_soak.sh smoke --profile cluster-failover --seed 20261229 --keep
 **2026-12-30 · C2 迁槽中断 · `codex/c2-migration-recovery`**　基于 `8e28b13` 修复[迁槽中断恢复](#c2-迁槽中断恢复)。8 项原生回归通过。最终九库专项通过，完整混合负载 1/2 通过，BF 和 Search 的独立失败继续阻塞。
 
 **2026-12-31 · C2 · `codex/c2-bf-tail-evidence`**　基于 `6414b20`，Linux ARM64 [BF 单笔回退对照](#c2-bf-单笔回退对照)五项通过。受控故障复现 v55、v69 和无模块 HASH 共同回退，前缀与续写保留。九库历史差异、完整矩阵与成品仍待验。
+
+**2026-12-31 · C2 · `codex/c2-json-ttl`**　修正[JSON](#json) 根写模型和 E3 说明。单库主从读回与九库混合负载验证通过。历史故障不改判。
 
 **2026-12-30 · J1 · `codex/j1-json-contract`**　基于 `823c405` 的九库 Release 构建，Linux ARM64、Valkey 9.1.5、redis-py 6.1.0。RESP2 和 RESP3 各通过 420 条固定输入（原 321 条及新增 99 条），24 条注册命令均覆盖，另记录各 19 次高层 SDK 调用。未匹配按命令约定检查，MERGE 缺失父路径应报错。深度 128、正则开销 512、求值 200 万步、50 万次匹配及回复字节边界通过。临时副本把正则数量上限由 4 降至 3 或把求值步数增加 1，测试均失败。另通过 206 项 Tcl 与 3 项 Cluster 路由和迁槽回归。未验独立成品、x86_64 或完整三拓扑矩阵，C2 仍阻塞，J2、J3 待执行。
 

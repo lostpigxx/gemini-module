@@ -62,6 +62,7 @@ All notable changes to `gemini-module` are documented in this file.
 
 ### Reference workloads and recovery budgets
 
+- The JSON soak model clears the old deadline after direct and Lua root replacements. Child edits retain it. Only a successful explicit EXPIRE assigns a new deadline.
 - Added [Q1 inputs](ci/fixtures/q1_workload.py) and [proposed acceptance budgets](doc/release-readiness.md#q1-参考负载) for Bitmap, Bloom and JSON. A standalone [CF reproduction](doc/release-readiness.md#q1-单机抽查) shows a false negative after deleting an inserted item from a scaled filter. Bloom B2 remains blocked.
 
 ### Chunk staging decomposition
