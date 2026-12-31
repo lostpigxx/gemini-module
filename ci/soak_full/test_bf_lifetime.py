@@ -52,6 +52,29 @@ class LifetimeTests(unittest.TestCase):
         with patch.object(OutageTrace, "snapshot", return_value=[]):
             return OutageTrace(topo, self.model, 0)
 
+    def assert_no_delayed_probe(self):
+        trace = self.trace()
+        with trace.request(self.cluster, 3) as req, patch.object(req, "bind", wraps=req.bind) as bind:
+            self.assertEqual(self.run_step(9, req), "bloom.read")
+        with patch.object(trace, "snapshot", return_value=[]):
+            with self.assertRaisesRegex(AssertionError, "incomplete outage trace"):
+                trace.finish("empty")
+        bind.assert_not_called()
+        self.cluster.get_node_from_key.assert_not_called()
+        self.cluster.get_redis_connection.assert_not_called()
+        self.cluster.exists.assert_not_called()
+        self.assertEqual(trace.rows, [])
+        self.assertEqual(trace.generation, {})
+        self.assertEqual(json.loads(trace.path.read_text())["operations"], [])
+
+    def test_delayed_read_without_record_does_not_count_as_evidence(self):
+        self.model.delete(KEY)
+        self.assert_no_delayed_probe()
+
+    def test_delayed_read_without_items_does_not_count_as_evidence(self):
+        self.model.put(KEY, "bf", "vol", 68, meta={"items": []})
+        self.assert_no_delayed_probe()
+
     def test_positive_does_not_erase_previous_members_at_cardinality_one(self):
         self.cluster.execute_command.side_effect = [0, 1, 1]
         self.run_step(0)
@@ -90,6 +113,7 @@ class LifetimeTests(unittest.TestCase):
         row, = trace.rows
         self.assertEqual(row["slot"], 10480)
         self.assertEqual(row["before"], row["after"])
+        self.assertEqual([b["commands"][0]["cmd"] for b in row["batches"]], ["EXISTS", "BF.EXISTS", "EXISTS"])
         self.assertEqual([b["commands"][0]["reply"] for b in row["batches"]], [1, 0, 1])
         self.assertIn("false negative", row["error"])
         self.assertLessEqual(row["batches"][1]["received_ns"][0], row["end_ns"])
@@ -183,6 +207,8 @@ class LifetimeTests(unittest.TestCase):
             self.assertEqual(primary.pexpiretime(KEY), expiry)
             self.assertEqual(self.model.get(KEY).meta["items"], ["prior680", ITEM])
             self.assertEqual(trace.rows[0]["batches"][1]["commands"][0]["reply"], 0)
+            self.assertEqual([b["commands"][0]["cmd"] for b in trace.rows[1]["batches"]],
+                             ["EXISTS", "BF.EXISTS", "BF.EXISTS"])
             trace.finish("singleton")
             report = json.loads(trace.path.read_text())
             self.assertEqual(len(report["after"]), 2)

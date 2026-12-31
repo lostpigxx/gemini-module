@@ -264,10 +264,12 @@ def step_bloom(
 
     # choice == 9: read-only check on BF
     key = f"bf:{kclass}:{idx}"
+    rec = shadow.get(key)
+    if not rec or not rec.meta.get("items"):
+        return "bloom.read"
     if trace:
         r = trace.bind(key)
-    rec = shadow.get(key)
-    if rec and rec.meta.get("items") and r.exists(key):
+    if r.exists(key):
         for it in rec.meta["items"]:
             if not _check_member(r, shadow, journal, worker_id, key, kclass, it, delayed=True):
                 break

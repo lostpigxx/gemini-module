@@ -12,7 +12,7 @@ All notable changes to `gemini-module` are documented in this file.
 
 ### Bloom membership checks in the soak harness
 
-- Preserve the existing filter's samples and expiry when `BF.ADD` returns 0 on a singleton. Record add replies and failed membership probes in the operation journal, and include delayed reads in paused-shard traces. Module writes and replication are unchanged.
+- Preserve the existing filter's samples and expiry when `BF.ADD` returns 0 on a singleton. Record add replies and failed membership probes in the operation journal. Trace delayed reads from the initial `EXISTS` only when a member sample is available. Module writes and replication are unchanged.
 
 ### Independent module versions
 
