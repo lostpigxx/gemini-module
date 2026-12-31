@@ -10,6 +10,10 @@ All notable changes to `gemini-module` are documented in this file.
 
 - Interrupt a successful key transfer before the slot handoff. Verify ownership and key placement on all six nodes, return misplaced keys without overwriting conflicts, and check recovered data against the original model. The fault test leaves production replication and write acknowledgements unchanged.
 
+### Bloom failover regression
+
+- Reproduce one missing BF member after a controlled replication interruption. Pair each insert with a same-slot native counter, verify the takeover history and compare both nodes before and after continuing on the same filter. Keep the original membership check and production writes unchanged.
+
 ### Internal module packages
 
 - Replaced the global tag release workflow with a read-only rehearsal for Bitmap, Bloom or JSON. Native Linux CI validates the single-library archives and records their exact SHA256 digests. All builds remain unstable. No tag can trigger publication.
