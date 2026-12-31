@@ -100,6 +100,17 @@ def bootstrap_search(
         _write_vec_doc(r, cfg, shadow, rng, i, version=1)
 
 
+def hash_fields(key: str, idx: int, version: int) -> dict:
+    """Canonical HASH payload for both the regular workload and its controlled replay."""
+    cat = CATS[(idx + version) % len(CATS)]
+    price = ((idx * 37 + version * 13) % 10000) + 1
+    title = f"{WORDS[(idx + version) % len(WORDS)]} {WORDS[(idx * 3 + version) % len(WORDS)]}"
+    lon = ((idx % 200) - 100) / 10.0
+    lat = (((idx * 7) % 160) - 80) / 10.0
+    loc = f"{lon:.2f},{lat:.2f}"
+    return {"_k": key, "_v": str(version), "cat": cat, "price": str(price), "title": title, "loc": loc}
+
+
 def _write_hash_doc(
     r: redis.Redis,
     shadow: ShadowModel,
@@ -110,23 +121,8 @@ def _write_hash_doc(
 ) -> str:
     kclass = "gold" if idx < total // 4 else ("vol" if idx < (total * 3) // 4 else "evc")
     key = f"hidx:{kclass}:{idx}"
-    cat = CATS[(idx + version) % len(CATS)]
-    price = ((idx * 37 + version * 13) % 10000) + 1
-    title = f"{WORDS[(idx + version) % len(WORDS)]} {WORDS[(idx * 3 + version) % len(WORDS)]}"
-    lon = ((idx % 200) - 100) / 10.0
-    lat = (((idx * 7) % 160) - 80) / 10.0
-    loc = f"{lon:.2f},{lat:.2f}"
-    r.hset(
-        key,
-        mapping={
-            "_k": key,
-            "_v": str(version),
-            "cat": cat,
-            "price": str(price),
-            "title": title,
-            "loc": loc,
-        },
-    )
+    fields = hash_fields(key, idx, version)
+    r.hset(key, mapping=fields)
     ttl_dl = 0.0
     if kclass == "vol":
         ttl = rng.randint(60, 600)
@@ -138,7 +134,7 @@ def _write_hash_doc(
         kclass,
         version,
         ttl_deadline=ttl_dl,
-        meta={"cat": cat, "price": price, "title": title},
+        meta={"cat": fields["cat"], "price": int(fields["price"]), "title": fields["title"]},
     )
     return key
 

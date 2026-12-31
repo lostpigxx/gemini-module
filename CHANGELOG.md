@@ -10,8 +10,9 @@ All notable changes to `gemini-module` are documented in this file.
 
 - Interrupt a successful key transfer before the slot handoff. Verify ownership and key placement on all six nodes, return misplaced keys without overwriting conflicts, and check recovered data against the original model. The fault test leaves production replication and write acknowledgements unchanged.
 
-### Bloom failover regression
+### Bloom and HASH failover regressions
 
+- Share the controlled failover harness with indexed HASH overwrites. Check all fields, absolute expiry, same-slot counters and Search results on both sides of a promotion. Keep the strict mixed workload checks.
 - Reproduce one missing BF member after a controlled replication interruption. Pair each insert with a same-slot native counter, verify the takeover history and compare both nodes before and after continuing on the same filter. Keep the original membership check and production writes unchanged.
 
 ### Internal module packages
