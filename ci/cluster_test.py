@@ -2095,6 +2095,30 @@ def test_search_cluster_phase70(
                 )
 
         check_migwin_count("before_migrate")
+
+        # 7g-4. ON_TIMEOUT RETURN exhausting time budget during slot-cutover retry backoff
+        #       must preserve the last completed round's successful shards and run post-Reduce APPLY.
+        try:
+            assert nodes[1].execute_command("FT._DEBUG", "CLUSTER", "FORCE_SLOT_MOVED", "1") == "OK"
+            assert nodes[0].execute_command("FT.CONFIG", "SET", "ON_TIMEOUT", "RETURN") == "OK"
+            for _ in range(10):
+                agg_ret = rows_to_dicts(nodes_raw[0].execute_command(
+                    "FT.AGGREGATE", "p106_migwin", "*",
+                    "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt",
+                    "APPLY", "@cnt + 10", "AS", "sum", "TIMEOUT", "50",
+                ))
+                assert agg_ret == [{"cnt": "2", "sum": "12"}], f"ON_TIMEOUT RETURN slot-retry AGGREGATE lost partial rows: {agg_ret}"
+                prof_ret = nodes_raw[0].execute_command(
+                    "FT.PROFILE", "p106_migwin", "AGGREGATE", "QUERY", "*",
+                    "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt",
+                    "APPLY", "@cnt + 10", "AS", "sum", "TIMEOUT", "50",
+                )
+                prof_ret_d = rows_to_dicts([len(prof_ret[0])] + prof_ret[0])
+                assert prof_ret_d == [{"cnt": "2", "sum": "12"}], f"ON_TIMEOUT RETURN slot-retry PROFILE lost partial rows: {prof_ret_d}"
+        finally:
+            nodes[1].execute_command("FT._DEBUG", "CLUSTER", "FORCE_SLOT_MOVED", "0")
+            nodes[0].execute_command("FT.CONFIG", "SET", "ON_TIMEOUT", "FAIL")
+
         mig_key, mig_slot = node_keys[0]
         src_nid = nodes[0].execute_command("CLUSTER", "MYID")
         dst_nid = nodes[1].execute_command("CLUSTER", "MYID")
@@ -2117,6 +2141,63 @@ def test_search_cluster_phase70(
         migrate_keys(nodes[1], ports[0], [mig_key])
         for n in nodes:
             n.execute_command("CLUSTER", "SETSLOT", mig_slot, "NODE", src_nid)
+
+        # 7h-2. Empty-string key "" (slot 0) under legacy MIGRATE dual-visibility window must also dedup
+        #       in both mode-1 migrating_raw_rows and mode-0 pre-LIMIT raw_rows paths.
+        assert nodes[0].execute_command(
+            "FT.CREATE", "p106_emptykey", "ON", "HASH", "PREFIX", "1", "",
+            "SCHEMA", "tag", "TAG", "SORTABLE", "n", "NUMERIC", "SORTABLE",
+        ) == "OK"
+        ek1 = node_keys[1][0] + ":ek"
+        ek2 = node_keys[2][0] + ":ek"
+        ek_n1 = int(nodes[0].execute_command("CLUSTER", "KEYSLOT", ek1))
+        ek_n2 = int(nodes[0].execute_command("CLUSTER", "KEYSLOT", ek2))
+        nodes[0 if ek_n1 <= 5460 else (1 if ek_n1 <= 10922 else 2)].hset(ek1, mapping={"tag": "p106ek", "n": "2"})
+        nodes[0 if ek_n2 <= 5460 else (1 if ek_n2 <= 10922 else 2)].hset(ek2, mapping={"tag": "p106ek", "n": "3"})
+        nodes[0].hset("", mapping={"tag": "p106ek", "n": "1"})
+
+        def check_emptykey_mig(stage_label: str) -> None:
+            for qidx in (0, 1, 2):
+                agg_e = rows_to_dicts(nodes_raw[qidx].execute_command(
+                    "FT.AGGREGATE", "p106_emptykey", "@tag:{p106ek}",
+                    "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt", "REDUCE", "SUM", "1", "@n", "AS", "s",
+                ))
+                assert agg_e == [{"cnt": "3", "s": "6"}], f"emptykey {stage_label} node{qidx} AGGREGATE got {agg_e}"
+                prof_e = nodes_raw[qidx].execute_command(
+                    "FT.PROFILE", "p106_emptykey", "AGGREGATE", "QUERY", "@tag:{p106ek}",
+                    "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt", "REDUCE", "SUM", "1", "@n", "AS", "s",
+                )
+                prof_ed = rows_to_dicts([len(prof_e[0])] + prof_e[0])
+                assert prof_ed == [{"cnt": "3", "s": "6"}], f"emptykey {stage_label} node{qidx} PROFILE got {prof_ed}"
+                raw_e = rows_to_dicts(nodes_raw[qidx].execute_command(
+                    "FT.AGGREGATE", "p106_emptykey", "@tag:{p106ek}",
+                    "LIMIT", "0", "10",
+                    "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt", "REDUCE", "SUM", "1", "@n", "AS", "s",
+                ))
+                assert raw_e == [{"cnt": "3", "s": "6"}], f"emptykey {stage_label} node{qidx} raw-rows got {raw_e}"
+
+        try:
+            check_emptykey_mig("before_migrate")
+            nodes[1].execute_command("CLUSTER", "SETSLOT", 0, "IMPORTING", src_nid)
+            nodes[0].execute_command("CLUSTER", "SETSLOT", 0, "MIGRATING", dst_nid)
+            nodes[0].execute_command("MIGRATE", "127.0.0.1", ports[1], "", 0, 5000, "COPY", "REPLACE", "KEYS", "")
+            check_emptykey_mig("after_restore_before_source_del")
+            nodes[0].delete("")
+            check_emptykey_mig("after_source_del_before_setslot_node")
+            for n in (nodes[1], nodes[0], nodes[2]):
+                n.execute_command("CLUSTER", "SETSLOT", 0, "NODE", dst_nid)
+            check_emptykey_mig("after_setslot_node")
+        finally:
+            nodes[0].execute_command("CLUSTER", "SETSLOT", 0, "IMPORTING", dst_nid)
+            nodes[1].execute_command("CLUSTER", "SETSLOT", 0, "MIGRATING", src_nid)
+            if nodes[1].exists(""):
+                nodes[1].execute_command("MIGRATE", "127.0.0.1", ports[0], "", 0, 5000, "REPLACE", "KEYS", "")
+            for n in nodes:
+                n.execute_command("CLUSTER", "SETSLOT", 0, "NODE", src_nid)
+            nodes[0].delete("")
+            nodes[0 if ek_n1 <= 5460 else (1 if ek_n1 <= 10922 else 2)].delete(ek1)
+            nodes[0 if ek_n2 <= 5460 else (1 if ek_n2 <= 10922 else 2)].delete(ek2)
+            assert nodes[0].execute_command("FT.DROPINDEX", "p106_emptykey") == "OK"
 
         assert nodes[0].execute_command("FT.DROPINDEX", "p106_migwin") == "OK"
         assert nodes[0].execute_command("FT.DROPINDEX", "p106_blank") == "OK"
