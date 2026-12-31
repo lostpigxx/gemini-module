@@ -14,6 +14,7 @@ import redis
 
 from ..cluster_topology import ClusterTopology
 from ..config import SoakConfig
+from ..outage_guard import direct
 from ..shadow.model import OpJournal, ShadowModel, make_vec_bytes
 from ..topology import BaseTopology, MasterReplicaTopology
 from .bitmap_wl import step_bitmap, step_bitmap_read
@@ -141,6 +142,41 @@ class LatencyTracker:
     def error_counts(self) -> Dict[str, int]:
         with self._lock:
             return dict(self._errors)
+
+
+class _PrimaryReader:
+    """A worker's direct read route. Never reconnect a command across a role change."""
+
+    def __init__(self, pool, node, worker):
+        self.pool = pool
+        self.node = node
+        self.process = node.proc
+        self.worker = worker
+        self.client = None
+
+    def execute_command(self, command, *args):
+        start = time.monotonic_ns()
+        try:
+            # Keep other shards and the independent RedisCluster write path live
+            # while this node is down. Check the route after opening the socket.
+            if self.client is None:
+                self.client = direct(self.node.port, timeout=5.0)
+            if self.process is not self.node.proc or self.node not in self.pool.topo.primary_nodes():
+                raise redis.ConnectionError("cluster read coordinator changed before dispatch")
+            return self.client.execute_command(command, *args)
+        except redis.RedisError as exc:
+            end = time.monotonic_ns()
+            ports = [n.port for n in self.pool.topo.primary_nodes()]
+            self.pool.journal.record(
+                self.worker, command, f"port={self.node.port}",
+                f"start_ns={start} end_ns={end} primaries={ports} "
+                f"disruption={self.pool.allow_transient_disconnect} error={exc!r}",
+            )
+            raise
+
+    def close(self):
+        if self.client is not None:
+            self.client.close()
 
 
 class WorkerPool:
@@ -445,7 +481,7 @@ class WorkerPool:
         assert isinstance(self.topo, ClusterTopology)
         rng = random.Random(self.cfg.seed + wid * 7919)
         rc = None
-        p_conns: List[redis.Redis] = []
+        p_conns: List[_PrimaryReader] = []
         cur_ports: Tuple[int, ...] = ()
 
         def _close_all() -> None:
@@ -479,7 +515,7 @@ class WorkerPool:
                 if rc is None or cur_ports != ports or len(p_conns) != len(primaries):
                     _close_all()
                     rc = self.topo.connect_cluster(decode_responses=False, timeout=5.0)
-                    p_conns = [n.connect(decode_responses=False, timeout=5.0) for n in primaries]
+                    p_conns = [_PrimaryReader(self, n, f"w{wid}") for n in primaries]
                     cur_ports = ports
 
                 t0 = time.monotonic()
@@ -506,7 +542,7 @@ class WorkerPool:
     def _cluster_search_worker(self, rid: int) -> None:
         assert isinstance(self.topo, ClusterTopology)
         rng = random.Random(self.cfg.seed + 10000 + rid * 104729)
-        p_conns: List[redis.Redis] = []
+        p_conns: List[_PrimaryReader] = []
         cur_ports: Tuple[int, ...] = ()
 
         def _close_conns() -> None:
@@ -533,7 +569,7 @@ class WorkerPool:
                 ports = tuple(n.port for n in primaries)
                 if not p_conns or cur_ports != ports:
                     _close_conns()
-                    p_conns = [n.connect(decode_responses=False, timeout=5.0) for n in primaries]
+                    p_conns = [_PrimaryReader(self, n, f"search{rid}") for n in primaries]
                     cur_ports = ports
 
                 t0 = time.monotonic()
@@ -543,7 +579,7 @@ class WorkerPool:
                 self._record_fatal(f"cluster-search-{rid}", ae)
                 break
             except Exception as exc:
-                if self._is_benign_error(exc) or isinstance(exc, (redis.ConnectionError, redis.TimeoutError)):
+                if self._is_benign_error(exc):
                     self.latencies.record_error(f"cluster_read.{type(exc).__name__}")
                     _close_conns()
                     time.sleep(0.15)

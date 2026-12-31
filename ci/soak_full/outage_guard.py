@@ -27,8 +27,8 @@ return redis.call(ARGV[5], KEYS[1], unpack(ARGV, 6))
 """
 
 
-def direct(port):
-    return redis.Redis(host="127.0.0.1", port=port, socket_timeout=10, single_connection_client=True,
+def direct(port, *, timeout=10):
+    return redis.Redis(host="127.0.0.1", port=port, socket_timeout=timeout, single_connection_client=True,
                        retry=Retry(NoBackoff(), 0))
 
 
