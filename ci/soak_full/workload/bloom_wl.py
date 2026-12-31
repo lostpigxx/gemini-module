@@ -221,7 +221,12 @@ def step_bloom(
         if trace:
             r = trace.bind(cmsk)
         rec = shadow.get(cmsk)
+        # Only a rejection of this first command can prove no increment was sent.
+        if r is trace:
+            trace.cms_precheck = True
         existed = bool(r.exists(cmsk))
+        if r is trace:
+            trace.cms_precheck = False
         if not existed:
             r.execute_command("CMS.INITBYDIM", cmsk, 128, 4)
             hot = 0

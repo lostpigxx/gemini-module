@@ -117,6 +117,7 @@ class Request:
         self.rebuilt = False
         self.pending = None
         self.json_read = False
+        self.cms_precheck = False
 
     def bind(self, key):
         node = self.cluster.get_node_from_key(key)
@@ -136,7 +137,7 @@ class Request:
         # Send each batch once. After a transport error exchange disconnects the socket, so only
         # a new batch can reconnect, and its CLIENT ID must be recorded independently.
         started = time.time_ns()
-        info = ("INFO", "server", "replication") if self.json_read else ("INFO", "replication")
+        info = ("INFO", "server", "replication") if self.json_read or self.cms_precheck else ("INFO", "replication")
         batch = dict(start_ns=started, send_mono_ns=[], reply_mono_ns=[], commands=[])
         replies, times, error = exchange(self.client, commands + [("CLIENT ID",), info],
                                          monotonic=batch["reply_mono_ns"], send_mono_ns=batch["send_mono_ns"])

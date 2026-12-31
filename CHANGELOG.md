@@ -34,6 +34,7 @@ All notable changes to `gemini-module` are documented in this file.
 
 ### Cluster soak reads
 
+- Treat a redirected CMS pre-write EXISTS as a rejected operation only after confirming the promotion and the original hot counter on both nodes. Discard the stale route without replaying or sending the increment.
 - During shard outage tracing, count a standalone `JSON.GET` redirect as a failed read and discard the stale route only after confirming the promotion, slot owner and full document on both nodes. Keep the rejection and the independent observations in the report. Coverage requires a complete, successful batch sent after observing the outage and before cluster and replica recovery. Replies may arrive later. The checker never replays writes.
 
 - Both Cluster workers now send direct coordinator reads once and check the selected primary before each command. This prevents redis-py from replaying a Search request on a restarted former primary. The soak records failed reads in its operation journal and reports unexpected connection, timeout and cursor cleanup failures. Module behavior and write routing are unchanged.
