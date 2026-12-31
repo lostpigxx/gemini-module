@@ -169,7 +169,7 @@ class ChaosEngine(
                 if int(r_res[0]) != 2:
                     raise AssertionError(f"E5 Replica returned logically expired doc: {r_res}")
 
-                # E3: JSON.SET preserves existing TTL
+                # E3: JSON.SET on a child preserves the existing TTL
                 jt = f"json:vol:ttlkeep:{round_idx}"
                 mc.execute_command("JSON.SET", jt, "$", '{"a":1}')
                 mc.expire(jt, 120)

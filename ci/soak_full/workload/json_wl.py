@@ -100,13 +100,15 @@ def step_json(
         doc = make_json_doc(key, ver, extra_bytes=extra, depth=depth)
         r.execute_command("JSON.SET", key, "$", json.dumps(doc))
         journal.record(f"w{worker_id}", "JSON.SET", key, f"v={ver}")
-        ttl_dl = rec.ttl_deadline if rec else 0.0
-        if kclass == "vol" and ttl_dl == 0.0:
-            ttl = rng.randint(30, 300)
-            r.expire(key, ttl)
-            ttl_dl = time.time() + ttl
+        # Root SET clears the old deadline. Only a new volatile document gets a separate EXPIRE.
         meta = {"tags": doc["tags"], "price": doc["price"]} if indexed else {}
-        shadow.put(key, module, kclass, ver, digest=digest_obj(doc), ttl_deadline=ttl_dl, meta=meta)
+        shadow.put(key, module, kclass, ver, digest=digest_obj(doc), meta=meta)
+        if kclass == "vol" and rec is None:
+            ttl = rng.randint(30, 300)
+            if r.expire(key, ttl):
+                shadow.update_ttl(key, time.time() + ttl)
+            else:
+                shadow.delete(key)
         return "json.set"
 
     if action in (3, 4):
@@ -158,7 +160,7 @@ def step_json(
         lua = "return redis.call('JSON.SET', KEYS[1], '$', ARGV[1])"
         r.eval(lua, 1, key, json.dumps(doc))
         meta = {"tags": doc["tags"], "price": doc["price"]} if indexed else {}
-        shadow.put(key, module, kclass, ver, digest=digest_obj(doc), ttl_deadline=rec.ttl_deadline, meta=meta)
+        shadow.put(key, module, kclass, ver, digest=digest_obj(doc), meta=meta)
         return "json.lua_set"
 
     if action == 6 and kclass != "gold":
