@@ -10,6 +10,10 @@ All notable changes to `gemini-module` are documented in this file.
 
 - Replaced the global tag release workflow with a read-only rehearsal for Bitmap, Bloom or JSON. Native Linux CI validates the single-library archives and records their exact SHA256 digests. All builds remain unstable. No tag can trigger publication.
 
+### Bloom membership checks in the soak harness
+
+- Preserve the existing filter's samples and expiry when `BF.ADD` returns 0 on a singleton. Record add replies and failed membership probes in the operation journal, and include delayed reads in paused-shard traces. Module writes and replication are unchanged.
+
 ### Independent module versions
 
 - Each library reports its own version, development status, build type and Git SHA. A sibling JSON file records the linked library's SHA256. Bitmap, Bloom and JSON now register their independent 1.0.0 targets as `10000` in `MODULE LIST`. The other six retain `10502`. All nine remain unstable. Independent version reporting itself does not alter persistence formats.

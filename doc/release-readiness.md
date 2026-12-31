@@ -311,6 +311,32 @@ CF.EXISTS f 0
 
 **统计验收**　B1–B5 的负责人按[Q1 建议](#q1-五类精度预算)在正式测量前确认样本量、种子、填充率、分布、误差上限与重复次数。给出每轮读数和最差值。误判率须有足够独立样本，Top-K 同时包含临界并列和明显分离的热点，T-Digest 对重复值使用合法秩区间。精确计数、持久化状态、错误返回和近似质量分开判断。B1/B3 的算法测试通过后仍须关闭各自的 C2。
 
+#### C2 BF 同代成员与故障取证
+
+**测试工具修复。** `codex/c2-bf-lifetime` 基于 `8e28b13`，仅修改[混合负载](../ci/soak_full/workload/bloom_wl.py)和[回归用例](../ci/soak_full/test_bf_lifetime.py)。`BF.ADD` 返回 0 表示已命中，可能是假阳性。对已有单元素过滤器，旧负载只看 `BF.CARD <= 1`，误清旧样本并重设过期时间。现在只有观察到键缺失，或允许过期或淘汰的键插入成功且基数变为 1，才按重建更新模型。保留同代零漏判要求。模型代次仍不能证明两条命令之间发生的所有重建。
+
+**复现。** 2026-12-31，Linux ARM64 离线容器，2 CPU、3 GiB，Valkey 9.1.5、redis-py 6.1.0、RESP2、三主三从。复用相同模块源码的 Release 九库构建，`sha256sum build/gemini_*.so | sha256sum` 为 `70eef0cea20a5c5321d479cb4a1f192f16b7bed035d41d1d63b54a9645fac2af`。下列命令使用不同报告目录。
+
+```sh
+python3 -m unittest ci.soak_full.test_bf_lifetime
+bash ci/run_full_soak.sh smoke --profile cluster-failover --seed 20261231 --keep-on-fail
+bash ci/run_full_soak.sh smoke --profile cluster-failover --seed 20261231 --keep-on-fail \
+  --trace-outage --phases P_cluster_outage,P_cluster_outage,P_cluster_outage,P_cluster_outage,P_cluster_outage
+```
+
+仅加载 Bloom，执行 `BF.RESERVE bf:vol:19 0.5 10 NONSCALING` 后插入 `prior680`，设 TTL 180 秒。对 `item@19:v69` 查询命中，ADD 返回 0，CARD 仍为 1。旧版丢掉 `prior680` 并把 TTL 改为 60 秒，修复后绝对到期时间不变，两个样本在主从均命中。临时移除 ADD 回复条件时，3 项回归失败。这个人为构造的高误判率用例与下列切换事件分开判断。
+
+**现场记录。** 默认操作日志保留 ADD 的返回值，成员未命中及命令异常在发生时记录键、元素、时间、回复或异常。开启 `--trace-outage` 时，暂停分片的延迟抽查也保留逐条回复、槽、节点端口、连接和模型变化。诊断期每批只发送一次，可能改变调度。默认客户端仍可能重试，日志中的成功不能证明复制确认。
+
+| 样本 | 观察与判定 |
+|---|---|
+| [#227](https://github.com/lostpigxx/gemini-module/pull/227) 的原始混合负载 | `bf:vol:19` 位于槽 10480。旧日志在 UTC 08:41:18.735 记录 v69，选举在 18.734 完成。旧主重同步请求 2679789，旧历史上限 2679740。差 49 字节与该命令长度吻合，但缺少逐笔绑定、实际 ADD 回复和失败读时间，不能据此归因于复制或淘汰。 |
+| 本分支九库完整混合 | 通过。另在临时副本叠加 #227 的 `4d07e82` 后，迁槽中断检查点通过，随后 `FT.AGGREGATE WITHCURSOR` 报 Search RPC 端点未就绪，整轮失败。 |
+| 本分支九库仅暂停加诊断 | 前三次通过，第 4 次 I8 失败，未进入第 5 次。报告 SHA256 前缀 `46f4acd5c43a61b5`。同键 v55，旧主 20591 连接 111，旧历史 `c73720ef`。EXISTS 后偏移 2627789，ADD 返回 1 后为 2627838，CARD 为 69，立即查询命中，随后偏移 2627938。新主 24072 的 `second_repl_offset` 为 2627790。两端均停在 2627789，CARD 为 68，v48–54 命中，v55 未命中，TTL 超过 162 秒，两节点过期、淘汰计数均为 0。本次已观察到写后位置超过接管边界，缺同槽原生逐笔对照，仍保留失败。 |
+| 独立组合复核 | #226、#227 和两路候选修复（`bloom_wl.py`、`runner.py` 的 SHA256 前缀分别为 `7d78b895`、`1916c32f`）完整混合通过。仅暂停加诊断首个检查点通过，随后 worker 1 的 JSON.GET 在槽 10306 收到 MovedError，整轮失败。 |
+
+**单库同槽对照。** 另在同基线仅加载 Bloom，以 `BF.RESERVE bf:vol:19 0.01 200 EXPANSION 2`、15 个初始项和 TTL 180 秒起步。v2–68 各配对同槽 `INCR counter:{bf:vol:19}`，v68 后同连接 WAIT 返回 1。每轮新集群，观测失效后分别延迟 0、0、400.1、400.5、401、402 毫秒，在原连接依次提交 INFO、BF.ADD v69、INFO、INCR、INFO，不重试、不等副本确认。前五轮保留。末轮旧历史 `8293b010` 偏移 6474 → 6523 → 6563，回复 1 和 68，三次副本确认位置均为 6437。接管节点 `second_repl_offset` 为 6475，两端均命中 v68、缺 v69，计数均为 67，TTL 超过 176 秒。新主续写 v70–74 后两端仍只缺 v69。共同尾部回退可以产生稍后才发现单项缺失的现象。该实验不能补足历史事件的逐笔证据或 Q1 的窗口和 RTO 验收。
+
 #### B2 CF 源码复测
 
 以下为 v1 历史对照。最新结果见 [B2 16 位指纹复测](#b2-16-位指纹复测)。
@@ -581,4 +607,5 @@ bash ci/run_full_soak.sh smoke --profile cluster-failover --seed 20261229 --keep
 | 2026-12-30 | B2 Bloom CF，合法删除和导入续传 | [源码复测](#b2-cf-源码复测)，`gemini_bloom.so` SHA-256 `02cbff2d33a0fab873d0030f0499fd543d22707e8724a7caa6a3efe3738dc1f2` | 82 项 CTest、92 项 Tcl 通过，含 COPY、RDB、纯命令 AOF 和主从续传、最终层计数冲突清理。双协议 Q1 消除漏判，最大高估仍超标。未验 x86_64、成品和三拓扑完整矩阵 | 处理 COUNT 碰撞高估并按原预算复测，B2 保持阻塞 |
 | 2026-12-30 | B2，`codex/b2-c2-analysis-fe560ef` | [计数碰撞对照](#b2-计数碰撞对照)，`fe560ef`，Linux ARM64 Release，Valkey 9.1.5，redis-py 6.1.0，Bloom SHA256 `a39d1c84467bbbfa3ae853044fcf7c1399191fcfb6293cb76c5e22a4bd599eab` | 双协议复现，v1 对不同输入可产生相同状态。新增 100 个种子中 6 个超标。未验新格式、成品和 x86_64 | 评估 16 位原型和资源成本，保留原门槛 |
 | 2026-12-30 | B2，CF 16 位指纹及私有 v2 编码 | `codex/b2-cf-16bit`，本地源码 `6cf78a0`，[ARM64 复测与资源对照](#b2-16-位指纹复测) | 原 Q1 门槛和两对反例通过，最大高估 1。旧格式必须从源数据离线重建。指纹区占用翻倍。未做全部架构、三拓扑与长稳验收 | 复核业务内存和延迟预算，演练重建、回退，继续 B1、B3–B5 与 C2 |
+| 2026-12-31 | C2，Bloom BF 同代成员与延迟读 | `codex/c2-bf-lifetime`，基线 `8e28b13`，Linux ARM64，[实测与复现](#c2-bf-同代成员与故障取证) | 修复单元素样本误清和过期时间误改。九库仅暂停诊断仍触发 I8。未完成全量种子矩阵、成品、x86_64 和长期验证 | 保留 C2 阻塞，继续核对混合写入的同槽对照、历史差异和全部路由恢复时间 |
 | 2026-12-30 | Q1、C2，主从与 Cluster 可靠性约定 | `codex/q1-c2-native-replication`，基线 `f3693a9`，已合入 [#222](https://github.com/lostpigxx/gemini-module/pull/222) 和 [#223](https://github.com/lostpigxx/gemini-module/pull/223) | [Q1](#q1-故障与恢复预算) 区分异步复制损失和恢复时限。[C2](#c2-按根因修复并证明能捕获回归) 要求证明模块与同槽原生命令的留存边界一致。取代故障期间所有成功回复零丢失和接管前强制隔离旧主的要求。仅变更文档，未放行三库 | `codex/c2-native-replication` 补单库对照。混合及仅暂停各跑原种子 10 轮和新种子 `20261230` 至 `20261239`，记录失败与待验项 |

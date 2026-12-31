@@ -71,6 +71,36 @@ def bootstrap_bloom(
         shadow.put(tdk, "tdigest", kclass, 1, meta={"min": 1.0, "max": 50.0})
 
 
+def _member_reply(r, command, key, item, journal, worker, *, delayed=False):
+    """Record writes and failed probes before the follow-up checks or the next phase."""
+    context = f" delayed={delayed}" if command == "BF.EXISTS" else ""
+    try:
+        reply = r.execute_command(command, key, item)
+    except redis.RedisError as exc:
+        journal.record(f"w{worker}", command, key, f"{item} error={exc!r}{context}")
+        raise
+    valid = type(reply) is int and reply in (0, 1)
+    if command == "BF.ADD" or not valid or reply == 0:
+        journal.record(f"w{worker}", command, key, f"{item} reply={reply!r}{context}")
+    if not valid:
+        raise AssertionError(f"unexpected {command} reply on {key}: {reply!r}")
+    return reply
+
+
+def _check_member(r, shadow, journal, worker, key, kclass, item, *, delayed):
+    reply = _member_reply(r, "BF.EXISTS", key, item, journal, worker, delayed=delayed)
+    if reply == 1:
+        return True
+    gold = kclass == "gold" and not shadow.allkeys_eviction_active
+    if gold or r.exists(key):
+        label = "gold" if gold else "live"
+        if delayed:
+            raise AssertionError(f"BF read false negative on {label} key {key} item={item}")
+        raise AssertionError(f"BF false negative on {label} key {key} for {item}")
+    shadow.delete(key)
+    return False
+
+
 def step_bloom(
     r: redis.Redis,
     cfg: SoakConfig,
@@ -100,13 +130,12 @@ def step_bloom(
             if rec is not None and kclass == "gold" and not shadow.allkeys_eviction_active:
                 raise AssertionError(f"Gold BF key disappeared before write: {key}")
             r.execute_command("BF.RESERVE", key, 0.01, 200, "EXPANSION", 2)
-        r.execute_command("BF.ADD", key, item)
-        journal.record(f"w{worker_id}", "BF.ADD", key, item)
-        # If a key was evicted/expired between EXISTS and BF.ADD, BF.ADD auto-created
-        # a brand-new filter (card == 1), so discard pre-eviction shadow items.
+        added = _member_reply(r, "BF.ADD", key, item, journal, worker_id)
+        # Only an insertion can auto-create after EXISTS. A positive on a
+        # singleton leaves the old filter, its samples and expiry intact.
         recreated = (not existed) or (
             (kclass != "gold" or shadow.allkeys_eviction_active)
-            and r.execute_command("BF.CARD", key) <= 1
+            and r.execute_command("BF.CARD", key) == 1 and added == 1
         )
         items: List[str] = [] if (recreated or rec is None) else list(rec.meta.get("items", []))
         if len(items) < 8:
@@ -121,13 +150,7 @@ def step_bloom(
         shadow.put(key, "bf", kclass, ver, ttl_deadline=ttl_dl, meta={"items": items})
         if trace:
             trace.rebuilt = recreated
-        # Inline zero-false-negative check (guard against vol/evc expiring between BF.ADD and BF.EXISTS)
-        if r.execute_command("BF.EXISTS", key, item) != 1:
-            if kclass == "gold" and not shadow.allkeys_eviction_active:
-                raise AssertionError(f"BF false negative on gold key {key} for {item}")
-            if r.exists(key):
-                raise AssertionError(f"BF false negative on live key {key} for {item}")
-            shadow.delete(key)
+        _check_member(r, shadow, journal, worker_id, key, kclass, item, delayed=False)
         return "bloom.bf_write"
 
     if choice == 4:
@@ -241,15 +264,11 @@ def step_bloom(
 
     # choice == 9: read-only check on BF
     key = f"bf:{kclass}:{idx}"
+    if trace:
+        r = trace.bind(key)
     rec = shadow.get(key)
     if rec and rec.meta.get("items") and r.exists(key):
         for it in rec.meta["items"]:
-            if r.execute_command("BF.EXISTS", key, it) != 1:
-                # Guard against vol/evc key expiring or being evicted between EXISTS and BF.EXISTS
-                if kclass == "gold" and not shadow.allkeys_eviction_active:
-                    raise AssertionError(f"BF read false negative on gold key {key} item={it}")
-                if r.exists(key):
-                    raise AssertionError(f"BF read false negative on live key {key} item={it}")
-                shadow.delete(key)
+            if not _check_member(r, shadow, journal, worker_id, key, kclass, it, delayed=True):
                 break
     return "bloom.read"
