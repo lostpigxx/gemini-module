@@ -68,6 +68,7 @@ class JSONRedirectClusterTest(unittest.TestCase):
                 self.assertNotEqual(old, shard.primary.port)
                 self.assertEqual(cluster.get_node_from_key(KEY).port, old)
                 pool = run_worker(topo, trace, cluster)
+            trace.event("recovered")
             with self.assertRaisesRegex(AssertionError, "incomplete outage trace"):
                 trace.finish("read")
             self.assertIsNone(pool.fatal_error)
@@ -135,7 +136,7 @@ class JSONRedirectFailureTest(unittest.TestCase):
         self.assertEqual(row["retries"], 0)
         return pool.fatal_error[1], row
 
-    @patch("ci.soak_full.workload.json_redirect.direct")
+    @patch("ci.soak_full.workload.redirect.direct")
     def test_writes_pre_reads_ask_and_healthy_phase_are_not_eligible(self, direct):
         for action in (0, 3, 4, 5, 6):
             with self.subTest(action=action):
@@ -145,7 +146,7 @@ class JSONRedirectFailureTest(unittest.TestCase):
         self.assertIs(self.reject(error=ask)[0], ask)
         direct.assert_not_called()
 
-    @patch("ci.soak_full.workload.json_redirect.direct")
+    @patch("ci.soak_full.workload.redirect.direct")
     def test_wrong_address_slot_role_or_window_stops_before_observation(self, direct):
         for text in ("10305 127.0.0.1:23696", "10306 127.0.0.1:23266", "10306 127.0.0.2:23696"):
             with self.subTest(text=text):
@@ -153,11 +154,13 @@ class JSONRedirectFailureTest(unittest.TestCase):
         with patch.dict(self.info, role="master"):
             self.assertIn("demotion", str(self.reject()[0]))
         self.assertIn("command evidence", str(self.reject(client_id=redis.ResponseError("missing client"))[0]))
+        self.trace.event("recovered")
+        self.assertIn("observed outage", str(self.reject()[0]))
         self.trace.events.clear()
         self.assertIn("observed outage", str(self.reject()[0]))
         direct.assert_not_called()
 
-    @patch("ci.soak_full.workload.json_redirect.direct")
+    @patch("ci.soak_full.workload.redirect.direct")
     def test_failed_observation_cannot_become_a_transient_disconnect(self, direct):
         direct.side_effect = redis.TimeoutError("read timeout")
         exc, row = self.reject()
@@ -166,7 +169,7 @@ class JSONRedirectFailureTest(unittest.TestCase):
         self.assertIn("MovedError", row["error"])
         self.assertFalse(row["redirect"]["verified"])
 
-    @patch("ci.soak_full.workload.json_redirect.direct")
+    @patch("ci.soak_full.workload.redirect.direct")
     def test_both_nodes_must_match_identity_route_and_original_document(self, direct):
         slots = [[5461, 10922, [b"127.0.0.1", 23696, b"new"]]]
         raw = json.dumps([DOC]).encode()

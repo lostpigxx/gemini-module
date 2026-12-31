@@ -10,9 +10,17 @@ All notable changes to `gemini-module` are documented in this file.
 
 - Interrupt a successful key transfer before the slot handoff. Verify ownership and key placement on all six nodes, return misplaced keys without overwriting conflicts, and check recovered data against the original model. The fault test leaves production replication and write acknowledgements unchanged.
 
+### Bloom failover regression
+
+- Reproduce one missing BF member after a controlled replication interruption. Pair each insert with a same-slot native counter, verify the takeover history and compare both nodes before and after continuing on the same filter. Keep the original membership check and production writes unchanged.
+
 ### Internal module packages
 
 - Replaced the global tag release workflow with a read-only rehearsal for Bitmap, Bloom or JSON. Native Linux CI validates the single-library archives and records their exact SHA256 digests. All builds remain unstable. No tag can trigger publication.
+
+### Bloom membership checks in the soak harness
+
+- Preserve the existing filter's samples and expiry when `BF.ADD` returns 0 on a singleton. Record add replies and failed membership probes in the operation journal. Trace delayed reads from the initial `EXISTS` only when a member sample is available. Module writes and replication are unchanged.
 
 ### Independent module versions
 
@@ -26,7 +34,7 @@ All notable changes to `gemini-module` are documented in this file.
 
 ### Cluster soak reads
 
-- During shard outage tracing, count a standalone `JSON.GET` redirect as a failed read and discard the stale route only after confirming the promotion, slot owner and full document on both nodes. Keep the rejection and the independent observations in the report. Rejected reads alone cannot satisfy the diagnostic window. The checker never replays writes.
+- During shard outage tracing, count a standalone `JSON.GET` redirect as a failed read and discard the stale route only after confirming the promotion, slot owner and full document on both nodes. Keep the rejection and the independent observations in the report. Coverage requires a complete, successful batch sent after observing the outage and before cluster and replica recovery. Replies may arrive later. The checker never replays writes.
 
 - Both Cluster workers now send direct coordinator reads once and check the selected primary before each command. This prevents redis-py from replaying a Search request on a restarted former primary. The soak records failed reads in its operation journal and reports unexpected connection, timeout and cursor cleanup failures. Module behavior and write routing are unchanged.
 
