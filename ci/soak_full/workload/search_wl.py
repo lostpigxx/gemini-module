@@ -393,10 +393,7 @@ def step_cluster_search_read(
             res2 = other.execute_command("FT.CURSOR", "READ", "idx_h", str(cid), "COUNT", "2")
             cid2 = int(res2[1]) if isinstance(res2, (list, tuple)) and len(res2) >= 2 else 0
             if cid2 > 0:
-                try:
-                    third.execute_command("FT.CURSOR", "DEL", "idx_h", str(cid2))
-                except redis.ResponseError:
-                    pass
+                third.execute_command("FT.CURSOR", "DEL", "idx_h", str(cid2))
     return "cluster.cross_node_cursor"
 
 

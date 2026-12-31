@@ -505,6 +505,14 @@ JSON 必须能独立加载和恢复。保留现有 Search 联动回归，`ON JSO
 - [ ] **JSON 与向量。** 固定 JSON 模块与共享接口的版本组合。对相同输入强制切换同步、异步和分片路径，精确语义逐项比对，近似向量按真实语料与精确检索对照，分别约定召回、尾延迟和内存预算。训练中与训练完成的 PQ 各保留一份快照。
 - [ ] **Cluster。** 单独验证 RPC 版本、部分节点不可用、DDL 提交确认丢失、迁槽、游标和故障切换。评估时 DDL 没有持久化事务日志，结构同步也不能补做 DD 删除。要能通过运维步骤辨别已提交范围并恢复一致。[设计约束](https://github.com/lostpigxx/gemini-module/blob/8e5f938b2a1f8bfd088a0799f02befaeb06efd9f/modules/gemini-search/DESIGN.md#L148) · [恢复范围](https://github.com/lostpigxx/gemini-module/blob/8e5f938b2a1f8bfd088a0799f02befaeb06efd9f/modules/gemini-search/README.md#L203)
 
+#### C2 故障期间的直连查询
+
+[迁槽复核](https://github.com/lostpigxx/gemini-module/pull/227)在首次检查点后报告 `FT.TAGVALS` 错误。消息中的 `23ebc3ef` 是分片 0 的主节点，分片 1 被终止的旧主是 `d4af5ba7`。主线程在下一阶段开始前才检查工作线程错误，原日志缺少查询发往哪个端口、实际发送次数及回复时间，无法给这次失败定因。
+
+另用仅加载 Search 的六节点集群复现了相同错误。暂停旧主接收命令，向该端口发送 `FT.TAGVALS idx_h cat` 后终止进程。在 redis-py 默认重试的退避阶段等旧主重启。旧主已降为副本，`FT._DEBUG CLUSTER` 只显示 1/6 个节点已发现。客户端向原端口重发同一查询，收到 `cluster shard RPC endpoint not ready`。修复后仅发送一次，断连单独计错，三个现任主节点均可查到原标签。
+
+[混合和专用查询线程](../ci/soak_full/workload/runner.py)按需打开不重试的直连套接字，发出每条命令前核对进程和当前主节点列表。该路径也用于 TimeSeries 标签查询。失败时在操作日志记录命令、端口、单调时钟起止、观察到的主节点端口、故障标志和异常。故障期断连不计成功，故障外断连和超时仍须失败。RPC 端点未就绪在故障期间也须失败。跨节点游标删除错误统一由工作线程判定。未改写操作、单机和主从路径或 Search 服务端。
+
 ### CRDT
 
 **已有证据。** 有半格属性、三站点收敛、复制和迁槽测试。基线冷启动样本验证了五类本地读回，未覆盖长分区下代际折叠。基线的 [CRDT 运维约束](https://github.com/lostpigxx/gemini-module/blob/8e5f938b2a1f8bfd088a0799f02befaeb06efd9f/modules/gemini-crdt/README.md#L125)涉及已知站点、ADVANCE 的持久性和删除键代际下界，永久退役仍有后续工作。
@@ -585,6 +593,8 @@ bash ci/run_full_soak.sh smoke --profile cluster-failover --seed 20261229 --keep
 **2026-12-29 · C1 · `codex/c1-outage-evidence`**　从 `72c508c` 开始复核 JSON I4、BF I8 与 CMS 下界，追加 Bitmap 同槽对照。Linux ARM64、Valkey 9.1.5、redis-py 6.1.0、RESP2，种子 `20261229`。九库原始场景本次通过，仅暂停对照第二次恢复出现 JSON 5/6。附加诊断捕获 CMS 216/219 和 HASH 13/14。三库单独加载都观测到换主前后状态差异，详见[复现及构建摘要](soak/outage-evidence.md)。未核验 x86_64、成品、落盘或历史逐笔归因。C2 须分别验证写入确认边界和回归。
 
 **2026-12-29 · C1 · [#216](https://github.com/lostpigxx/gemini-module/pull/216) 复审**　同一 Linux ARM64 构建下，在实际 Valkey 连接上分别注入批末 `INFO` 超时与 `CLIENT ID` 断连。修复后两次 `json:gold:0` 根写各执行一次，服务端和模型版本均从 1 更新到 2，后续批次换连接读回，摘要一致。本次只验证可选诊断路径。单库对照中的换主回退仍由 C2 跟进。
+
+**2026-12-31 · C2 · `codex/c2-search-rpc`**　基于 `8e28b13`，Linux ARM64 离线容器、2 CPU、3 GiB、Valkey 9.1.5、redis-py 6.1.0、RESP2，九库 Release 的 `sha256sum build/gemini_*.so | sha256sum` 为 `70eef0cea20a5c5321d479cb4a1f192f16b7bed035d41d1d63b54a9645fac2af`。[直连查询回归](../ci/soak_full/test_cluster_read.py)覆盖两条工作线程路径的回复丢失、过时路由、RPC 错误、断连、超时和跨节点游标。临时恢复一次客户端重试后，两条路径均在原端口观察到二次执行。九库 `smoke --profile cluster-failover --seed 20261229` 单独指定 `P_cluster_failover` 通过。在临时副本叠加 `4d07e82` 的迁槽修复后，同种子连续指定三次 `P_cluster_migrate_kill` 以及完整五阶段各通过一轮。保留[历史失败及归因限制](#c2-故障期间的直连查询)。未验 Q1 全矩阵、x86_64 和最终包，三库 Cluster 继续阻塞。
 
 **2026-12-30 · C2 · `codex/c2-failover-regression`**　从 `823c405` 验证分片恢复后的 JSON、BF、CMS、Bitmap 和原生 HASH。[Linux ARM64 结果、摘要和未验证项](#c2-分片恢复回归)。固定回归及误确认反例已验证，真实故障仍复现回退，三库 Cluster 继续阻塞。
 
