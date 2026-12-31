@@ -39,11 +39,11 @@ inline void FilterAssignedSlots(std::vector<T>& rows, const std::vector<std::pai
 class ShardIndexRead {
  public:
   template <class Request, class Response>
-  ShardIndexRead(const Request& req, Response& resp) {
+  ShardIndexRead(const Request& req, Response& resp, bool refresh_legacy_slots = false) {
     auto& cluster = gemini_search::ClusterManager::Instance();
     const auto& slots = req.assigned_slots;
     // Topology refresh may take the Valkey lock. Do it before acquiring the index lock.
-    if (!slots.empty() && cluster.HasAnyLocalLegacyMigrationSlots()) {
+    if (!slots.empty() && (refresh_legacy_slots || cluster.HasAnyLocalLegacyMigrationSlots())) {
       cluster.RefreshLocalLegacyImportingSlotsWithLock();
     }
     if (!slots.empty() && !cluster.VerifyLocalOwnsSlotsWithRefresh(slots)) {

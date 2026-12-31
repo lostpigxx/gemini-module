@@ -1118,9 +1118,9 @@ def test_search_cluster_phase68_golden_parity(
             "FT.SEARCH", "p68_hash", "*=>[KNN 1 @v_flat $q]", "PARAMS", 2, "q", qv42,
             "INKEYS", 1, "p68h:0777", "NOCONTENT") == [1, b"p68h:0777"]
 
-        # Cleanup Phase 68 indices
+        # Cleanup Phase 68 indices and their test documents so later slot-migration tests see clean slots
         for idx_name in ("p68_hash", "p68_json", "p68_v768"):
-            assert nodes[0].execute_command("FT.DROPINDEX", idx_name) == "OK"
+            assert nodes[0].execute_command("FT.DROPINDEX", idx_name, "DD") == "OK"
 
         print(
             f"  PASS: gemini-search Phase 68 golden parity ({q_idx} queries, 3,000 Hash+JSON + 128d/768d "
@@ -2127,6 +2127,33 @@ def test_search_cluster_phase70(
         # Window 1: Destination has RESTOREd mig_key while source still holds it (MIGRATE COPY simulates pre-DEL)
         nodes[0].execute_command("MIGRATE", "127.0.0.1", ports[1], "", 0, 5000, "COPY", "REPLACE", "KEYS", mig_key)
         check_migwin_count("after_restore_before_source_del")
+        # Combined P1 regression (ordinary key): dual-visible MIGRATE COPY + 3rd shard FORCE_SLOT_MOVED + ON_TIMEOUT RETURN
+        try:
+            assert nodes[2].execute_command("FT._DEBUG", "CLUSTER", "FORCE_SLOT_MOVED", "1") == "OK"
+            assert nodes[2].execute_command("FT.CONFIG", "SET", "ON_TIMEOUT", "RETURN") == "OK"
+            for _ in range(5):
+                combo_agg = rows_to_dicts(nodes_raw[2].execute_command(
+                    "FT.AGGREGATE", "p106_migwin", "*",
+                    "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt",
+                    "REDUCE", "SUM", "1", "@price", "AS", "s",
+                    "APPLY", "@cnt + 10", "AS", "sum", "TIMEOUT", "50",
+                ))
+                assert combo_agg == [{"cnt": "2", "s": "20", "sum": "12"}], (
+                    f"Dual-visible + FORCE_SLOT_MOVED AGGREGATE overcounted: {combo_agg}"
+                )
+                combo_prof = nodes_raw[2].execute_command(
+                    "FT.PROFILE", "p106_migwin", "AGGREGATE", "QUERY", "*",
+                    "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt",
+                    "REDUCE", "SUM", "1", "@price", "AS", "s",
+                    "APPLY", "@cnt + 10", "AS", "sum", "TIMEOUT", "50",
+                )
+                combo_prof_d = rows_to_dicts([len(combo_prof[0])] + combo_prof[0])
+                assert combo_prof_d == [{"cnt": "2", "s": "20", "sum": "12"}], (
+                    f"Dual-visible + FORCE_SLOT_MOVED PROFILE overcounted: {combo_prof_d}"
+                )
+        finally:
+            nodes[2].execute_command("FT._DEBUG", "CLUSTER", "FORCE_SLOT_MOVED", "0")
+            nodes[2].execute_command("FT.CONFIG", "SET", "ON_TIMEOUT", "FAIL")
         # Window 2: Source has deleted mig_key, destination holds it, SETSLOT NODE not yet applied
         nodes[0].delete(mig_key)
         check_migwin_count("after_source_del_before_setslot_node")
@@ -2143,7 +2170,10 @@ def test_search_cluster_phase70(
             n.execute_command("CLUSTER", "SETSLOT", mig_slot, "NODE", src_nid)
 
         # 7h-2. Empty-string key "" (slot 0) under legacy MIGRATE dual-visibility window must also dedup
-        #       in both mode-1 migrating_raw_rows and mode-0 pre-LIMIT raw_rows paths.
+        #       in both mode-1 migrating_raw_rows and mode-0 pre-LIMIT raw_rows paths, including when a 3rd
+        #       shard simultaneously reports FORCE_SLOT_MOVED under ON_TIMEOUT RETURN.
+        for leftover in nodes[0].execute_command("CLUSTER", "GETKEYSINSLOT", 0, 100):
+            nodes[0].delete(leftover)
         assert nodes[0].execute_command(
             "FT.CREATE", "p106_emptykey", "ON", "HASH", "PREFIX", "1", "",
             "SCHEMA", "tag", "TAG", "SORTABLE", "n", "NUMERIC", "SORTABLE",
@@ -2176,24 +2206,62 @@ def test_search_cluster_phase70(
                 ))
                 assert raw_e == [{"cnt": "3", "s": "6"}], f"emptykey {stage_label} node{qidx} raw-rows got {raw_e}"
 
+        def slot0_owner_id(node: redis.Redis) -> str:
+            for lo, hi, primary, *_ in node.execute_command("CLUSTER", "SLOTS"):
+                if lo <= 0 <= hi:
+                    return primary[2].decode() if isinstance(primary[2], bytes) else str(primary[2])
+            return ""
+
         try:
             check_emptykey_mig("before_migrate")
             nodes[1].execute_command("CLUSTER", "SETSLOT", 0, "IMPORTING", src_nid)
             nodes[0].execute_command("CLUSTER", "SETSLOT", 0, "MIGRATING", dst_nid)
             nodes[0].execute_command("MIGRATE", "127.0.0.1", ports[1], "", 0, 5000, "COPY", "REPLACE", "KEYS", "")
             check_emptykey_mig("after_restore_before_source_del")
+            # Combined P1 regression (empty key "" in slot 0): dual-visible + 3rd shard FORCE_SLOT_MOVED + ON_TIMEOUT RETURN
+            try:
+                assert nodes[2].execute_command("FT._DEBUG", "CLUSTER", "FORCE_SLOT_MOVED", "1") == "OK"
+                assert nodes[2].execute_command("FT.CONFIG", "SET", "ON_TIMEOUT", "RETURN") == "OK"
+                for _ in range(5):
+                    ek_agg = rows_to_dicts(nodes_raw[2].execute_command(
+                        "FT.AGGREGATE", "p106_emptykey", "@tag:{p106ek} @n:[1 1]",
+                        "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt",
+                        "REDUCE", "SUM", "1", "@n", "AS", "s",
+                        "APPLY", "@cnt + 10", "AS", "sum", "TIMEOUT", "50",
+                    ))
+                    assert ek_agg == [{"cnt": "1", "s": "1", "sum": "11"}], (
+                        f"Empty-key dual-visible + FORCE_SLOT_MOVED AGGREGATE overcounted: {ek_agg}"
+                    )
+                    ek_prof = nodes_raw[2].execute_command(
+                        "FT.PROFILE", "p106_emptykey", "AGGREGATE", "QUERY", "@tag:{p106ek} @n:[1 1]",
+                        "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt",
+                        "REDUCE", "SUM", "1", "@n", "AS", "s",
+                        "APPLY", "@cnt + 10", "AS", "sum", "TIMEOUT", "50",
+                    )
+                    ek_prof_d = rows_to_dicts([len(ek_prof[0])] + ek_prof[0])
+                    assert ek_prof_d == [{"cnt": "1", "s": "1", "sum": "11"}], (
+                        f"Empty-key dual-visible + FORCE_SLOT_MOVED PROFILE overcounted: {ek_prof_d}"
+                    )
+            finally:
+                nodes[2].execute_command("FT._DEBUG", "CLUSTER", "FORCE_SLOT_MOVED", "0")
+                nodes[2].execute_command("FT.CONFIG", "SET", "ON_TIMEOUT", "FAIL")
             nodes[0].delete("")
             check_emptykey_mig("after_source_del_before_setslot_node")
             for n in (nodes[1], nodes[0], nodes[2]):
                 n.execute_command("CLUSTER", "SETSLOT", 0, "NODE", dst_nid)
             check_emptykey_mig("after_setslot_node")
         finally:
-            nodes[0].execute_command("CLUSTER", "SETSLOT", 0, "IMPORTING", dst_nid)
-            nodes[1].execute_command("CLUSTER", "SETSLOT", 0, "MIGRATING", src_nid)
-            if nodes[1].exists(""):
-                nodes[1].execute_command("MIGRATE", "127.0.0.1", ports[0], "", 0, 5000, "REPLACE", "KEYS", "")
-            for n in nodes:
-                n.execute_command("CLUSTER", "SETSLOT", 0, "NODE", src_nid)
+            if slot0_owner_id(nodes[1]) == dst_nid:
+                nodes[0].execute_command("CLUSTER", "SETSLOT", 0, "IMPORTING", dst_nid)
+                nodes[1].execute_command("CLUSTER", "SETSLOT", 0, "MIGRATING", src_nid)
+                if nodes[1].exists(""):
+                    nodes[1].execute_command("MIGRATE", "127.0.0.1", ports[0], "", 0, 5000, "REPLACE", "KEYS", "")
+                for n in nodes:
+                    n.execute_command("CLUSTER", "SETSLOT", 0, "NODE", src_nid)
+            else:
+                nodes[0].execute_command("CLUSTER", "SETSLOT", 0, "STABLE")
+                nodes[1].execute_command("CLUSTER", "SETSLOT", 0, "STABLE")
+                nodes[1].delete("")
             nodes[0].delete("")
             nodes[0 if ek_n1 <= 5460 else (1 if ek_n1 <= 10922 else 2)].delete(ek1)
             nodes[0 if ek_n2 <= 5460 else (1 if ek_n2 <= 10922 else 2)].delete(ek2)

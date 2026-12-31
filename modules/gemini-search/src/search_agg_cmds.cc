@@ -811,7 +811,7 @@ void SplitMigratingRowsForMode1(std::vector<AggRow>& rows, std::vector<AggRow>& 
 gemini_search::RpcAggMapResponse ExecuteLocalAggMap(const gemini_search::RpcAggMapRequest& req) {
   gemini_search::RpcAggMapResponse resp;
   resp.mode = req.mode;
-  const ShardIndexRead read(req, resp);
+  const ShardIndexRead read(req, resp, !req.force_raw_slots.empty());
   if (!read) return resp;
   const auto& entry = *read;
 
