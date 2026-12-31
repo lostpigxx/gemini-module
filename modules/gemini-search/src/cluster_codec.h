@@ -3,6 +3,7 @@
 #include "cluster_agg_reduce.h"
 #include "index_spec.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -114,6 +115,17 @@ uint32_t ComputeCrc32(std::string_view data);
 
 // Standard Redis Cluster CRC16-CCITT hash slot (0..16383) with {hashtag} support
 uint16_t ComputeClusterHashSlot(std::string_view key);
+struct MyselfLegacySlotStates {
+  bool has_importing = false;
+  bool has_migrating = false;
+  std::array<uint64_t, 256> importing_bits{};
+  std::array<uint64_t, 256> migrating_bits{};
+};
+// Parses `[slot-<-src]` importing and `[slot->-dst]` migrating entries from the `myself` line of `CLUSTER NODES`.
+void ParseClusterNodesMyselfLegacySlotStates(std::string_view nodes_output, MyselfLegacySlotStates& out);
+// Parses `[slot-<-source_node_id]` importing slot entries from the `myself` line of `CLUSTER NODES`.
+// Clears `out_bits` and returns true iff at least one importing slot is present.
+bool ParseClusterNodesMyselfImportingSlots(std::string_view nodes_output, std::array<uint64_t, 256>& out_bits);
 
 // Phase 70: Cluster cursor ID encoding (24-bit coordinator node tag + 36-bit local sequence)
 uint32_t ComputeCursorNodeTag(std::string_view node_id);
@@ -585,6 +597,9 @@ struct RpcAggMapRequest {
   bool raw_zero_limit = false;
   bool raw_has_sortby = false;
   std::vector<std::pair<std::string, bool>> raw_sortby_keys;
+  bool raw_has_projection = false;
+  std::vector<std::string> raw_projected_fields;
+  std::vector<uint16_t> force_raw_slots;
   std::vector<std::pair<uint16_t, uint16_t>> assigned_slots;
 };
 
@@ -594,6 +609,9 @@ struct RpcAggMapResponse {
   uint8_t mode = 0;  // 0 = kRawRows, 1 = kMapReduceGroupby
   std::vector<RpcAggRawRow> raw_rows;
   std::vector<PartialGroup> partial_groups;
+  // Mode 1 only: rows belonging to legacy migrating/importing slots carried with doc_id for coordinator dedup.
+  std::vector<RpcAggRawRow> migrating_raw_rows;
+  std::vector<uint16_t> raw_slots;
   bool slot_moved = false;
 };
 

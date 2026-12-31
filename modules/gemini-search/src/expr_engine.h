@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 struct ExprValue {
@@ -43,6 +44,7 @@ struct ExprNode {
 using ExprRow = std::unordered_map<std::string, std::string>;
 
 bool ParseExpr(const std::string& input, ExprNode& out, std::string& error);
+void CollectExprFieldRefs(const ExprNode& node, std::unordered_set<std::string>& out);
 
 inline constexpr size_t kMaxExprStringBytes = 1024 * 1024;
 bool TryEvalExpr(const ExprNode& node, const ExprRow& row, int64_t deadline_ms,

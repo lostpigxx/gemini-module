@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -78,6 +79,12 @@ using AggRow = std::unordered_map<std::string, std::string>;
 // Safety caps for single-group distinct/list accumulation during Map-Reduce
 constexpr size_t kMaxPartialDistinctPerGroup = 200000;
 constexpr size_t kMaxPartialListPerGroup = 200000;
+
+struct AggGroupLimits {
+  size_t max_groups = 0;  // 0 = unlimited
+  size_t max_distinct_per_group = kMaxPartialDistinctPerGroup;
+  size_t max_list_per_group = kMaxPartialListPerGroup;
+};
 
 // 14-bit precision HyperLogLog (16,384 registers, ~0.81% standard error, lossless max-merge)
 struct HllSketch {
@@ -157,6 +164,9 @@ struct ClusterAggPlanSplit {
   // Whether kRawRows mode pushed a SORTBY to shards
   bool raw_has_sortby = false;
   std::vector<std::pair<std::string, bool>> raw_sortby_keys;
+  // Optional source-field projection in kRawRows mode when reduce_stages contain a GROUPBY
+  bool raw_has_projection = false;
+  std::vector<std::string> raw_projected_fields;
 };
 
 // Pure C++ helpers (zero valkeymodule.h dependency)
@@ -175,21 +185,35 @@ inline void AppendGroupKeyPart(std::string& key, std::string_view value) {
   key.append(value);
 }
 
+bool ApplyAggGroupby(std::vector<AggRow>& rows, const std::vector<std::string>& gb_fields,
+                     const std::vector<ReduceOp>& reducers, std::string& error_out);
 void ApplyAggGroupby(std::vector<AggRow>& rows, const std::vector<std::string>& gb_fields,
                      const std::vector<ReduceOp>& reducers);
 bool ExecuteAggPipelineStages(std::vector<AggRow>& rows, std::span<const PipelineStage> stages, int64_t deadline_ms,
                               std::string& error_out);
 
+// Computes the minimal source fields referenced by pre_stages and groupby_stage.
+// Returns std::nullopt if any expression fails to parse so callers fall back to full rows
+// and preserve exact parse error reporting.
+std::optional<std::vector<std::string>> CollectRequiredFieldsBeforeGroupby(std::span<const PipelineStage> pre_stages,
+                                                                           const PipelineStage& groupby_stage);
+
 // ClusterAggPlanner: splits an FT.AGGREGATE pipeline into Map (shard) and Reduce (Coordinator)
 ClusterAggPlanSplit SplitAggPipeline(const std::vector<PipelineStage>& stages, bool has_knn);
 
-// Map phase (shard side): builds per-group partial reducer states with max_groups quota
+// Map phase (shard side): builds per-group partial reducer states with quota enforcement
+bool BuildPartialGroups(const std::vector<AggRow>& rows, const std::vector<std::string>& gb_fields,
+                        const std::vector<ReduceOp>& reducers, const AggGroupLimits& limits,
+                        std::vector<PartialGroup>& out_groups, std::string& error_out);
 bool BuildPartialGroups(const std::vector<AggRow>& rows,
                         const std::vector<std::string>& gb_fields,
                         const std::vector<ReduceOp>& reducers, size_t max_groups,
                         std::vector<PartialGroup>& out_groups, std::string& error_out);
 
 // Reduce phase (Coordinator side): merges partial groups across all shards & finalizes into AggRows
+bool MergeAndFinalizeGroups(const std::vector<std::vector<PartialGroup>>& shard_groups,
+                            const std::vector<ReduceOp>& reducers, const AggGroupLimits& limits,
+                            std::vector<AggRow>& out_rows, std::string& error_out);
 bool MergeAndFinalizeGroups(const std::vector<std::vector<PartialGroup>>& shard_groups,
                             const std::vector<ReduceOp>& reducers, size_t max_groups,
                             std::vector<AggRow>& out_rows, std::string& error_out);

@@ -69,21 +69,33 @@ struct NumericAccumulator {
     if (auto it = values.find(id); it != values.end()) Add(it->second);
   }
 
-  std::string Result(ReduceFunc func) const {
+  gemini_search::PartialReducerState ToPartialState(ReduceFunc func) const {
+    gemini_search::PartialReducerState st;
+    st.func = func;
     switch (func) {
       case ReduceFunc::kCount:
-        return std::to_string(count);
+        st.count = count;
+        break;
       case ReduceFunc::kSum:
-        return gemini_search::FormatAggDouble(sum);
+        st.has_val = count > 0;
+        st.sum = sum;
+        break;
       case ReduceFunc::kAvg:
-        return count ? gemini_search::FormatAggDouble(sum / static_cast<double>(count)) : "0";
+        st.count = count;
+        st.sum = sum;
+        break;
       case ReduceFunc::kMin:
-        return gemini_search::FormatAggDouble(minimum);
+        st.has_val = count > 0;
+        st.min_val = minimum;
+        break;
       case ReduceFunc::kMax:
-        return gemini_search::FormatAggDouble(maximum);
+        st.has_val = count > 0;
+        st.max_val = maximum;
+        break;
       default:
-        return {};
+        break;
     }
+    return st;
   }
 };
 
@@ -98,14 +110,28 @@ struct GroupDocument {
     return doc;
   }
 
-  std::string String(const std::string& field, const SortableColumn* column) {
+  bool ReadString(const std::string& field, const SortableColumn* column, std::string& out) {
     if (column) {
       const auto& values = column->StringDictMap();
-      if (auto it = values.find(id); it != values.end()) return column->DictValue(it->second);
-    } else if (const auto* d = Get()) {
-      if (auto it = d->fields.find(field); it != d->fields.end()) return gemini_search::ToStdString(it->second);
+      if (auto it = values.find(id); it != values.end()) {
+        out = column->DictValue(it->second);
+        return true;
+      }
+      return false;
     }
-    return {};
+    if (const auto* d = Get()) {
+      if (auto it = d->fields.find(field); it != d->fields.end()) {
+        out = gemini_search::ToStdString(it->second);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  std::string String(const std::string& field, const SortableColumn* column) {
+    std::string out;
+    ReadString(field, column, out);
+    return out;
   }
 };
 
@@ -113,55 +139,123 @@ struct GroupAccumulator {
   NumericAccumulator numeric;
   std::unordered_set<std::string> distinct;
 
-  void Update(GroupDocument& source, const ReduceOp& red, const SortableColumn* column) {
+  bool Update(GroupDocument& source, const ReduceOp& red, const SortableColumn* column, size_t max_distinct,
+              std::string& error_out) {
     if (red.func == ReduceFunc::kCount) {
       ++numeric.count;
-    } else if (red.func == ReduceFunc::kCountDistinct) {
-      auto value = source.String(red.field, column && column->HasStrings() ? column : nullptr);
-      if (!value.empty()) distinct.insert(std::move(value));
-    } else if (column && !column->NumericMap().empty()) {
+      return true;
+    }
+    if (red.func == ReduceFunc::kCountDistinct) {
+      std::string value;
+      if (!source.ReadString(red.field, column && column->HasStrings() ? column : nullptr, value)) return true;
+      if (distinct.find(value) != distinct.end()) return true;
+      if (max_distinct > 0 && distinct.size() >= max_distinct) {
+        error_out =
+            "ERR aggregate exceeded COUNT_DISTINCT per-group limit (use COUNT_DISTINCTISH for high cardinality)";
+        return false;
+      }
+      distinct.insert(std::move(value));
+      return true;
+    }
+    if (column && !column->NumericMap().empty()) {
       numeric.AddColumn(*column, source.id);
     } else if (const auto* doc = source.Get()) {
       auto it = doc->fields.find(red.field);
-      if (it == doc->fields.end()) return;
+      if (it == doc->fields.end()) return true;
       char* end = nullptr;
       const char* begin = it->second.c_str();
       double value = std::strtod(begin, &end);
       if (end != begin && *end == '\0' && std::isfinite(value)) numeric.Add(value);
     }
+    return true;
   }
 
-  std::string Result(ReduceFunc func) const {
-    return func == ReduceFunc::kCountDistinct ? std::to_string(distinct.size()) : numeric.Result(func);
+  gemini_search::PartialReducerState ToPartialState(ReduceFunc func) {
+    if (func != ReduceFunc::kCountDistinct) return numeric.ToPartialState(func);
+    gemini_search::PartialReducerState st;
+    st.func = func;
+    st.str_vals.reserve(distinct.size());
+    for (const auto& val : distinct) st.str_vals.push_back(val);
+    return st;
   }
 };
 
-template <class Accumulator>
-void EmitReducers(AggRow& row, const std::vector<ReduceOp>& reducers, const Accumulator* values) {
-  for (size_t i = 0; i < reducers.size(); ++i) {
-    const auto& red = reducers[i];
-    row[red.alias.empty() ? red.field : red.alias] = values[i].Result(red.func);
+enum class StreamGroupStatus : uint8_t {
+  kNotApplicable = 0,
+  kOk = 1,
+  kError = 2,
+};
+
+void FinalizePartialGroupsToRows(std::vector<gemini_search::PartialGroup>& partial,
+                                 const std::vector<ReduceOp>& reducers, std::vector<AggRow>& rows) {
+  rows.clear();
+  rows.reserve(partial.size());
+  for (auto& pg : partial) {
+    auto& row = rows.emplace_back();
+    row.reserve(pg.key_fields.size() + reducers.size());
+    for (auto& [k, v] : pg.key_fields) row[k] = std::move(v);
+    for (size_t i = 0; i < reducers.size() && i < pg.reducers.size(); ++i) {
+      const auto& red = reducers[i];
+      row[red.alias] = gemini_search::FinalizeReducerState(pg.reducers[i], red);
+    }
   }
 }
 
-bool TryStreamingGroupBy(const IndexEntry& entry, const std::vector<std::string>& ids, const PipelineStage& stage,
-                         int64_t deadline, std::vector<AggRow>& rows) {
-  std::vector<const SortableColumn*> reducers;
+bool BindStreamingColumns(const IndexEntry& entry, const PipelineStage& stage,
+                          std::vector<const SortableColumn*>& reducers, std::vector<const SortableColumn*>& columns) {
+  if (stage.groupby_fields.empty() && stage.reducers.empty()) return false;
   reducers.reserve(stage.reducers.size());
   for (const auto& red : stage.reducers) {
     if (!CanStreamNumeric(red.func) && red.func != ReduceFunc::kCountDistinct) return false;
-    reducers.push_back(red.field.empty() ? nullptr : entry.sort_indices.Get(red.field));
+    const SortableColumn* col = red.func == ReduceFunc::kCount ? nullptr : entry.sort_indices.Get(red.field);
+    if (col && red.func != ReduceFunc::kCount && red.func != ReduceFunc::kCountDistinct &&
+        !col->HasOnlyScalarNumerics()) {
+      col = nullptr;
+    }
+    reducers.push_back(col);
   }
-  const auto& fields = stage.groupby_fields;
-  std::vector<const SortableColumn*> columns;
-  columns.reserve(fields.size());
-  for (const auto& field : fields) {
+  columns.reserve(stage.groupby_fields.size());
+  for (const auto& field : stage.groupby_fields) {
     const auto* spec = entry.spec.FindField(field);
     // Numeric keys retain the original document spelling.
     columns.push_back(spec && spec->type == FieldType::kNumeric ? nullptr : entry.sort_indices.Get(field));
   }
+  return true;
+}
+
+struct ShardMigrationRawFilter {
+  bool active = false;
+  std::bitset<16384> raw_mask;
+  std::vector<uint16_t> raw_slots;
+};
+
+ShardMigrationRawFilter BuildShardMigrationRawFilter(const gemini_search::RpcAggMapRequest& req) {
+  ShardMigrationRawFilter f;
+  if (req.mode != 1) return f;
+  gemini_search::ClusterManager::Instance().MergeLocalLegacyMigrationSlots(f.raw_mask, f.raw_slots);
+  for (uint16_t s : req.force_raw_slots) {
+    if (s < 16384u && !f.raw_mask.test(s)) {
+      f.raw_mask.set(s);
+      f.raw_slots.push_back(s);
+    }
+  }
+  f.active = !f.raw_slots.empty();
+  return f;
+}
+
+StreamGroupStatus TryStreamingPartialGroupBy(const IndexEntry& entry, const std::vector<std::string>& ids,
+                                             const PipelineStage& stage, const gemini_search::AggGroupLimits& limits,
+                                             int64_t deadline, const ShardMigrationRawFilter* mig_raw,
+                                             std::vector<std::string>* out_mig_ids,
+                                             std::vector<gemini_search::PartialGroup>& out_groups,
+                                             std::string& error_out) {
+  std::vector<const SortableColumn*> reducers;
+  std::vector<const SortableColumn*> columns;
+  if (!BindStreamingColumns(entry, stage, reducers, columns)) return StreamGroupStatus::kNotApplicable;
+  const auto& fields = stage.groupby_fields;
 
   struct Group {
+    std::string key;
     std::vector<std::string> keys;
     std::vector<GroupAccumulator> values;
   };
@@ -169,31 +263,58 @@ bool TryStreamingGroupBy(const IndexEntry& entry, const std::vector<std::string>
   std::vector<Group> groups;
   std::string key;
   std::vector<std::string> keys(fields.size());
+  const bool defer_mig = mig_raw && mig_raw->active && out_mig_ids != nullptr;
   for (size_t pos = 0; pos < ids.size(); ++pos) {
-    if ((pos & 1023) == 0 && deadline > 0 && NowMs() >= deadline) return false;
+    if ((pos & 1023) == 0 && deadline > 0 && NowMs() >= deadline) {
+      error_out = "ERR query timeout";
+      return StreamGroupStatus::kError;
+    }
+    if (defer_mig && mig_raw->raw_mask.test(gemini_search::ComputeClusterHashSlot(ids[pos]))) {
+      out_mig_ids->push_back(ids[pos]);
+      continue;
+    }
     GroupDocument source{entry, ids[pos]};
     key.clear();
     for (size_t i = 0; i < fields.size(); ++i) {
       keys[i] = source.String(fields[i], columns[i]);
       gemini_search::AppendGroupKeyPart(key, keys[i]);
     }
-    auto [it, inserted] = positions.try_emplace(key, groups.size());
-    if (inserted) groups.push_back({keys, std::vector<GroupAccumulator>(reducers.size())});
-    auto& group = groups[it->second];
+    auto it = positions.find(key);
+    size_t gi = 0;
+    if (it == positions.end()) {
+      if (limits.max_groups > 0 && groups.size() >= limits.max_groups) {
+        error_out = "ERR cluster aggregate exceeded CLUSTER_AGG_MAX_GROUPS limit";
+        return StreamGroupStatus::kError;
+      }
+      gi = groups.size();
+      positions.emplace(key, gi);
+      groups.push_back({key, keys, std::vector<GroupAccumulator>(reducers.size())});
+    } else {
+      gi = it->second;
+    }
+    auto& group = groups[gi];
     for (size_t i = 0; i < reducers.size(); ++i) {
-      group.values[i].Update(source, stage.reducers[i], reducers[i]);
+      if (!group.values[i].Update(source, stage.reducers[i], reducers[i], limits.max_distinct_per_group, error_out)) {
+        return StreamGroupStatus::kError;
+      }
     }
   }
 
-  rows.clear();
-  rows.reserve(groups.size());
+  out_groups.clear();
+  out_groups.reserve(groups.size());
   for (auto& group : groups) {
-    auto& row = rows.emplace_back();
-    row.reserve(fields.size() + reducers.size());
-    for (size_t i = 0; i < fields.size(); ++i) row[fields[i]] = std::move(group.keys[i]);
-    EmitReducers(row, stage.reducers, group.values.data());
+    auto& pg = out_groups.emplace_back();
+    pg.group_key = std::move(group.key);
+    pg.key_fields.reserve(fields.size());
+    for (size_t i = 0; i < fields.size(); ++i) {
+      pg.key_fields.emplace_back(fields[i], std::move(group.keys[i]));
+    }
+    pg.reducers.reserve(reducers.size());
+    for (size_t i = 0; i < reducers.size(); ++i) {
+      pg.reducers.push_back(group.values[i].ToPartialState(stage.reducers[i].func));
+    }
   }
-  return true;
+  return StreamGroupStatus::kOk;
 }
 
 // Bind only single-valued ranges with a bounded sortable dictionary.
@@ -221,9 +342,13 @@ struct RangeGroupPlan {
     for (const auto& red : stage.reducers) {
       if (!CanStreamNumeric(red.func)) return false;
       const SortableColumn* column = nullptr;
-      if (red.func != ReduceFunc::kCount && red.field != root.field_name) {
-        column = entry.sort_indices.Get(red.field);
-        if (!column || column->NumericMap().empty()) return false;
+      if (red.func != ReduceFunc::kCount) {
+        if (red.field == root.field_name) {
+          if (!range->HasExactScalarValues()) return false;
+        } else {
+          column = entry.sort_indices.Get(red.field);
+          if (!column || column->NumericMap().empty() || !column->HasOnlyScalarNumerics()) return false;
+        }
       }
       columns.push_back(column);
     }
@@ -231,10 +356,35 @@ struct RangeGroupPlan {
   }
 };
 
-bool TryStreamingNumericRangeDictGroupBy(const IndexEntry& entry, const QueryNode& root, const PipelineStage& stage,
-                                         int64_t deadline, std::vector<AggRow>& rows, bool& timed_out) {
+void EmitRangeDictPartialGroups(const SortableColumn& keys, const PipelineStage& stage,
+                                const std::vector<uint8_t>& seen, const std::vector<NumericAccumulator>& buckets,
+                                size_t seen_groups, std::vector<gemini_search::PartialGroup>& out_groups) {
+  const size_t size = keys.DictSize();
+  const size_t width = stage.reducers.size();
+  out_groups.clear();
+  out_groups.reserve(seen_groups);
+  const auto& field_name = stage.groupby_fields.front();
+  for (size_t slot = 0; slot <= size; ++slot) {
+    if (!seen[slot]) continue;
+    auto& pg = out_groups.emplace_back();
+    std::string key_val = slot < size ? keys.DictValue(static_cast<uint32_t>(slot)) : "";
+    gemini_search::AppendGroupKeyPart(pg.group_key, key_val);
+    pg.key_fields.emplace_back(field_name, std::move(key_val));
+    pg.reducers.reserve(width);
+    const auto* row = buckets.data() + slot * width;
+    for (size_t i = 0; i < width; ++i) {
+      pg.reducers.push_back(row[i].ToPartialState(stage.reducers[i].func));
+    }
+  }
+}
+
+StreamGroupStatus TryStreamingNumericRangeDictPartialGroupBy(
+    const IndexEntry& entry, const QueryNode& root, const PipelineStage& stage,
+    const std::vector<std::pair<uint16_t, uint16_t>>& assigned_slots, size_t max_groups, int64_t deadline,
+    const ShardMigrationRawFilter* mig_raw, std::vector<std::string>* out_mig_ids,
+    std::vector<gemini_search::PartialGroup>& out_groups, std::string& error_out) {
   RangeGroupPlan plan;
-  if (!plan.Bind(entry, root, stage)) return false;
+  if (!plan.Bind(entry, root, stage)) return StreamGroupStatus::kNotApplicable;
   const auto& keys = *plan.keys;
   const size_t size = keys.DictSize();
   const auto empty = keys.FindDictId("");
@@ -243,17 +393,39 @@ bool TryStreamingNumericRangeDictGroupBy(const IndexEntry& entry, const QueryNod
   std::vector<uint8_t> seen(size + 1, 0);
   std::vector<NumericAccumulator> buckets((size + 1) * std::max<size_t>(width, 1));
   const auto& dictionary = keys.StringDictMap();
+  const bool filter_slots = !assigned_slots.empty();
+  const auto slot_mask = filter_slots ? BuildAssignedSlotMask(assigned_slots) : std::bitset<16384>{};
+  const bool defer_mig = mig_raw && mig_raw->active && out_mig_ids != nullptr;
 
   size_t visited = 0;
+  size_t seen_groups = 0;
+  bool failed = false;
   plan.range->ForEachDocInRange(
       root.range_min, root.min_exclusive, root.range_max, root.max_exclusive, [&](const std::string& id, double value) {
         if ((++visited & 1023U) == 0U && deadline > 0 && NowMs() >= deadline) {
-          timed_out = true;
+          error_out = "ERR query timeout";
+          failed = true;
           return false;
+        }
+        if (filter_slots || defer_mig) {
+          uint16_t doc_slot = gemini_search::ComputeClusterHashSlot(id);
+          if (filter_slots && !slot_mask.test(doc_slot)) return true;
+          if (defer_mig && mig_raw->raw_mask.test(doc_slot)) {
+            out_mig_ids->push_back(id);
+            return true;
+          }
         }
         const auto it = dictionary.find(id);
         const size_t slot = it == dictionary.end() ? missing : static_cast<size_t>(it->second);
-        seen[slot] = 1;
+        if (!seen[slot]) {
+          if (max_groups > 0 && seen_groups >= max_groups) {
+            error_out = "ERR cluster aggregate exceeded CLUSTER_AGG_MAX_GROUPS limit";
+            failed = true;
+            return false;
+          }
+          seen[slot] = 1;
+          ++seen_groups;
+        }
         auto* row = buckets.data() + slot * width;
         for (size_t i = 0; i < width; ++i) {
           if (stage.reducers[i].func == ReduceFunc::kCount) {
@@ -266,17 +438,9 @@ bool TryStreamingNumericRangeDictGroupBy(const IndexEntry& entry, const QueryNod
         }
         return true;
       });
-  if (timed_out) return false;
-
-  rows.clear();
-  for (size_t slot = 0; slot <= size; ++slot) {
-    if (!seen[slot]) continue;
-    auto& row = rows.emplace_back();
-    row.reserve(1 + width);
-    row[stage.groupby_fields.front()] = slot < size ? keys.DictValue(static_cast<uint32_t>(slot)) : "";
-    EmitReducers(row, stage.reducers, buckets.data() + slot * width);
-  }
-  return true;
+  if (failed) return StreamGroupStatus::kError;
+  EmitRangeDictPartialGroups(keys, stage, seen, buckets, seen_groups, out_groups);
+  return StreamGroupStatus::kOk;
 }
 
 }  // namespace
@@ -466,16 +630,26 @@ struct AggregateQuery {
   }
 };
 
+AggRow CopyProjectedFields(const Document& doc, const std::vector<std::string>& projection) {
+  AggRow row;
+  row.reserve(projection.size());
+  for (const auto& field : projection) {
+    auto it = doc.fields.find(field);
+    if (it != doc.fields.end()) row.emplace(field, gemini_search::ToStdString(it->second));
+  }
+  return row;
+}
+
 // Preserve hit order. The score is a computed field, even if the document
 // already contains a value with the same name. Raw RPCs also need tie-break keys.
 void AppendKnnRows(const IndexEntry& entry, const ParsedQuery& parsed, const std::vector<KnnResult>& hits, bool raw_rpc,
-                   std::vector<AggRow>& rows) {
+                   const std::vector<std::string>* projection, std::vector<AggRow>& rows) {
   const auto field = parsed.knn_score_alias.empty() ? "__vec_score" : parsed.knn_score_alias;
   rows.reserve(hits.size());
   for (const auto& hit : hits) {
     const auto* doc = entry.doc_store.Get(hit.doc_id);
     if (!doc) continue;
-    auto& row = rows.emplace_back(doc->FieldsCopy());
+    auto& row = rows.emplace_back(projection ? CopyProjectedFields(*doc, *projection) : doc->FieldsCopy());
     row[field] = std::to_string(hit.score);
     if (raw_rpc) {
       row[kInternalKnnDistKey] = std::to_string(static_cast<double>(hit.score));
@@ -484,78 +658,17 @@ void AppendKnnRows(const IndexEntry& entry, const ParsedQuery& parsed, const std
   }
 }
 
-std::vector<std::string> GroupProjection(const PipelineStage& group) {
-  std::vector<std::string> fields;
-  std::unordered_set<std::string> seen;
-  auto add = [&](const std::string& field) {
-    if (!field.empty() && seen.insert(field).second) fields.push_back(field);
-  };
-  for (const auto& field : group.groupby_fields) {
-    if (seen.insert(field).second) fields.push_back(field);
+std::optional<std::vector<std::string>> MapRequestProjection(const gemini_search::RpcAggMapRequest* map) {
+  if (!map) return std::nullopt;
+  if (map->mode == 1) {
+    return gemini_search::CollectRequiredFieldsBeforeGroupby(map->map_stages, map->groupby_stage);
   }
-  for (const auto& reducer : group.reducers) {
-    add(reducer.field);
-    add(reducer.first_value_by);
-  }
-  return fields;
+  if (map->raw_has_projection) return map->raw_projected_fields;
+  return std::nullopt;
 }
 
-void AppendDocumentRows(const IndexEntry& entry, const std::vector<std::string>& ids,
-                        const gemini_search::RpcAggMapRequest* map, std::vector<AggRow>& rows) {
-  // An empty projection (COUNT only) is different from copying all fields.
-  std::optional<std::vector<std::string>> projection;
-  if (map && map->mode == 1 && map->map_stages.empty()) projection = GroupProjection(map->groupby_stage);
-  rows.reserve(ids.size());
-  for (const auto& id : ids) {
-    const auto* doc = entry.doc_store.Get(id);
-    if (!doc) continue;
-    if (projection) {
-      auto& row = rows.emplace_back();
-      row.reserve(projection->size());
-      for (const auto& field : *projection) {
-        auto it = doc->fields.find(field);
-        if (it != doc->fields.end()) row.emplace(field, gemini_search::ToStdString(it->second));
-      }
-    } else {
-      auto& row = rows.emplace_back(doc->FieldsCopy());
-      if (map && map->mode == 0) row[kInternalDocIdKey] = id;
-    }
-  }
-}
-
-bool CollectShardRows(const IndexEntry& entry, const gemini_search::RpcAggMapRequest& req, AggregateQuery& query,
-                      const AggParams& params, std::vector<AggRow>& rows, std::string& error) {
-  if (query.parsed.has_knn) {
-    if (const auto* e = DecodeKnnQuery(entry.spec, query.parsed, params, query.vector)) {
-      error = e;
-      return false;
-    }
-    auto hits = query.Nearest(entry, params, error);
-    if (!error.empty()) return false;
-    FilterAssignedSlots(hits, req.assigned_slots, [](const KnnResult& hit) -> std::string_view { return hit.doc_id; });
-    AppendKnnRows(entry, query.parsed, hits, req.mode == 0, rows);
-  } else {
-    auto ids = query.Match(entry, params, error);
-    if (!error.empty()) return false;
-    FilterAssignedSlots(ids, req.assigned_slots, [](const std::string& id) -> std::string_view { return id; });
-    AppendDocumentRows(entry, ids, &req, rows);
-  }
-  return true;
-}
-
-void EncodeRawAggregateRows(const gemini_search::RpcAggMapRequest& req, std::vector<AggRow>& rows,
-                            gemini_search::RpcAggMapResponse& resp) {
-  // Raw rows mode: optional pushed-down local SORTBY & top-K truncation (or explicit LIMIT ... 0)
-  if (req.raw_zero_limit) {
-    rows.clear();
-  } else if (req.raw_has_sortby && !req.raw_sortby_keys.empty()) {
-    long long max_r = (req.raw_shard_limit > 0) ? static_cast<long long>(req.raw_shard_limit) : -1;
-    gemini_search::ApplyAggSortby(rows, req.raw_sortby_keys, max_r);
-  } else if (req.raw_shard_limit > 0 && rows.size() > static_cast<size_t>(req.raw_shard_limit)) {
-    rows.resize(static_cast<size_t>(req.raw_shard_limit));
-  }
-
-  resp.raw_rows.reserve(rows.size());
+void PackAggRowsToRpcRawRows(std::vector<AggRow>& rows, std::vector<gemini_search::RpcAggRawRow>& out) {
+  out.reserve(out.size() + rows.size());
   for (auto& r : rows) {
     gemini_search::RpcAggRawRow out_r;
     auto dit = r.find(kInternalDocIdKey);
@@ -574,8 +687,121 @@ void EncodeRawAggregateRows(const gemini_search::RpcAggMapRequest& req, std::vec
     }
     out_r.fields.reserve(r.size());
     for (auto& [k, v] : r) out_r.fields.emplace_back(k, std::move(v));
-    resp.raw_rows.push_back(std::move(out_r));
+    out.push_back(std::move(out_r));
   }
+}
+
+void AppendDocumentRows(const IndexEntry& entry, const std::vector<std::string>& ids,
+                        const gemini_search::RpcAggMapRequest* map, const ShardMigrationRawFilter* mig_raw,
+                        std::vector<AggRow>& rows) {
+  // An empty projection (COUNT only) is different from copying all fields.
+  const auto projection = MapRequestProjection(map);
+  const bool tag_mig = mig_raw && mig_raw->active;
+  rows.reserve(ids.size());
+  for (const auto& id : ids) {
+    const auto* doc = entry.doc_store.Get(id);
+    if (!doc) continue;
+    auto& row = rows.emplace_back(projection ? CopyProjectedFields(*doc, *projection) : doc->FieldsCopy());
+    if ((map && map->mode == 0) || (tag_mig && mig_raw->raw_mask.test(gemini_search::ComputeClusterHashSlot(id)))) {
+      row[kInternalDocIdKey] = id;
+    }
+  }
+}
+
+bool CollectShardRows(const IndexEntry& entry, const gemini_search::RpcAggMapRequest& req, AggregateQuery& query,
+                      const AggParams& params, const ShardMigrationRawFilter* mig_raw, std::vector<AggRow>& rows,
+                      std::string& error) {
+  if (query.parsed.has_knn) {
+    if (const auto* e = DecodeKnnQuery(entry.spec, query.parsed, params, query.vector)) {
+      error = e;
+      return false;
+    }
+    auto hits = query.Nearest(entry, params, error);
+    if (!error.empty()) return false;
+    FilterAssignedSlots(hits, req.assigned_slots, [](const KnnResult& hit) -> std::string_view { return hit.doc_id; });
+    const std::vector<std::string>* projection =
+        (req.mode == 0 && req.raw_has_projection) ? &req.raw_projected_fields : nullptr;
+    AppendKnnRows(entry, query.parsed, hits, req.mode == 0, projection, rows);
+  } else {
+    auto ids = query.Match(entry, params, error);
+    if (!error.empty()) return false;
+    FilterAssignedSlots(ids, req.assigned_slots, [](const std::string& id) -> std::string_view { return id; });
+    AppendDocumentRows(entry, ids, &req, mig_raw, rows);
+  }
+  return true;
+}
+
+void FinalizeStreamingMigratingRows(const IndexEntry& entry, const gemini_search::RpcAggMapRequest& req,
+                                    const ShardMigrationRawFilter& mig_raw, const std::vector<std::string>& mig_ids,
+                                    gemini_search::RpcAggMapResponse& resp) {
+  if (!mig_raw.active) return;
+  resp.raw_slots = mig_raw.raw_slots;
+  if (mig_ids.empty()) return;
+  std::vector<AggRow> mig_rows;
+  AppendDocumentRows(entry, mig_ids, &req, &mig_raw, mig_rows);
+  PackAggRowsToRpcRawRows(mig_rows, resp.migrating_raw_rows);
+}
+
+StreamGroupStatus TryExecuteStreamingAggMap(const IndexEntry& entry, const gemini_search::RpcAggMapRequest& req,
+                                            const AggregateQuery& query, const AggParams& params,
+                                            const ShardMigrationRawFilter& mig_raw,
+                                            gemini_search::RpcAggMapResponse& resp) {
+  if (req.mode != 1 || !req.map_stages.empty() || query.parsed.has_knn) return StreamGroupStatus::kNotApplicable;
+  const auto deadline = query.opts.deadline_ms;
+  gemini_search::AggGroupLimits limits;
+  limits.max_groups = static_cast<size_t>(req.max_groups);
+  std::vector<std::string> mig_ids;
+
+  auto status = TryStreamingNumericRangeDictPartialGroupBy(entry, query.parsed.root, req.groupby_stage,
+                                                           req.assigned_slots, limits.max_groups, deadline, &mig_raw,
+                                                           &mig_ids, resp.partial_groups, resp.error_msg);
+  if (status != StreamGroupStatus::kNotApplicable) {
+    resp.ok = (status == StreamGroupStatus::kOk);
+    if (resp.ok) FinalizeStreamingMigratingRows(entry, req, mig_raw, mig_ids, resp);
+    return status;
+  }
+
+  // Only invoke the match pass early when the reducers are eligible for streaming.
+  for (const auto& red : req.groupby_stage.reducers) {
+    if (!CanStreamNumeric(red.func) && red.func != ReduceFunc::kCountDistinct) {
+      return StreamGroupStatus::kNotApplicable;
+    }
+  }
+  auto ids = query.Match(entry, params, resp.error_msg);
+  if (!resp.error_msg.empty()) return StreamGroupStatus::kError;
+  FilterAssignedSlots(ids, req.assigned_slots, [](const std::string& id) -> std::string_view { return id; });
+  status = TryStreamingPartialGroupBy(entry, ids, req.groupby_stage, limits, deadline, &mig_raw, &mig_ids,
+                                      resp.partial_groups, resp.error_msg);
+  resp.ok = (status == StreamGroupStatus::kOk);
+  if (resp.ok) FinalizeStreamingMigratingRows(entry, req, mig_raw, mig_ids, resp);
+  return status;
+}
+
+void EncodeRawAggregateRows(const gemini_search::RpcAggMapRequest& req, std::vector<AggRow>& rows,
+                            gemini_search::RpcAggMapResponse& resp) {
+  // Raw rows mode: optional pushed-down local SORTBY & top-K truncation (or explicit LIMIT ... 0)
+  if (req.raw_zero_limit) {
+    rows.clear();
+  } else if (req.raw_has_sortby && !req.raw_sortby_keys.empty()) {
+    long long max_r = (req.raw_shard_limit > 0) ? static_cast<long long>(req.raw_shard_limit) : -1;
+    gemini_search::ApplyAggSortby(rows, req.raw_sortby_keys, max_r);
+  } else if (req.raw_shard_limit > 0 && rows.size() > static_cast<size_t>(req.raw_shard_limit)) {
+    rows.resize(static_cast<size_t>(req.raw_shard_limit));
+  }
+  PackAggRowsToRpcRawRows(rows, resp.raw_rows);
+}
+
+void SplitMigratingRowsForMode1(std::vector<AggRow>& rows, std::vector<AggRow>& mig_rows) {
+  std::vector<AggRow> stable;
+  stable.reserve(rows.size());
+  for (auto& row : rows) {
+    if (row.find(kInternalDocIdKey) != row.end()) {
+      mig_rows.push_back(std::move(row));
+    } else {
+      stable.push_back(std::move(row));
+    }
+  }
+  rows = std::move(stable);
 }
 
 }  // namespace
@@ -601,18 +827,33 @@ gemini_search::RpcAggMapResponse ExecuteLocalAggMap(const gemini_search::RpcAggM
   if (req.remaining_timeout_ms > 0) query.opts.deadline_ms = SaturatingAddMs(NowMs(), req.remaining_timeout_ms);
   if (!query.Parse(req.query_str, params, resp.error_msg)) return resp;
 
+  const ShardMigrationRawFilter mig_raw = BuildShardMigrationRawFilter(req);
+  if (TryExecuteStreamingAggMap(entry, req, query, params, mig_raw, resp) != StreamGroupStatus::kNotApplicable) {
+    return resp;
+  }
+
   std::vector<AggRow> rows;
-  if (!CollectShardRows(entry, req, query, params, rows, resp.error_msg)) return resp;
+  if (!CollectShardRows(entry, req, query, params, &mig_raw, rows, resp.error_msg)) return resp;
   if (!gemini_search::ExecuteAggPipelineStages(rows, req.map_stages, query.opts.deadline_ms, resp.error_msg)) {
     return resp;
   }
   if (req.mode == 1) {
+    if (mig_raw.active) {
+      std::vector<AggRow> mig_rows;
+      SplitMigratingRowsForMode1(rows, mig_rows);
+      PackAggRowsToRpcRawRows(mig_rows, resp.migrating_raw_rows);
+      resp.raw_slots = mig_raw.raw_slots;
+    }
     resp.ok =
         gemini_search::BuildPartialGroups(rows, req.groupby_stage.groupby_fields, req.groupby_stage.reducers,
                                           static_cast<size_t>(req.max_groups), resp.partial_groups, resp.error_msg);
   } else {
     EncodeRawAggregateRows(req, rows, resp);
     resp.ok = true;
+  }
+  if (resp.ok && query.opts.deadline_ms > 0 && NowMs() >= query.opts.deadline_ms) {
+    resp.ok = false;
+    resp.error_msg = "ERR query timeout";
   }
   return resp;
 }
@@ -930,20 +1171,31 @@ std::string EvaluateAggregate(const IndexEntry& entry, const AggregateRequest& r
   if (query.parsed.has_knn) {
     auto hits = query.Nearest(entry, params, error);
     if (!error.empty()) return error;
-    AppendKnnRows(entry, query.parsed, hits, false, rows);
+    AppendKnnRows(entry, query.parsed, hits, false, nullptr, rows);
   } else {
-    const bool group = !stages.empty() && stages.front().type == PipelineStageType::kGroupby;
-    bool timed_out = false;
-    bool streamed = group && TryStreamingNumericRangeDictGroupBy(entry, query.parsed.root, stages.front(), deadline,
-                                                                 rows, timed_out);
-    if (timed_out) return "ERR query timeout";
-    if (!streamed) {
+    const bool group = !stages.empty() && stages.front().type == PipelineStageType::kGroupby &&
+                       (!stages.front().groupby_fields.empty() || !stages.front().reducers.empty());
+    std::vector<gemini_search::PartialGroup> partial;
+    StreamGroupStatus streamed = StreamGroupStatus::kNotApplicable;
+    if (group) {
+      streamed = TryStreamingNumericRangeDictPartialGroupBy(entry, query.parsed.root, stages.front(), {}, 0, deadline,
+                                                            nullptr, nullptr, partial, error);
+      if (streamed == StreamGroupStatus::kError) return error;
+    }
+    if (streamed == StreamGroupStatus::kNotApplicable) {
       auto ids = query.Match(entry, params, error);
       if (!error.empty()) return error;
-      streamed = group && TryStreamingGroupBy(entry, ids, stages.front(), deadline, rows);
-      if (!streamed) AppendDocumentRows(entry, ids, nullptr, rows);
+      if (group) {
+        streamed = TryStreamingPartialGroupBy(entry, ids, stages.front(), gemini_search::AggGroupLimits{}, deadline,
+                                              nullptr, nullptr, partial, error);
+        if (streamed == StreamGroupStatus::kError) return error;
+      }
+      if (streamed == StreamGroupStatus::kNotApplicable) AppendDocumentRows(entry, ids, nullptr, nullptr, rows);
     }
-    if (streamed) stages = stages.subspan(1);
+    if (streamed == StreamGroupStatus::kOk) {
+      FinalizePartialGroupsToRows(partial, stages.front().reducers, rows);
+      stages = stages.subspan(1);
+    }
   }
   if (!gemini_search::ExecuteAggPipelineStages(rows, stages, deadline, error)) return error;
   if (deadline > 0 && NowMs() >= deadline) return "ERR query timeout";
@@ -1167,6 +1419,8 @@ void PrepareClusterAggregate(gemini_search::ClusterAggPlanBase& plan, const std:
   map.raw_zero_limit = split.raw_zero_limit;
   map.raw_has_sortby = split.raw_has_sortby;
   map.raw_sortby_keys = std::move(split.raw_sortby_keys);
+  map.raw_has_projection = split.raw_has_projection;
+  map.raw_projected_fields = std::move(split.raw_projected_fields);
 }
 
 int FtAggregateCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {

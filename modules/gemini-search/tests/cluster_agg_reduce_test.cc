@@ -532,3 +532,250 @@ TEST(ClusterAggReduceTest, GroupKeyNoCollisionAndCountDistinctDedup) {
   EXPECT_TRUE(std::isfinite(est));
   EXPECT_GE(est, 0.0);
 }
+
+TEST(ClusterAggReduceTest, ProjectionPushdownBeforeGroupbyAndRawGroupby) {
+  // Pre-APPLY + Pre-FILTER + GROUPBY should require only source fields (excluding produced aliases)
+  std::vector<PipelineStage> pre;
+  {
+    PipelineStage s;
+    s.type = PipelineStageType::kApply;
+    s.apply_expr = "@price * @qty";
+    s.apply_alias = "rev";
+    pre.push_back(s);
+  }
+  {
+    PipelineStage s;
+    s.type = PipelineStageType::kFilter;
+    s.filter_expr = "@rev > 10 && exists(@tag)";
+    pre.push_back(s);
+  }
+  PipelineStage gb;
+  gb.type = PipelineStageType::kGroupby;
+  gb.groupby_fields = {"cat"};
+  {
+    ReduceOp r;
+    r.func = ReduceFunc::kSum;
+    r.field = "rev";
+    r.alias = "total_rev";
+    gb.reducers.push_back(r);
+  }
+  {
+    ReduceOp r;
+    r.func = ReduceFunc::kFirstValue;
+    r.field = "sku";
+    r.first_value_by = "rank";
+    r.first_value_desc = true;
+    r.alias = "top_sku";
+    gb.reducers.push_back(r);
+  }
+
+  auto projected = CollectRequiredFieldsBeforeGroupby(pre, gb);
+  ASSERT_TRUE(projected.has_value());
+  EXPECT_EQ(*projected, (std::vector<std::string>{"cat", "price", "qty", "rank", "sku", "tag"}));
+
+  // Malformed pre-stage expression returns std::nullopt so caller falls back and preserves parse errors
+  std::vector<PipelineStage> bad_pre = pre;
+  bad_pre[0].apply_expr = "@price +";
+  EXPECT_FALSE(CollectRequiredFieldsBeforeGroupby(bad_pre, gb).has_value());
+
+  // KNN + GROUPBY (kRawRows) populates raw_has_projection with only source fields needed before GROUPBY
+  std::vector<PipelineStage> knn_pipe = {gb};
+  auto knn_split = SplitAggPipeline(knn_pipe, /*has_knn=*/true);
+  EXPECT_EQ(knn_split.mode, ClusterAggPlanSplit::Mode::kRawRows);
+  EXPECT_TRUE(knn_split.raw_has_projection);
+  EXPECT_EQ(knn_split.raw_projected_fields, (std::vector<std::string>{"cat", "rank", "rev", "sku"}));
+
+  // SORTBY ... MAX N + GROUPBY (kRawRows) also projects only fields needed before GROUPBY
+  PipelineStage sort_max;
+  sort_max.type = PipelineStageType::kSortby;
+  sort_max.sortby_keys = {{"price", true}};
+  sort_max.sortby_max = 10;
+  auto smax_split = SplitAggPipeline({sort_max, gb}, /*has_knn=*/false);
+  EXPECT_EQ(smax_split.mode, ClusterAggPlanSplit::Mode::kRawRows);
+  EXPECT_TRUE(smax_split.raw_has_projection);
+  EXPECT_EQ(smax_split.raw_projected_fields, (std::vector<std::string>{"cat", "price", "rank", "rev", "sku"}));
+
+  // Pure kRawRows without GROUPBY keeps raw_has_projection == false (full document fields)
+  auto pure_raw = SplitAggPipeline({sort_max}, /*has_knn=*/false);
+  EXPECT_EQ(pure_raw.mode, ClusterAggPlanSplit::Mode::kRawRows);
+  EXPECT_FALSE(pure_raw.raw_has_projection);
+
+  // APPLY shadowing source field + chained APPLY + SORTBY MAX + GROUPBY
+  PipelineStage shadow_apply;
+  shadow_apply.type = PipelineStageType::kApply;
+  shadow_apply.apply_expr = "@price * 2";
+  shadow_apply.apply_alias = "price";
+  PipelineStage chain_apply;
+  chain_apply.type = PipelineStageType::kApply;
+  chain_apply.apply_expr = "@price + 1";
+  chain_apply.apply_alias = "p_adj";
+  PipelineStage gb_shadow;
+  gb_shadow.type = PipelineStageType::kGroupby;
+  gb_shadow.groupby_fields = {"cat"};
+  {
+    ReduceOp r;
+    r.func = ReduceFunc::kSum;
+    r.field = "p_adj";
+    r.alias = "s";
+    gb_shadow.reducers.push_back(r);
+  }
+  auto shadow_split = SplitAggPipeline({shadow_apply, chain_apply, sort_max, gb_shadow}, /*has_knn=*/false);
+  EXPECT_EQ(shadow_split.mode, ClusterAggPlanSplit::Mode::kRawRows);
+  EXPECT_TRUE(shadow_split.raw_has_projection);
+  EXPECT_EQ(shadow_split.raw_projected_fields, (std::vector<std::string>{"cat", "price"}));
+
+  // Oversized projected field name (> 4096 wire limit) safely falls back to unprojected rows
+  PipelineStage huge_gb;
+  huge_gb.type = PipelineStageType::kGroupby;
+  huge_gb.groupby_fields = {std::string(5000, 'x')};
+  auto huge_split = SplitAggPipeline({huge_gb}, /*has_knn=*/true);
+  EXPECT_EQ(huge_split.mode, ClusterAggPlanSplit::Mode::kRawRows);
+  EXPECT_FALSE(huge_split.raw_has_projection);
+
+  // Empty-named Hash field ("") referenced in GROUPBY / REDUCE / SORTBY must be preserved in projections
+  PipelineStage filter_n;
+  filter_n.type = PipelineStageType::kFilter;
+  filter_n.filter_expr = "@n >= 0";
+  PipelineStage gb_empty_key;
+  gb_empty_key.type = PipelineStageType::kGroupby;
+  gb_empty_key.groupby_fields = {""};
+  {
+    ReduceOp cnt;
+    cnt.func = ReduceFunc::kCount;
+    cnt.alias = "c";
+    gb_empty_key.reducers.push_back(cnt);
+  }
+  auto empty_key_proj = CollectRequiredFieldsBeforeGroupby(std::span<const PipelineStage>(&filter_n, 1), gb_empty_key);
+  ASSERT_TRUE(empty_key_proj.has_value());
+  EXPECT_EQ(*empty_key_proj, (std::vector<std::string>{"", "n"}));
+
+  PipelineStage gb_empty_sum;
+  gb_empty_sum.type = PipelineStageType::kGroupby;
+  {
+    ReduceOp sum_empty;
+    sum_empty.func = ReduceFunc::kSum;
+    sum_empty.field = "";
+    sum_empty.alias = "s";
+    gb_empty_sum.reducers.push_back(sum_empty);
+  }
+  PipelineStage lim_pre;
+  lim_pre.type = PipelineStageType::kLimit;
+  lim_pre.limit_offset = 0;
+  lim_pre.limit_count = 3;
+  auto empty_raw_split = SplitAggPipeline({lim_pre, gb_empty_sum}, /*has_knn=*/false);
+  EXPECT_EQ(empty_raw_split.mode, ClusterAggPlanSplit::Mode::kRawRows);
+  EXPECT_TRUE(empty_raw_split.raw_has_projection);
+  EXPECT_EQ(empty_raw_split.raw_projected_fields, (std::vector<std::string>{""}));
+}
+
+TEST(ClusterAggReduceTest, MergeHasValFalseWithNegativeNumbers) {
+  std::vector<ReduceOp> reducers;
+  {
+    ReduceOp r;
+    r.func = ReduceFunc::kSum;
+    r.field = "v";
+    r.alias = "s";
+    reducers.push_back(r);
+  }
+  {
+    ReduceOp r;
+    r.func = ReduceFunc::kMin;
+    r.field = "v";
+    r.alias = "mn";
+    reducers.push_back(r);
+  }
+  {
+    ReduceOp r;
+    r.func = ReduceFunc::kMax;
+    r.field = "v";
+    r.alias = "mx";
+    reducers.push_back(r);
+  }
+
+  // Shard A has matching docs in group "g" that all omit "v" (has_val == false);
+  // Shard B has only negative values for "v". Merging must preserve -10 / -20, not 0.
+  std::vector<PartialGroup> shard_a, shard_b;
+  std::string err;
+  ASSERT_TRUE(BuildPartialGroups({{{"g", "k1"}}}, {"g"}, reducers, 100, shard_a, err)) << err;
+  ASSERT_TRUE(BuildPartialGroups({{{"g", "k1"}, {"v", "-10"}}, {{"g", "k1"}, {"v", "-20"}}}, {"g"}, reducers, 100,
+                                 shard_b, err))
+      << err;
+  std::vector<AggRow> merged;
+  ASSERT_TRUE(MergeAndFinalizeGroups({shard_a, shard_b}, reducers, 100, merged, err)) << err;
+  ASSERT_EQ(merged.size(), 1u);
+  EXPECT_EQ(merged[0]["s"], "-30");
+  EXPECT_EQ(merged[0]["mn"], "-20");
+  EXPECT_EQ(merged[0]["mx"], "-10");
+}
+
+TEST(ClusterAggReduceTest, ExplicitErrorOnDistinctAndListCapOverflow) {
+  AggGroupLimits small_limits;
+  small_limits.max_groups = 100;
+  small_limits.max_distinct_per_group = 3;
+  small_limits.max_list_per_group = 4;
+
+  // 1. COUNT_DISTINCT Map cap: 3 unique values (+ duplicates) succeed; 4th unique fails explicitly
+  ReduceOp cd_op;
+  cd_op.func = ReduceFunc::kCountDistinct;
+  cd_op.field = "u";
+  cd_op.alias = "cd";
+
+  std::vector<AggRow> ok_cd_rows = {
+      {{"g", "a"}, {"u", "u1"}},
+      {{"g", "a"}, {"u", "u2"}},
+      {{"g", "a"}, {"u", "u1"}},
+      {{"g", "a"}, {"u", "u3"}},
+  };
+  std::vector<PartialGroup> pgs;
+  std::string err;
+  ASSERT_TRUE(BuildPartialGroups(ok_cd_rows, {"g"}, {cd_op}, small_limits, pgs, err)) << err;
+  ASSERT_EQ(pgs.size(), 1u);
+  EXPECT_EQ(pgs[0].reducers[0].str_vals.size(), 3u);
+
+  auto overflow_cd_rows = ok_cd_rows;
+  overflow_cd_rows.push_back({{"g", "a"}, {"u", "u4"}});
+  EXPECT_FALSE(BuildPartialGroups(overflow_cd_rows, {"g"}, {cd_op}, small_limits, pgs, err));
+  EXPECT_NE(err.find("COUNT_DISTINCT"), std::string::npos);
+
+  // 2. COUNT_DISTINCT Merge cap (max_distinct_per_group * 2 = 6):
+  //    two shards with 3+3 disjoint (total 6) + duplicates succeed; adding a 7th unique fails explicitly
+  std::vector<PartialGroup> shard_a, shard_b, shard_c;
+  ASSERT_TRUE(BuildPartialGroups(ok_cd_rows, {"g"}, {cd_op}, small_limits, shard_a, err));
+  std::vector<AggRow> b_rows = {
+      {{"g", "a"}, {"u", "u4"}},
+      {{"g", "a"}, {"u", "u5"}},
+      {{"g", "a"}, {"u", "u6"}},
+  };
+  ASSERT_TRUE(BuildPartialGroups(b_rows, {"g"}, {cd_op}, small_limits, shard_b, err));
+  std::vector<AggRow> merged;
+  ASSERT_TRUE(MergeAndFinalizeGroups({shard_a, shard_b}, {cd_op}, small_limits, merged, err)) << err;
+  ASSERT_EQ(merged.size(), 1u);
+  EXPECT_EQ(merged[0]["cd"], "6");
+
+  std::vector<AggRow> c_rows = {{{"g", "a"}, {"u", "u7"}}};
+  ASSERT_TRUE(BuildPartialGroups(c_rows, {"g"}, {cd_op}, small_limits, shard_c, err));
+  EXPECT_FALSE(MergeAndFinalizeGroups({shard_a, shard_b, shard_c}, {cd_op}, small_limits, merged, err));
+  EXPECT_NE(err.find("COUNT_DISTINCT"), std::string::npos);
+
+  // 3. TOLIST Map & Merge caps (max_list_per_group = 4)
+  ReduceOp tl_op;
+  tl_op.func = ReduceFunc::kTolist;
+  tl_op.field = "u";
+  tl_op.alias = "lst";
+
+  ASSERT_TRUE(BuildPartialGroups(ok_cd_rows, {"g"}, {tl_op}, small_limits, pgs, err)) << err;
+  EXPECT_EQ(pgs[0].reducers[0].str_vals.size(), 4u);
+  EXPECT_FALSE(BuildPartialGroups(overflow_cd_rows, {"g"}, {tl_op}, small_limits, pgs, err));
+  EXPECT_NE(err.find("TOLIST"), std::string::npos);
+
+  // Merge two shards of 2 + 2 items == 4 (exact boundary) succeeds, while 3 + 2 > 4 fails explicitly
+  std::vector<PartialGroup> tl_a, tl_b;
+  ASSERT_TRUE(BuildPartialGroups(b_rows, {"g"}, {tl_op}, small_limits, tl_a, err));
+  std::vector<AggRow> two_rows = {{{"g", "a"}, {"u", "x1"}}, {{"g", "a"}, {"u", "x2"}}};
+  ASSERT_TRUE(BuildPartialGroups(two_rows, {"g"}, {tl_op}, small_limits, tl_b, err));
+  ASSERT_TRUE(MergeAndFinalizeGroups({tl_b, tl_b}, {tl_op}, small_limits, merged, err)) << err;
+  ASSERT_EQ(merged.size(), 1u);
+  EXPECT_EQ(SortedList(merged[0]["lst"]).size(), 4u);
+  EXPECT_FALSE(MergeAndFinalizeGroups({tl_a, tl_b}, {tl_op}, small_limits, merged, err));
+  EXPECT_NE(err.find("TOLIST"), std::string::npos);
+}

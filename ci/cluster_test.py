@@ -21,6 +21,7 @@ import math
 import os
 import random
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -1749,9 +1750,463 @@ def test_search_cluster_phase70(
                 n.execute_command("FT.CONFIG", "SET", "CLUSTER_AGG_MAX_GROUPS", "100000")
 
         assert nodes[0].execute_command("FT.DROPINDEX", "p70_agg") == "OK"
+
+        # ── 7. Phase 106: Streaming shard Map, projection pushdown & cluster FT.PROFILE AGGREGATE ──
+        stream_create = [
+            "FT.CREATE", "p106_agg", "ON", "HASH", "PREFIX", "1", "p106:",
+            "SCHEMA",
+            "cat", "TAG", "SORTABLE",
+            "tag", "TAG", "SORTABLE",
+            "price", "NUMERIC", "SORTABLE",
+            "qty", "NUMERIC", "SORTABLE",
+            "blob", "TEXT",
+            "emb", "VECTOR", "FLAT", "6", "TYPE", "FLOAT32", "DIM", "4", "DISTANCE_METRIC", "L2",
+        ]
+        assert sa.execute_command(*stream_create) == "OK"
+        assert nodes[0].execute_command(*stream_create) == "OK"
+        stream_vecs = {}
+        for i in range(180):
+            k = f"p106:{i:04d}"
+            vb = struct.pack("<4f", float(i % 7), float((i * 3) % 11), float((i * 5) % 13), 1.0)
+            stream_vecs[i] = vb
+            mapping = {
+                b"cat": cats[i % len(cats)].encode(),
+                b"price": str(10 + (i * 7) % 300).encode(),
+                b"qty": str(1 + (i % 5)).encode(),
+                b"blob": (f"large_unused_payload_{i}_" * 32).encode(),
+                b"emb": vb,
+            }
+            if i % 5 == 0:
+                mapping[b"tag"] = b""  # explicit empty string value
+            elif i % 5 != 1:
+                mapping[b"tag"] = f"t_{i % 12}".encode()
+            # i % 5 == 1 intentionally omits 'tag' to verify missing vs empty parity
+            sa_raw.hset(k, mapping=mapping)
+            rc_raw.hset(k, mapping=mapping)
+
+        # Edge-case docs: missing group key, negative qty, and non-scalar/multi-valued NUMERIC SORTABLE fields
+        edge_docs = [
+            ("p106:edge_missing_cat", {b"price": b"120", b"qty": b"-7", b"tag": b"t_edge", b"emb": stream_vecs[0]}),
+            ("p106:edge_missing_qty", {b"cat": b"cloud", b"price": b"130", b"emb": stream_vecs[1]}),
+            ("p106:edge_multi_num", {b"cat": b"books", b"price": b"140", b"qty": b"10,20", b"emb": stream_vecs[2]}),
+            ("p106:edge_partial_num", {b"cat": b"home", b"price": b"150", b"qty": b"abc,15", b"emb": stream_vecs[3]}),
+        ]
+        for ek, emap in edge_docs:
+            sa_raw.hset(ek, mapping=emap)
+            rc_raw.hset(ek, mapping=emap)
+
+        # 7a. Numeric range + sortable dict streaming partial GROUPBY on shards (including non-scalar fallback)
+        range_stream_cmd = [
+            "FT.AGGREGATE", "p106_agg", "@price:[50 200]",
+            "GROUPBY", "1", "@cat",
+            "REDUCE", "COUNT", "0", "AS", "cnt",
+            "REDUCE", "SUM", "1", "@price", "AS", "sum_p",
+            "REDUCE", "AVG", "1", "@qty", "AS", "avg_q",
+            "REDUCE", "MIN", "1", "@qty", "AS", "min_q",
+            "REDUCE", "MAX", "1", "@qty", "AS", "max_q",
+            "SORTBY", "2", "@cat", "ASC",
+        ]
+        exp_rs = rows_to_dicts(sa_raw.execute_command(*range_stream_cmd))
+        got_rs = rows_to_dicts(nodes_raw[1].execute_command(*range_stream_cmd))
+        assert len(got_rs) == len(exp_rs) and len(got_rs) > 0
+        for g, e in zip(got_rs, exp_rs):
+            assert g["cat"] == e["cat"] and g["cnt"] == e["cnt"]
+            for fld in ("sum_p", "avg_q", "min_q", "max_q"):
+                assert abs(float(g[fld]) - float(e[fld])) <= 1e-5
+
+        # Compare streaming vs non-streaming (adding STDDEV forces BuildPartialGroups) on multi-valued numeric field
+        nonstream_check_cmd = range_stream_cmd[:-4] + [
+            "REDUCE", "STDDEV", "1", "@qty", "AS", "std_q",
+            "SORTBY", "2", "@cat", "ASC",
+        ]
+        got_ns = rows_to_dicts(nodes_raw[1].execute_command(*nonstream_check_cmd))
+        assert len(got_ns) == len(got_rs)
+        for gs, gn in zip(got_rs, got_ns):
+            assert gs["cat"] == gn["cat"] and gs["cnt"] == gn["cnt"]
+            for fld in ("sum_p", "avg_q", "min_q", "max_q"):
+                assert abs(float(gs[fld]) - float(gn[fld])) <= 1e-5
+
+        # 7b. General streaming partial GROUPBY with COUNT_DISTINCT (empty string vs missing field)
+        gen_stream_cmd = [
+            "FT.AGGREGATE", "p106_agg", "*",
+            "GROUPBY", "1", "@cat",
+            "REDUCE", "COUNT", "0", "AS", "cnt",
+            "REDUCE", "COUNT_DISTINCT", "1", "@tag", "AS", "cd_tag",
+            "REDUCE", "SUM", "1", "@qty", "AS", "sum_q",
+            "SORTBY", "2", "@cat", "ASC",
+        ]
+        exp_gs = rows_to_dicts(sa_raw.execute_command(*gen_stream_cmd))
+        got_gs = rows_to_dicts(nodes_raw[2].execute_command(*gen_stream_cmd))
+        assert len(got_gs) == len(exp_gs) == len(cats) + 1
+        for g, e in zip(got_gs, exp_gs):
+            assert g["cat"] == e["cat"] and g["cnt"] == e["cnt"]
+            assert g["cd_tag"] == e["cd_tag"] and g["sum_q"] == e["sum_q"]
+
+        # 7b-2. Empty GROUPBY 0, global GROUPBY 0 with reducers, and empty reducer alias parity
+        empty_gb_sa = sa_raw.execute_command("FT.AGGREGATE", "p106_agg", "@cat:{cloud}", "GROUPBY", "0")
+        empty_gb_cl = nodes_raw[0].execute_command("FT.AGGREGATE", "p106_agg", "@cat:{cloud}", "GROUPBY", "0")
+        assert empty_gb_sa[0] == empty_gb_cl[0] and empty_gb_sa[0] > 1
+
+        global_gb_cmd = [
+            "FT.AGGREGATE", "p106_agg", "*",
+            "GROUPBY", "0",
+            "REDUCE", "COUNT", "0", "AS", "cnt",
+            "REDUCE", "SUM", "1", "@qty", "AS", "",
+        ]
+        exp_gg = rows_to_dicts(sa_raw.execute_command(*global_gb_cmd))
+        got_gg = rows_to_dicts(nodes_raw[0].execute_command(*global_gb_cmd))
+        assert exp_gg == got_gg and "" in got_gg[0]
+
+        # 7c. Streaming GROUPBY still enforces CLUSTER_AGG_MAX_GROUPS
+        try:
+            for n in nodes:
+                assert n.execute_command("FT.CONFIG", "SET", "CLUSTER_AGG_MAX_GROUPS", "2") == "OK"
+            for q in ("@price:[50 200]", "*"):
+                try:
+                    nodes[0].execute_command(
+                        "FT.AGGREGATE", "p106_agg", q,
+                        "GROUPBY", "1", "@cat", "REDUCE", "COUNT", "0", "AS", "cnt"
+                    )
+                    raise AssertionError(f"Expected CLUSTER_AGG_MAX_GROUPS on streaming query {q}")
+                except ResponseError as e:
+                    assert "CLUSTER_AGG_MAX_GROUPS" in str(e), f"Unexpected error: {e}"
+        finally:
+            for n in nodes:
+                n.execute_command("FT.CONFIG", "SET", "CLUSTER_AGG_MAX_GROUPS", "100000")
+
+        # 7d. Projection pushdown on pre-APPLY/FILTER + GROUPBY, SORTBY MAX + GROUPBY, and KNN + GROUPBY
+        proj_cmds = [
+            [
+                "FT.AGGREGATE", "p106_agg", "*",
+                "APPLY", "@price * @qty", "AS", "rev",
+                "FILTER", "@rev >= 100 && exists(@tag)",
+                "GROUPBY", "1", "@cat",
+                "REDUCE", "SUM", "1", "@rev", "AS", "srev",
+                "SORTBY", "2", "@cat", "ASC",
+            ],
+            [
+                "FT.AGGREGATE", "p106_agg", "*",
+                "APPLY", "@price * 2", "AS", "price",
+                "SORTBY", "2", "@price", "DESC", "MAX", "30",
+                "GROUPBY", "1", "@cat",
+                "REDUCE", "COUNT", "0", "AS", "cnt",
+                "REDUCE", "MAX", "1", "@price", "AS", "max_p",
+                "SORTBY", "2", "@cat", "ASC",
+            ],
+            [
+                "FT.AGGREGATE", "p106_agg", "*=>[KNN 20 @emb $qv AS dist]",
+                "PARAMS", "2", "qv", stream_vecs[5],
+                "FILTER", "exists(@tag)",
+                "GROUPBY", "1", "@cat",
+                "REDUCE", "COUNT", "0", "AS", "cnt",
+                "REDUCE", "AVG", "1", "@dist", "AS", "avg_d",
+                "SORTBY", "4", "@cnt", "DESC", "@cat", "ASC",
+                "DIALECT", "2",
+            ],
+        ]
+        for pcmd in proj_cmds:
+            exp_p = rows_to_dicts(sa_raw.execute_command(*pcmd))
+            got_p = rows_to_dicts(nodes_raw[0].execute_command(*pcmd))
+            assert len(got_p) == len(exp_p) and len(got_p) > 0
+            for g, e in zip(got_p, exp_p):
+                assert g["cat"] == e["cat"]
+                for k_field, e_val in e.items():
+                    if k_field == "cat":
+                        continue
+                    assert abs(float(g[k_field]) - float(e_val)) <= 1e-4
+
+        # 7e. Cluster FT.PROFILE AGGREGATE parity and 3-shard breakdown
+        prof_reply = nodes_raw[1].execute_command(
+            "FT.PROFILE", "p106_agg", "AGGREGATE", "QUERY", "@price:[50 200]",
+            "GROUPBY", "1", "@cat",
+            "REDUCE", "COUNT", "0", "AS", "cnt",
+            "REDUCE", "SUM", "1", "@price", "AS", "sum_p",
+            "SORTBY", "2", "@cat", "ASC",
+        )
+        assert isinstance(prof_reply, list) and len(prof_reply) == 2
+        prof_rows = rows_to_dicts([len(prof_reply[0])] + prof_reply[0])
+        assert len(prof_rows) == len(exp_rs)
+        for g, e in zip(prof_rows, exp_rs):
+            assert g["cat"] == e["cat"] and g["cnt"] == e["cnt"]
+            assert abs(float(g["sum_p"]) - float(e["sum_p"])) <= 1e-5
+        prof_meta = {}
+        for idx_m in range(0, len(prof_reply[1]), 2):
+            mk = prof_reply[1][idx_m].decode() if isinstance(prof_reply[1][idx_m], bytes) else str(prof_reply[1][idx_m])
+            prof_meta[mk] = prof_reply[1][idx_m + 1]
+        assert len(prof_meta["shards"]) == 3
+
+        # 7f. Empty-named Hash field ("") projection pushdown parity (GROUPBY 1 @, SUM 1 @, raw LIMIT + GROUPBY)
+        blank_create = [
+            "FT.CREATE", "p106_blank", "ON", "HASH", "PREFIX", "1", "p106b:",
+            "SCHEMA", "", "TAG", "SORTABLE", "n", "NUMERIC",
+        ]
+        assert sa_raw.execute_command(*blank_create) == b"OK"
+        assert nodes_raw[0].execute_command(*blank_create) == b"OK"
+        for idx_b, val_b in enumerate((b"11", b"12", b"13")):
+            bk = f"p106b:{{b{idx_b}}}".encode()
+            bmap = {b"": val_b, b"n": str(idx_b).encode()}
+            sa_raw.hset(bk, mapping=bmap)
+            rc_raw.hset(bk, mapping=bmap)
+
+        blank_gb_cmd = [
+            "FT.AGGREGATE", "p106_blank", "*",
+            "FILTER", "@n >= 0",
+            "GROUPBY", "1", "@",
+            "REDUCE", "COUNT", "0", "AS", "c",
+            "SORTBY", "2", "@", "ASC",
+        ]
+        assert rows_to_dicts(nodes_raw[1].execute_command(*blank_gb_cmd)) == rows_to_dicts(
+            sa_raw.execute_command(*blank_gb_cmd)
+        )
+        assert len(rows_to_dicts(nodes_raw[1].execute_command(*blank_gb_cmd))) == 3
+
+        for blank_sum_cmd in (
+            ["FT.AGGREGATE", "p106_blank", "*", "GROUPBY", "0", "REDUCE", "SUM", "1", "@", "AS", "s"],
+            ["FT.AGGREGATE", "p106_blank", "*", "LIMIT", "0", "3", "GROUPBY", "0", "REDUCE", "SUM", "1", "@", "AS", "s"],
+        ):
+            exp_bs = rows_to_dicts(sa_raw.execute_command(*blank_sum_cmd))
+            got_bs = rows_to_dicts(nodes_raw[2].execute_command(*blank_sum_cmd))
+            assert got_bs == exp_bs and got_bs == [{"s": "36"}], (got_bs, exp_bs)
+
+        # 7g. Short TIMEOUT (5ms) on FT.PROFILE AGGREGATE must not be clamped up to 200ms
+        paused_pid = int(nodes[1].info("server")["process_id"])
+        unpause_ev = threading.Event()
+
+        def resume_paused_shard() -> None:
+            time.sleep(0.09)
+            os.kill(paused_pid, signal.SIGCONT)
+            unpause_ev.set()
+
+        os.kill(paused_pid, signal.SIGSTOP)
+        resume_thread = threading.Thread(target=resume_paused_shard, daemon=True)
+        resume_thread.start()
+        t_short0 = time.monotonic()
+        short_timed_out = False
+        try:
+            nodes_raw[0].execute_command(
+                "FT.PROFILE", "p106_blank", "AGGREGATE", "QUERY", "*",
+                "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt",
+                "TIMEOUT", "5",
+            )
+        except ResponseError as exc:
+            short_timed_out = "timeout" in str(exc).lower() or "timed out" in str(exc).lower()
+        finally:
+            t_short_ms = (time.monotonic() - t_short0) * 1000.0
+            resume_thread.join(timeout=2.0)
+            if not unpause_ev.is_set():
+                os.kill(paused_pid, signal.SIGCONT)
+        assert short_timed_out, "Expected FT.PROFILE AGGREGATE TIMEOUT 5 to fail while remote shard is paused"
+        assert t_short_ms < 70.0, f"Short TIMEOUT 5 took too long ({t_short_ms:.1f}ms)"
+
+        # 7g-2. ON_TIMEOUT RETURN must execute full post-Reduce FILTER/APPLY rather than returning raw pre-stage rows
+        try:
+            assert nodes[0].execute_command("FT.CONFIG", "SET", "ON_TIMEOUT", "RETURN") == "OK"
+            for check_kind in ("agg_filter", "prof_filter", "agg_apply"):
+                unpause_ev.clear()
+                os.kill(paused_pid, signal.SIGSTOP)
+                rt = threading.Thread(target=resume_paused_shard, daemon=True)
+                rt.start()
+                try:
+                    if check_kind == "agg_filter":
+                        r_part = rows_to_dicts(nodes_raw[0].execute_command(
+                            "FT.AGGREGATE", "p106_blank", "*",
+                            "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt",
+                            "FILTER", "@cnt > 100", "TIMEOUT", "20",
+                        ))
+                        assert r_part == [], f"ON_TIMEOUT RETURN leaked unfiltered row: {r_part}"
+                    elif check_kind == "prof_filter":
+                        p_part = nodes_raw[0].execute_command(
+                            "FT.PROFILE", "p106_blank", "AGGREGATE", "QUERY", "*",
+                            "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt",
+                            "FILTER", "@cnt > 100", "TIMEOUT", "20",
+                        )
+                        assert p_part[0] == [], f"ON_TIMEOUT RETURN PROFILE leaked unfiltered row: {p_part[0]}"
+                    else:
+                        a_part = rows_to_dicts(nodes_raw[0].execute_command(
+                            "FT.AGGREGATE", "p106_blank", "*",
+                            "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt",
+                            "APPLY", "@cnt + 10", "AS", "sum", "TIMEOUT", "20",
+                        ))
+                        assert len(a_part) == 1 and "sum" in a_part[0], f"Missing APPLY alias under ON_TIMEOUT RETURN: {a_part}"
+                        assert int(a_part[0]["sum"]) == int(a_part[0]["cnt"]) + 10, a_part
+                finally:
+                    rt.join(timeout=2.0)
+                    if not unpause_ev.is_set():
+                        os.kill(paused_pid, signal.SIGCONT)
+        finally:
+            nodes[0].execute_command("FT.CONFIG", "SET", "ON_TIMEOUT", "FAIL")
+
+        # 7g-3. FORCE_SLOT_MOVED retry budget exhaustion must preserve 'timed out during slot migration'
+        try:
+            assert nodes[0].execute_command("FT._DEBUG", "CLUSTER", "FORCE_SLOT_MOVED", "1") == "OK"
+            for mig_cmd in (
+                ["FT.AGGREGATE", "p106_blank", "*", "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt", "TIMEOUT", "50"],
+                ["FT.PROFILE", "p106_blank", "AGGREGATE", "QUERY", "*", "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt", "TIMEOUT", "50"],
+            ):
+                try:
+                    nodes_raw[0].execute_command(*mig_cmd)
+                    raise AssertionError(f"Expected slot migration timeout for {mig_cmd}")
+                except ResponseError as exc:
+                    assert "timed out during slot migration" in str(exc).lower(), f"Lost migration error reason: {exc}"
+        finally:
+            nodes[0].execute_command("FT._DEBUG", "CLUSTER", "FORCE_SLOT_MOVED", "0")
+
+        # 7h. Legacy MIGRATE windows (both restored-before-delete AND deleted-before-SETSLOT-NODE)
+        #     must neither double-count nor drop counts on FT.AGGREGATE, FT.PROFILE, and range streaming GROUPBY
+        mig_create = [
+            "FT.CREATE", "p106_migwin", "ON", "HASH", "PREFIX", "1", "p106m:",
+            "SCHEMA", "tag", "TAG", "SORTABLE", "price", "NUMERIC", "SORTABLE",
+        ]
+        assert nodes[0].execute_command(*mig_create) == "OK"
+        # Pick 3 keys landing on node 0, node 1, node 2 respectively
+        node_keys: dict[int, tuple[str, int]] = {}
+        for probe in range(5000):
+            cand = f"p106m:k{probe}"
+            cslot = int(nodes[0].execute_command("CLUSTER", "KEYSLOT", cand))
+            owner_idx = 0 if cslot <= 5460 else (1 if cslot <= 10922 else 2)
+            if owner_idx not in node_keys:
+                node_keys[owner_idx] = (cand, cslot)
+            if len(node_keys) == 3:
+                break
+        assert len(node_keys) == 3
+        for owner_idx, (mk, _) in node_keys.items():
+            nodes[owner_idx].hset(mk, mapping={"tag": "live", "price": "10"})
+
+        def check_migwin_count(stage_label: str) -> None:
+            for qidx in (0, 1, 2):
+                agg_r = rows_to_dicts(nodes_raw[qidx].execute_command(
+                    "FT.AGGREGATE", "p106_migwin", "*", "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt"
+                ))
+                assert agg_r == [{"cnt": "3"}], f"{stage_label} node{qidx} FT.AGGREGATE got {agg_r}"
+                prof_r = nodes_raw[qidx].execute_command(
+                    "FT.PROFILE", "p106_migwin", "AGGREGATE", "QUERY", "*",
+                    "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt",
+                )
+                prof_d = rows_to_dicts([len(prof_r[0])] + prof_r[0])
+                assert prof_d == [{"cnt": "3"}], f"{stage_label} node{qidx} FT.PROFILE got {prof_d}"
+                rng_r = rows_to_dicts(nodes_raw[qidx].execute_command(
+                    "FT.AGGREGATE", "p106_migwin", "@price:[0 100]",
+                    "GROUPBY", "1", "@tag",
+                    "REDUCE", "COUNT", "0", "AS", "cnt",
+                    "REDUCE", "SUM", "1", "@price", "AS", "s",
+                ))
+                assert rng_r == [{"tag": "live", "cnt": "3", "s": "30"}], (
+                    f"{stage_label} node{qidx} range streaming got {rng_r}"
+                )
+
+        check_migwin_count("before_migrate")
+
+        # 7g-4. ON_TIMEOUT RETURN exhausting time budget during slot-cutover retry backoff
+        #       must preserve the last completed round's successful shards and run post-Reduce APPLY.
+        try:
+            assert nodes[1].execute_command("FT._DEBUG", "CLUSTER", "FORCE_SLOT_MOVED", "1") == "OK"
+            assert nodes[0].execute_command("FT.CONFIG", "SET", "ON_TIMEOUT", "RETURN") == "OK"
+            for _ in range(10):
+                agg_ret = rows_to_dicts(nodes_raw[0].execute_command(
+                    "FT.AGGREGATE", "p106_migwin", "*",
+                    "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt",
+                    "APPLY", "@cnt + 10", "AS", "sum", "TIMEOUT", "50",
+                ))
+                assert agg_ret == [{"cnt": "2", "sum": "12"}], f"ON_TIMEOUT RETURN slot-retry AGGREGATE lost partial rows: {agg_ret}"
+                prof_ret = nodes_raw[0].execute_command(
+                    "FT.PROFILE", "p106_migwin", "AGGREGATE", "QUERY", "*",
+                    "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt",
+                    "APPLY", "@cnt + 10", "AS", "sum", "TIMEOUT", "50",
+                )
+                prof_ret_d = rows_to_dicts([len(prof_ret[0])] + prof_ret[0])
+                assert prof_ret_d == [{"cnt": "2", "sum": "12"}], f"ON_TIMEOUT RETURN slot-retry PROFILE lost partial rows: {prof_ret_d}"
+        finally:
+            nodes[1].execute_command("FT._DEBUG", "CLUSTER", "FORCE_SLOT_MOVED", "0")
+            nodes[0].execute_command("FT.CONFIG", "SET", "ON_TIMEOUT", "FAIL")
+
+        mig_key, mig_slot = node_keys[0]
+        src_nid = nodes[0].execute_command("CLUSTER", "MYID")
+        dst_nid = nodes[1].execute_command("CLUSTER", "MYID")
+        nodes[1].execute_command("CLUSTER", "SETSLOT", mig_slot, "IMPORTING", src_nid)
+        nodes[0].execute_command("CLUSTER", "SETSLOT", mig_slot, "MIGRATING", dst_nid)
+        # Window 1: Destination has RESTOREd mig_key while source still holds it (MIGRATE COPY simulates pre-DEL)
+        nodes[0].execute_command("MIGRATE", "127.0.0.1", ports[1], "", 0, 5000, "COPY", "REPLACE", "KEYS", mig_key)
+        check_migwin_count("after_restore_before_source_del")
+        # Window 2: Source has deleted mig_key, destination holds it, SETSLOT NODE not yet applied
+        nodes[0].delete(mig_key)
+        check_migwin_count("after_source_del_before_setslot_node")
+        # Window 3: Mid-cutover & post-SETSLOT NODE
+        nodes[1].execute_command("CLUSTER", "SETSLOT", mig_slot, "NODE", dst_nid)
+        for n in (nodes[0], nodes[2]):
+            n.execute_command("CLUSTER", "SETSLOT", mig_slot, "NODE", dst_nid)
+        check_migwin_count("after_setslot_node")
+        # Move slot back to node 0 to keep cluster topology balanced for subsequent stages
+        nodes[0].execute_command("CLUSTER", "SETSLOT", mig_slot, "IMPORTING", dst_nid)
+        nodes[1].execute_command("CLUSTER", "SETSLOT", mig_slot, "MIGRATING", src_nid)
+        migrate_keys(nodes[1], ports[0], [mig_key])
+        for n in nodes:
+            n.execute_command("CLUSTER", "SETSLOT", mig_slot, "NODE", src_nid)
+
+        # 7h-2. Empty-string key "" (slot 0) under legacy MIGRATE dual-visibility window must also dedup
+        #       in both mode-1 migrating_raw_rows and mode-0 pre-LIMIT raw_rows paths.
+        assert nodes[0].execute_command(
+            "FT.CREATE", "p106_emptykey", "ON", "HASH", "PREFIX", "1", "",
+            "SCHEMA", "tag", "TAG", "SORTABLE", "n", "NUMERIC", "SORTABLE",
+        ) == "OK"
+        ek1 = node_keys[1][0] + ":ek"
+        ek2 = node_keys[2][0] + ":ek"
+        ek_n1 = int(nodes[0].execute_command("CLUSTER", "KEYSLOT", ek1))
+        ek_n2 = int(nodes[0].execute_command("CLUSTER", "KEYSLOT", ek2))
+        nodes[0 if ek_n1 <= 5460 else (1 if ek_n1 <= 10922 else 2)].hset(ek1, mapping={"tag": "p106ek", "n": "2"})
+        nodes[0 if ek_n2 <= 5460 else (1 if ek_n2 <= 10922 else 2)].hset(ek2, mapping={"tag": "p106ek", "n": "3"})
+        nodes[0].hset("", mapping={"tag": "p106ek", "n": "1"})
+
+        def check_emptykey_mig(stage_label: str) -> None:
+            for qidx in (0, 1, 2):
+                agg_e = rows_to_dicts(nodes_raw[qidx].execute_command(
+                    "FT.AGGREGATE", "p106_emptykey", "@tag:{p106ek}",
+                    "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt", "REDUCE", "SUM", "1", "@n", "AS", "s",
+                ))
+                assert agg_e == [{"cnt": "3", "s": "6"}], f"emptykey {stage_label} node{qidx} AGGREGATE got {agg_e}"
+                prof_e = nodes_raw[qidx].execute_command(
+                    "FT.PROFILE", "p106_emptykey", "AGGREGATE", "QUERY", "@tag:{p106ek}",
+                    "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt", "REDUCE", "SUM", "1", "@n", "AS", "s",
+                )
+                prof_ed = rows_to_dicts([len(prof_e[0])] + prof_e[0])
+                assert prof_ed == [{"cnt": "3", "s": "6"}], f"emptykey {stage_label} node{qidx} PROFILE got {prof_ed}"
+                raw_e = rows_to_dicts(nodes_raw[qidx].execute_command(
+                    "FT.AGGREGATE", "p106_emptykey", "@tag:{p106ek}",
+                    "LIMIT", "0", "10",
+                    "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt", "REDUCE", "SUM", "1", "@n", "AS", "s",
+                ))
+                assert raw_e == [{"cnt": "3", "s": "6"}], f"emptykey {stage_label} node{qidx} raw-rows got {raw_e}"
+
+        try:
+            check_emptykey_mig("before_migrate")
+            nodes[1].execute_command("CLUSTER", "SETSLOT", 0, "IMPORTING", src_nid)
+            nodes[0].execute_command("CLUSTER", "SETSLOT", 0, "MIGRATING", dst_nid)
+            nodes[0].execute_command("MIGRATE", "127.0.0.1", ports[1], "", 0, 5000, "COPY", "REPLACE", "KEYS", "")
+            check_emptykey_mig("after_restore_before_source_del")
+            nodes[0].delete("")
+            check_emptykey_mig("after_source_del_before_setslot_node")
+            for n in (nodes[1], nodes[0], nodes[2]):
+                n.execute_command("CLUSTER", "SETSLOT", 0, "NODE", dst_nid)
+            check_emptykey_mig("after_setslot_node")
+        finally:
+            nodes[0].execute_command("CLUSTER", "SETSLOT", 0, "IMPORTING", dst_nid)
+            nodes[1].execute_command("CLUSTER", "SETSLOT", 0, "MIGRATING", src_nid)
+            if nodes[1].exists(""):
+                nodes[1].execute_command("MIGRATE", "127.0.0.1", ports[0], "", 0, 5000, "REPLACE", "KEYS", "")
+            for n in nodes:
+                n.execute_command("CLUSTER", "SETSLOT", 0, "NODE", src_nid)
+            nodes[0].delete("")
+            nodes[0 if ek_n1 <= 5460 else (1 if ek_n1 <= 10922 else 2)].delete(ek1)
+            nodes[0 if ek_n2 <= 5460 else (1 if ek_n2 <= 10922 else 2)].delete(ek2)
+            assert nodes[0].execute_command("FT.DROPINDEX", "p106_emptykey") == "OK"
+
+        assert nodes[0].execute_command("FT.DROPINDEX", "p106_migwin") == "OK"
+        assert nodes[0].execute_command("FT.DROPINDEX", "p106_blank") == "OK"
+        assert sa.execute_command("FT.DROPINDEX", "p106_blank") == "OK"
+        assert nodes[0].execute_command("FT.DROPINDEX", "p106_agg") == "OK"
+        assert sa.execute_command("FT.DROPINDEX", "p106_agg") == "OK"
         print(
-            "  PASS: gemini-search Phase 70 (FT.AGGREGATE all 12 reducers + pre/post pipeline + 2-level GROUPBY "
-            "+ KNN aggregate + cross-node FT.CURSOR READ/DEL/MAXIDLE + CLUSTER_AGG_MAX_GROUPS)"
+            "  PASS: gemini-search Phase 70 + 106 (FT.AGGREGATE all 12 reducers + streaming shard Map + "
+            "projection pushdown + FT.PROFILE AGGREGATE + cross-node FT.CURSOR + CLUSTER_AGG_MAX_GROUPS)"
         )
     finally:
         for nr in nodes_raw:
@@ -1829,6 +2284,17 @@ def test_search_cluster_phase71(
                     hids = hres[1:]
                     if len(hids) != len(set(hids)):
                         query_errors.append(f"Duplicate doc_ids in FT.HYBRID during MIGRATE: {hids}")
+                        return
+                    pres = q_node.execute_command(
+                        "FT.PROFILE", "p71_mig", "AGGREGATE", "QUERY", "*",
+                        "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt",
+                    )
+                    if not (isinstance(pres, list) and len(pres) == 2 and pres[0]):
+                        query_errors.append(f"Malformed FT.PROFILE AGGREGATE reply during MIGRATE: {pres}")
+                        return
+                    cnt_row = dict(zip(pres[0][0][0::2], pres[0][0][1::2]))
+                    if int(cnt_row.get("cnt", -1)) != 600:
+                        query_errors.append(f"Unexpected FT.PROFILE AGGREGATE count during MIGRATE: {cnt_row}")
                         return
                     query_count[0] += 1
             except Exception as exc:

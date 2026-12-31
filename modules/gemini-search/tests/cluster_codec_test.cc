@@ -1083,10 +1083,10 @@ TEST(ClusterCodecTest, AggregateReplyOptionalNumbersAndReducerLimits) {
   std::string wire;
   EncodeAggMapResponse(in, wire);
   ASSERT_TRUE(DecodeAggMapResponse(wire, out));
-  // The final three bytes are the reducer tag, the zero count and the slot-moved flag.
-  ASSERT_GE(wire.size(), 3u);
-  ASSERT_EQ(wire[wire.size() - 3], static_cast<char>(ReduceFunc::kCount));
-  wire[wire.size() - 3] = '\xff';
+  // The final five bytes are the reducer tag, zero count, empty migrating-row/slot counts, and slot-moved flag.
+  ASSERT_GE(wire.size(), 5u);
+  ASSERT_EQ(wire[wire.size() - 5], static_cast<char>(ReduceFunc::kCount));
+  wire[wire.size() - 5] = '\xff';
   EXPECT_FALSE(DecodeAggMapResponse(wire, out));
   EXPECT_EQ(out.partial_groups.size(), 1u);
 }
@@ -1341,11 +1341,69 @@ TEST(ClusterCodecTest, HybridDistanceOutOfFloatRangeAndInvalidHllRhoRejected) {
   req.index_name = "idx";
   req.query_str = "*";
   req.raw_zero_limit = true;
+  req.raw_has_projection = true;
+  req.raw_projected_fields = {"cat", "price", "sku"};
+  req.force_raw_slots = {42, 16383};
   std::string wire;
   EncodeAggMapRequest(req, wire);
   RpcAggMapRequest out_req;
   ASSERT_TRUE(DecodeAggMapRequest(wire, out_req));
   EXPECT_TRUE(out_req.raw_zero_limit);
+  EXPECT_TRUE(out_req.raw_has_projection);
+  EXPECT_EQ(out_req.raw_projected_fields, req.raw_projected_fields);
+  EXPECT_EQ(out_req.force_raw_slots, req.force_raw_slots);
+  // Truncated projection/force_raw_slots payload must fail cleanly
+  for (size_t cut = 1; cut < wire.size(); ++cut) {
+    RpcAggMapRequest partial;
+    EXPECT_FALSE(DecodeAggMapRequest(std::string_view(wire.data(), cut), partial));
+  }
+
+  // Mode 1 RpcAggMapResponse round-trip with migrating_raw_rows and raw_slots
+  RpcAggMapResponse mresp;
+  mresp.ok = true;
+  mresp.mode = 1;
+  RpcAggRawRow mrow;
+  mrow.doc_id = "doc:mig:1";
+  mrow.fields = {{"cat", "books"}, {"price", "10"}};
+  mresp.migrating_raw_rows.push_back(mrow);
+  mresp.raw_slots = {42};
+  std::string mwire;
+  EncodeAggMapResponse(mresp, mwire);
+  RpcAggMapResponse mout;
+  ASSERT_TRUE(DecodeAggMapResponse(mwire, mout));
+  EXPECT_TRUE(mout.ok);
+  EXPECT_EQ(mout.mode, 1);
+  ASSERT_EQ(mout.migrating_raw_rows.size(), 1u);
+  EXPECT_EQ(mout.migrating_raw_rows[0].doc_id, "doc:mig:1");
+  EXPECT_EQ(mout.raw_slots, (std::vector<uint16_t>{42}));
+
+  // ParseClusterNodesMyselfLegacySlotStates parses both importing (-<-) and migrating (->-) on `myself` line
+  const std::string cluster_nodes =
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 127.0.0.1:7000@17000 master - 0 1 1 connected 0-5460 "
+      "[99-<-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb]\n"
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 127.0.0.1:7001@17001 myself,master - 0 2 2 connected 5461-10922 "
+      "[42-<-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa] [100->-cccccccccccccccccccccccccccccccccccccccc] "
+      "[16383-<-cccccccccccccccccccccccccccccccccccccccc] [16384-<-bad] [abc-<-bad]\n";
+  MyselfLegacySlotStates states;
+  ParseClusterNodesMyselfLegacySlotStates(cluster_nodes, states);
+  EXPECT_TRUE(states.has_importing);
+  EXPECT_TRUE(states.has_migrating);
+  auto has_imp = [&](uint16_t s) { return (states.importing_bits[s >> 6] & (1ULL << (s & 63u))) != 0ULL; };
+  auto has_mig = [&](uint16_t s) { return (states.migrating_bits[s >> 6] & (1ULL << (s & 63u))) != 0ULL; };
+  EXPECT_TRUE(has_imp(42));
+  EXPECT_TRUE(has_imp(16383));
+  EXPECT_FALSE(has_imp(99));   // belongs to non-myself peer
+  EXPECT_FALSE(has_imp(100));  // migrating (->-), not importing (-<-)
+  EXPECT_TRUE(has_mig(100));
+  EXPECT_FALSE(has_mig(42));
+
+  std::array<uint64_t, 256> imp_bits{};
+  EXPECT_TRUE(ParseClusterNodesMyselfImportingSlots(cluster_nodes, imp_bits));
+  EXPECT_EQ(imp_bits, states.importing_bits);
+  const std::string no_imp =
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 127.0.0.1:7001@17001 myself,master - 0 2 2 connected 0-16383\n";
+  EXPECT_FALSE(ParseClusterNodesMyselfImportingSlots(no_imp, imp_bits));
+  EXPECT_EQ((imp_bits[42 >> 6] & (1ULL << (42 & 63u))), 0ULL);
 
   // 4. Thread-safe concurrent ComputeCrc32
   std::vector<std::thread> threads;

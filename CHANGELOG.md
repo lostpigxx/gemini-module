@@ -6,6 +6,13 @@ All notable changes to `gemini-module` are documented in this file.
 
 > All modules currently remain **unstable**. Commands, configuration and internal RDB/AOF/AUX/RPC formats can change on `main` without compatibility with historical snapshots.
 
+### Search distributed aggregate streaming, projection pushdown, cap errors and profile slot retries (Phase 106)
+
+- Share columnar streaming `GROUPBY` execution (`TryStreamingNumericRangeDictPartialGroupBy` / `TryStreamingPartialGroupBy`) across standalone and distributed shard Map paths while enforcing `assigned_slots`, `CLUSTER_AGG_MAX_GROUPS`, and deadlines.
+- Extend source-field projection pushdown (`CollectRequiredFieldsBeforeGroupby`) to pre-`APPLY`/`FILTER` Map-Reduce pipelines and `kRawRows` queries containing a downstream `GROUPBY` (such as `KNN` or `SORTBY ... MAX` followed by `GROUPBY`), encoding optional `raw_projected_fields` in `RpcAggMapRequest`.
+- Return explicit errors instead of silently truncating when `COUNT_DISTINCT` or `TOLIST` exceeds its per-group limit during Map or coordinator Reduce.
+- Share coordinator Reduce and slot-cutover retry logic between `ExecuteClusterAggregate` and `ExecuteClusterProfileAggregate`, giving `FT.PROFILE ... AGGREGATE` per-shard `assigned_slots`, `slot_moved` retries, exact remaining timeout budgets, preserved slot-migration timeout errors, complete `ON_TIMEOUT RETURN` post-Reduce `FILTER`/`APPLY` execution, and hybrid doc-level deduplication for slots actively migrating/importing under traditional `MIGRATE` (preventing both pre-`SETSLOT` undercounts and `RESTORE`-before-`DEL` double counts).
+
 ### Internal module packages
 
 - Replaced the global tag release workflow with a read-only rehearsal for Bitmap, Bloom or JSON. Native Linux CI validates the single-library archives and records their exact SHA256 digests. All builds remain unstable. No tag can trigger publication.

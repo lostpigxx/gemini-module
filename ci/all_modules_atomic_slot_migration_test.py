@@ -1063,6 +1063,21 @@ def main() -> None:
             before_partial = int(debug_cluster_dict(ca)["cluster_partial_results_total"])
             s_part = int(ca.execute_command("FT.SEARCH", "idx_asm_hash", "@tag:{asm}", "TIMEOUT", "50", "LIMIT", "0", "0")[0])
             a_part = aggregate_count(ca, "idx_asm_hash", "@tag:{asm}")
+            a_part_short_raw = ca.execute_command(
+                "FT.AGGREGATE", "idx_asm_hash", "@tag:{asm}", "TIMEOUT", "50",
+                "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt",
+                "APPLY", "@cnt + 10", "AS", "sum",
+            )
+            assert isinstance(a_part_short_raw, list) and len(a_part_short_raw) == 2, (
+                f"Expected partial short-timeout aggregate row, got {a_part_short_raw!r}"
+            )
+            a_part_short_kv = {
+                (k.decode() if isinstance(k, bytes) else k): (v.decode() if isinstance(v, bytes) else v)
+                for k, v in zip(a_part_short_raw[1][0::2], a_part_short_raw[1][1::2])
+            }
+            assert int(a_part_short_kv.get("cnt", -1)) == 41 and int(a_part_short_kv.get("sum", -1)) == 51, (
+                f"Expected cnt=41, sum=51 under ON_TIMEOUT RETURN + TIMEOUT 50, got {a_part_short_kv!r}"
+            )
             h_part = ca.execute_command(
                 "FT.HYBRID", "idx_asm_hash", "SEARCH", "@tag:{asm}", "VSIM", "@vec", "$v", "KNN", "5",
                 "PARAMS", "2", "v", qvec,
@@ -1071,7 +1086,7 @@ def main() -> None:
             assert s_part == 41, f"Expected partial search count 41 from A alone, got {s_part}"
             assert a_part == 41, f"Expected partial aggregate count 41 from A alone, got {a_part}"
             assert h_part is not None, "Expected partial FT.HYBRID result under ON_TIMEOUT RETURN"
-            assert after_partial >= before_partial + 3, f"cluster_partial_results_total did not increment: {before_partial} -> {after_partial}"
+            assert after_partial >= before_partial + 4, f"cluster_partial_results_total did not increment: {before_partial} -> {after_partial}"
         finally:
             cb.execute_command("FT._DEBUG", "CLUSTER", "FORCE_SLOT_MOVED", "0")
             ca.execute_command("FT.CONFIG", "SET", "ON_TIMEOUT", "FAIL")

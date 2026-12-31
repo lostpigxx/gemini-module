@@ -673,6 +673,7 @@ void RemoveDocFromIndices(IndexEntry& entry,
     } else if (fspec->type == FieldType::kNumeric) {
       auto& nidx = entry.numeric_indices.GetOrCreate(fname);
       ForEachNumericValue(fval, [&](double num) { nidx.Remove(num, doc_id); });
+      nidx.ClearNonScalarDoc(doc_id);
     } else if (fspec->type == FieldType::kVector) {
       // Handled below via entry.spec.fields so keyspace-backed indices that omit
       // redundant VECTOR blobs from DocumentStore still remove vectors cleanly.
@@ -710,6 +711,28 @@ static void AddVectorDocLocked(IndexEntry& entry, const std::string& fname, cons
   }
 }
 
+static void IndexNumericFieldValue(IndexEntry& entry, const std::string& fname, bool sortable,
+                                   const std::string& doc_id, const std::string& fval) {
+  auto& nidx = entry.numeric_indices.GetOrCreate(fname);
+  double single_num = 0.0;
+  const bool exact_scalar = TryParseDouble(fval, single_num);
+  bool indexed_any = false;
+  bool sort_set = false;
+  ForEachNumericValue(fval, [&](double num) {
+    nidx.Add(num, doc_id);
+    indexed_any = true;
+    if (sortable && !sort_set) {
+      entry.sort_indices.GetOrCreate(fname).SetNumeric(doc_id, num, exact_scalar);
+      sort_set = true;
+    }
+  });
+  if (!exact_scalar && indexed_any) {
+    nidx.MarkNonScalarDoc(doc_id);
+  } else {
+    nidx.ClearNonScalarDoc(doc_id);
+  }
+}
+
 void AddDocToIndicesInternal(
     IndexEntry& entry, const std::string& doc_id,
     const std::unordered_map<std::string, std::string>& fields,
@@ -720,15 +743,7 @@ void AddDocToIndicesInternal(
     const auto* fspec = entry.spec.FindField(fname);
     if (!fspec || fspec->noindex) continue;
     if (fspec->type == FieldType::kNumeric) {
-      auto& nidx = entry.numeric_indices.GetOrCreate(fname);
-      bool sort_set = false;
-      ForEachNumericValue(fval, [&](double num) {
-        nidx.Add(num, doc_id);
-        if (fspec->sortable && !sort_set) {
-          entry.sort_indices.GetOrCreate(fname).SetNumeric(doc_id, num);
-          sort_set = true;
-        }
-      });
+      IndexNumericFieldValue(entry, fname, fspec->sortable, doc_id, fval);
     } else if (fspec->sortable && fspec->type != FieldType::kVector) {
       entry.sort_indices.GetOrCreate(fname).SetString(doc_id, fval);
     }
