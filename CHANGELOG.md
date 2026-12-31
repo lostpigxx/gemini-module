@@ -26,6 +26,8 @@ All notable changes to `gemini-module` are documented in this file.
 
 ### Cluster soak reads
 
+- During shard outage tracing, count a standalone `JSON.GET` redirect as a failed read and discard the stale route only after confirming the promotion, slot owner and full document on both nodes. Keep the rejection and the independent observations in the report. Rejected reads alone cannot satisfy the diagnostic window. The checker never replays writes.
+
 - Both Cluster workers now send direct coordinator reads once and check the selected primary before each command. This prevents redis-py from replaying a Search request on a restarted former primary. The soak records failed reads in its operation journal and reports unexpected connection, timeout and cursor cleanup failures. Module behavior and write routing are unchanged.
 
 ### Bloom Cuckoo filter precision and deletion

@@ -16,7 +16,7 @@ REDIS_PY = "6.1.0"
 
 def compact(info):
     fields = ("role", "master_replid", "master_replid2", "master_repl_offset", "second_repl_offset",
-              "master_link_status", "slave_repl_offset", "connected_slaves", "slave0")
+              "master_link_status", "slave_repl_offset", "connected_slaves", "slave0", "master_port", "run_id")
     return {k: info[k] for k in fields if k in info}
 
 
@@ -107,6 +107,7 @@ class Request:
         self.row = None
         self.rebuilt = False
         self.pending = None
+        self.json_read = False
 
     def bind(self, key):
         node = self.cluster.get_node_from_key(key)
@@ -126,7 +127,8 @@ class Request:
         # Send each batch once. After a transport error exchange disconnects the socket, so only
         # a new batch can reconnect, and its CLIENT ID must be recorded independently.
         started = time.time_ns()
-        replies, times, error = exchange(self.client, commands + [("CLIENT ID",), ("INFO", "replication")])
+        info = ("INFO", "server", "replication") if self.json_read else ("INFO", "replication")
+        replies, times, error = exchange(self.client, commands + [("CLIENT ID",), info])
         batch = dict(start_ns=started, received_ns=times, commands=[])
         self.row["batches"].append(batch)
         for i, cmd in enumerate(commands):
@@ -238,7 +240,9 @@ class OutageTrace:
             with node.connect() as client:
                 client.execute_command("READONLY")
                 stats = client.info("stats")
-                state = {"port": node.port, "time_ns": time.time_ns(), "replication": compact(client.info("replication")),
+                state = {"port": node.port, "time_ns": time.time_ns(),
+                         "node_id": client.execute_command("CLUSTER", "MYID").decode(),
+                         "replication": compact(client.info("server", "replication")),
                          "evicted": stats["evicted_keys"], "expired": stats["expired_keys"], "keys": {}}
                 for key in sorted(keys):
                     rec = self.shadow.get(key)
@@ -270,5 +274,11 @@ class OutageTrace:
                 report["after"] = self.snapshot(keys)
         finally:
             self.path.write_text(json.dumps(report, default=repr, indent=2))
-        if not interrupted and (not self.rows or self.dropped):
+        if interrupted:
+            return
+        # A verified redirect is still a rejection. Require at least one complete workload batch.
+        complete = any(batch["commands"] and all(cmd["outcome"] in ("success", "inserted", "positive")
+                                                 for cmd in batch["commands"])
+                       for row in self.rows for batch in row["batches"])
+        if not complete or self.dropped:
             raise AssertionError(f"incomplete outage trace ({len(self.rows)} retained, {self.dropped} dropped)")
