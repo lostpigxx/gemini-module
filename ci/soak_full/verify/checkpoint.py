@@ -17,6 +17,7 @@ from ..shadow.model import ShadowModel, digest_obj, make_vec_bytes
 from ..topology import BaseTopology, MasterReplicaTopology
 from ..workload.state_wl import verify_controls
 from ..workload.runner import WorkerPool
+from .cluster_records import verify_record
 
 
 @dataclasses.dataclass
@@ -541,49 +542,18 @@ class CheckpointVerifier:
             json_recs = self.shadow.snapshot_by_module("json") + self.shadow.snapshot_by_module("json_idx")
             sample = json_recs if full_scan else self.rng.sample(json_recs, min(len(json_recs), self.cfg.verify_sample_size))
             for rec in sample:
-                raw = rc_client.execute_command("JSON.GET", rec.key, "$")
-                if raw is None:
-                    if rec.key_class == "gold" and not self.shadow.allkeys_eviction_active:
-                        raise AssertionError(f"I3: Gold JSON key missing in cluster: {rec.key}")
-                    continue
-                got = json.loads(raw)[0]
-                if got.get("_k") != rec.key or got.get("_v") != rec.version:
-                    raise AssertionError(
-                        f"I4: Cluster JSON mismatch on {rec.key}: got _v={got.get('_v')} expected={rec.version}"
-                    )
-                if rec.digest and digest_obj(got) != rec.digest:
-                    raise AssertionError(f"I4: Cluster JSON digest mismatch on {rec.key}")
+                verify_record(rc_client, rec, allkeys_eviction=self.shadow.allkeys_eviction_active)
             hash_recs = self.shadow.snapshot_by_module("hash_idx")
             h_sample = hash_recs if full_scan else self.rng.sample(hash_recs, min(len(hash_recs), self.cfg.verify_sample_size))
             for rec in h_sample:
-                hvals = rc_client.hmget(rec.key, "_k", "_v", "cat", "price")
-                if all(v is None for v in hvals):
-                    if rec.key_class == "gold" and not self.shadow.allkeys_eviction_active:
-                        raise AssertionError(f"I3: Gold HASH key missing in cluster: {rec.key}")
-                    continue
-                got_k = hvals[0].decode() if isinstance(hvals[0], bytes) else str(hvals[0])
-                got_v = int(hvals[1]) if hvals[1] is not None else -1
-                if got_k != rec.key or got_v != rec.version:
-                    raise AssertionError(
-                        f"I4: Cluster HASH mismatch on {rec.key}: got _k={got_k!r} _v={got_v} expected={rec.version}"
-                    )
+                verify_record(rc_client, rec, allkeys_eviction=self.shadow.allkeys_eviction_active)
             checks["I3_I4_json_hash"] = f"PASS (json={len(sample)}, hash={len(h_sample)})"
 
             # I8: Sampled BF zero false negatives via RedisCluster
             bf_recs = self.shadow.snapshot_by_module("bf")
             bf_sample = bf_recs if full_scan else self.rng.sample(bf_recs, min(len(bf_recs), max(20, self.cfg.verify_sample_size // 4)))
             for rec in bf_sample:
-                if not rc_client.exists(rec.key):
-                    if rec.key_class == "gold" and not self.shadow.allkeys_eviction_active:
-                        raise AssertionError(f"I3: Gold BF key missing in cluster: {rec.key}")
-                    continue
-                for item in rec.meta.get("items", []):
-                    if rc_client.execute_command("BF.EXISTS", rec.key, item) != 1:
-                        if rec.key_class == "gold" and not self.shadow.allkeys_eviction_active:
-                            raise AssertionError(f"I8: Cluster BF false negative on gold {rec.key} item={item}")
-                        if rc_client.exists(rec.key):
-                            raise AssertionError(f"I8: Cluster BF false negative on live {rec.key} item={item}")
-                        break
+                verify_record(rc_client, rec, allkeys_eviction=self.shadow.allkeys_eviction_active)
             checks["I8_bloom"] = f"PASS ({len(bf_sample)} checked)"
 
             # I7: Distributed HNSW vs FLAT recall check

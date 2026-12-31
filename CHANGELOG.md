@@ -6,6 +6,10 @@ All notable changes to `gemini-module` are documented in this file.
 
 > All modules currently remain **unstable**. Commands, configuration and internal RDB/AOF/AUX/RPC formats can change on `main` without compatibility with historical snapshots.
 
+### Cluster soak migration recovery
+
+- Interrupt a successful key transfer before the slot handoff. Verify ownership and key placement on all six nodes, return misplaced keys without overwriting conflicts, and check recovered data against the original model. The fault test leaves production replication and write acknowledgements unchanged.
+
 ### Internal module packages
 
 - Replaced the global tag release workflow with a read-only rehearsal for Bitmap, Bloom or JSON. Native Linux CI validates the single-library archives and records their exact SHA256 digests. All builds remain unstable. No tag can trigger publication.

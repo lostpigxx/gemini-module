@@ -17,6 +17,7 @@ import redis
 
 from ..cluster_topology import ClusterTopology
 from ..config import SoakConfig
+from ..migration_recovery import recover_slots, verify_recovered_records
 from ..outage_trace import OutageTrace
 from ..shadow.model import OpJournal, ShadowModel, digest_obj, make_json_doc, make_vec_bytes
 from ..topology import BaseTopology, MasterReplicaTopology, RedisNode, find_free_port
@@ -1321,109 +1322,42 @@ class ChaosEngine(
             finally:
                 p0.close()
 
-            mig_started = threading.Event()
-            mig_moved = [0]
-
-            def _bg_migrate() -> None:
-                mig_started.set()
-                for s in target_slots:
-                    try:
-                        mig_moved[0] += self.topo.migrate_slot(s, target_shard, dst_shard)
-                    except Exception:
-                        # Expected when source primary is SIGKILLed mid-migration
-                        break
-
-            mt = threading.Thread(target=_bg_migrate, name="soak-mig-kill", daemon=True)
-            mt.start()
-            mig_started.wait(timeout=2.0)
-            time.sleep(0.05)
-
-            # SIGKILL source primary mid-migration!
-            self.journal.record("chaos", "CLUSTER_MIGRATE_KILL9", f"shard:{target_shard}")
+            if not target_slots:
+                raise AssertionError("P_cluster_migrate_kill: no candidate slots")
+            # Keep the workers live throughout. Finish the other moves and cut the
+            # first populated slot exactly between MIGRATE and SETSLOT NODE.
+            started = time.monotonic()
+            cut, *complete = target_slots
+            moved = sum(self.topo.migrate_slot(s, target_shard, dst_shard) for s in complete)
+            time.sleep(max(0.0, started + 0.05 - time.monotonic()))
+            expected = self.topo.shards[target_shard].replica_id
+            batch = self.topo.migrate_slot(cut, target_shard, dst_shard, interrupt_after_batch=True)
+            detail = f"interrupted_slot={cut}, batch={batch}"
+            self.journal.record("chaos", "CLUSTER_MIGRATE_KILL9", f"shard:{target_shard}", detail)
             self.topo.failover_shard(target_shard, use_kill9=True)
-            mt.join(timeout=10.0)
+            if self.topo.shards[target_shard].primary_id != expected:
+                raise AssertionError(f"shard {target_shard}: expected replica was not promoted")
 
-            # Clear any half-migrated MIGRATING/IMPORTING slot state cleanly
-            for s in target_slots:
-                for sh in self.topo.shards:
-                    pc = sh.primary.connect(decode_responses=True, timeout=5.0)
-                    try:
-                        pc.execute_command("CLUSTER", "SETSLOT", s, "STABLE")
-                    except Exception:
-                        pass
-                    finally:
-                        pc.close()
-
-            self.topo.wait_cluster_ok(timeout_sec=30.0)
-            self.topo.wait_converged(timeout_sec=30.0)
-
-            # Verify zero duplicate doc_ids after mid-migrate kill-9 failover & reconcile shadow
-            p_chk = self.topo.shards[dst_shard].primary.connect(decode_responses=False, timeout=10.0)
             try:
-                res = p_chk.execute_command("FT.SEARCH", "idx_h", "*", "LIMIT", "0", "30", "NOCONTENT")
-                ids = res[1:]
-                if len(ids) != len(set(ids)):
-                    raise AssertionError(f"P_cluster_migrate_kill: duplicate doc_ids after recovery: {ids}")
+                self.pool.pause(timeout_sec=20.0)
+                plans = recover_slots(self.topo, target_slots, target_shard, dst_shard, interrupted=cut)
+                for plan in plans:
+                    self.journal.record("chaos", "SLOT_RECOVERY", str(plan.slot),
+                                        f"owner={plan.owner} keys={len(plan.expected)} returned={len(plan.misplaced)}")
+                # Never rebuild the model from post-failover reads. Even a
+                # converged pair may have lost a key or a version on both nodes.
+                verify_recovered_records(self.topo, self.shadow, plans)
+                if "search" in self.cfg.modules:
+                    with self.topo.shards[dst_shard].primary.connect() as client:
+                        res = client.execute_command("FT.SEARCH", "idx_h", "*", "LIMIT", "0", "30", "NOCONTENT")
+                        ids = res[1:]
+                        if len(ids) != len(set(ids)):
+                            raise AssertionError(f"P_cluster_migrate_kill: duplicate doc_ids after recovery: {ids}")
             finally:
-                p_chk.close()
-
-            self.pool.pause(timeout_sec=20.0)
-            rc = self.topo.connect_cluster(decode_responses=False, timeout=15.0)
-            reconciled = 0
-            try:
-                for mod in ("json", "json_idx"):
-                    for rec in self.shadow.snapshot_by_module(mod):
-                        raw = rc.execute_command("JSON.GET", rec.key, "$")
-                        if raw is None:
-                            self.shadow.delete(rec.key)
-                            reconciled += 1
-                            continue
-                        got = json.loads(raw)[0]
-                        got_v = int(got.get("_v", -1))
-                        if got.get("_k") != rec.key:
-                            raise AssertionError(f"P_cluster_migrate_kill: corrupted JSON _k on {rec.key}")
-                        if got_v != rec.version or digest_obj(got) != rec.digest:
-                            meta = {"tags": got.get("tags", []), "price": got.get("price", 0)} if mod == "json_idx" else {}
-                            self.shadow.put(
-                                rec.key, mod, rec.key_class, got_v,
-                                digest=digest_obj(got), ttl_deadline=rec.ttl_deadline, meta=meta,
-                            )
-                            reconciled += 1
-                for rec in self.shadow.snapshot_by_module("bf"):
-                    if not rc.exists(rec.key):
-                        self.shadow.delete(rec.key)
-                        reconciled += 1
-                        continue
-                    live_items = [it for it in rec.meta.get("items", []) if rc.execute_command("BF.EXISTS", rec.key, it) == 1]
-                    if len(live_items) != len(rec.meta.get("items", [])):
-                        self.shadow.put(
-                            rec.key, "bf", rec.key_class, rec.version,
-                            ttl_deadline=rec.ttl_deadline, meta={**rec.meta, "items": live_items},
-                        )
-                        reconciled += 1
-                for rec in self.shadow.snapshot_by_module("hash_idx"):
-                    hvals = rc.hmget(rec.key, "_k", "_v", "cat", "price")
-                    if all(v is None for v in hvals):
-                        self.shadow.delete(rec.key)
-                        reconciled += 1
-                        continue
-                    got_k = hvals[0].decode() if isinstance(hvals[0], bytes) else str(hvals[0])
-                    got_v = int(hvals[1]) if hvals[1] is not None else -1
-                    if got_k != rec.key:
-                        raise AssertionError(f"P_cluster_migrate_kill: corrupted HASH _k on {rec.key}: {got_k!r}")
-                    if got_v != rec.version:
-                        got_cat = hvals[2].decode() if isinstance(hvals[2], bytes) else str(hvals[2] or "")
-                        got_price = int(hvals[3]) if hvals[3] is not None else 0
-                        self.shadow.put(
-                            rec.key, "hash_idx", rec.key_class, got_v,
-                            ttl_deadline=rec.ttl_deadline, meta={"cat": got_cat, "price": got_price},
-                        )
-                        reconciled += 1
-            finally:
-                rc.close()
                 self.pool.resume()
-
-            return f"shard={target_shard}->{dst_shard}, slots={len(target_slots)}, moved_before_kill={mig_moved[0]}, reconciled={reconciled}"
+            return (f"shard={target_shard}->{dst_shard}, slots={len(plans)}, {detail}, submitted_keys={moved + batch}, "
+                    f"committed={sum(p.owner == dst_shard for p in plans)}, "
+                    f"returned={sum(len(p.misplaced) for p in plans)}")
         finally:
             self.shadow.unreconciled_failover = False
             self.pool.allow_transient_disconnect = False
