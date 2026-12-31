@@ -209,9 +209,9 @@ class LifetimeTests(unittest.TestCase):
             self.assertEqual(trace.rows[0]["batches"][1]["commands"][0]["reply"], 0)
             self.assertEqual([b["commands"][0]["cmd"] for b in trace.rows[1]["batches"]],
                              ["EXISTS", "BF.EXISTS", "BF.EXISTS"])
-            trace.finish("singleton")
-            report = json.loads(trace.path.read_text())
-            self.assertEqual(len(report["after"]), 2)
-            for node in report["after"]:
+            # No outage was injected. Inspect both nodes without claiming a completed fault window.
+            after = trace.snapshot({KEY})
+            self.assertEqual(len(after), 2)
+            for node in after:
                 self.assertEqual(node["keys"][KEY]["card"], 1)
                 self.assertEqual(node["keys"][KEY]["hits"], [1, 1])

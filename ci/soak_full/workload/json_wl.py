@@ -167,7 +167,9 @@ def step_json(
         journal.record(f"w{worker_id}", "UNLINK", key)
         return "json.unlink"
 
-    # action >= 7: read & verify version/digest
+    # Only a standalone read can be classified as a redirect. The GET before a write stays strict.
+    if r is trace:
+        trace.json_read = True
     raw = r.execute_command("JSON.GET", key, "$")
     if raw is None:
         if kclass == "gold" and not shadow.allkeys_eviction_active:

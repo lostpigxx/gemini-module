@@ -513,6 +513,8 @@ class ClusterTopology(BaseTopology):
         self.wait_cluster_ok(timeout_sec=30.0)
         if not self.wait_converged(timeout_sec=30.0):
             raise AssertionError(f"Shard {shard_idx} outage: replicas did not converge after recovery")
+        if event:
+            event("recovered")
         return clusterdown_seen, f"shard={shard_idx} outage recovered (clusterdown_seen={clusterdown_seen})"
 
     def stop(self) -> None:

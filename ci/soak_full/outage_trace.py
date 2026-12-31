@@ -2,6 +2,7 @@
 
 import itertools
 import json
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -16,23 +17,31 @@ REDIS_PY = "6.1.0"
 
 def compact(info):
     fields = ("role", "master_replid", "master_replid2", "master_repl_offset", "second_repl_offset",
-              "master_link_status", "slave_repl_offset", "connected_slaves", "slave0")
+              "master_link_status", "slave_repl_offset", "connected_slaves", "slave0", "master_port", "run_id")
     return {k: info[k] for k in fields if k in info}
 
 
-def exchange(client, commands):
+def exchange(client, commands, *, monotonic=None, send_mono_ns=None):
     """Send once on an exclusively held socket. Preserve parsed replies even on partial reads."""
     conn = client.connection
     replies = []
     times = []
     try:
-        conn.send_packed_command(conn.pack_commands(commands))
+        packed = conn.pack_commands(commands)
+        # Packing, socket send and reply parsing may each stall independently.
+        if send_mono_ns is not None:
+            send_mono_ns.append(time.monotonic_ns())
+        conn.send_packed_command(packed)
+        if send_mono_ns is not None:
+            send_mono_ns.append(time.monotonic_ns())
         for cmd in commands:
             try:
                 replies.append(client.parse_response(conn, cmd[0]))
             except redis.ResponseError as error:
                 replies.append(error)
             times.append(time.time_ns())
+            if monotonic is not None:
+                monotonic.append(time.monotonic_ns())
     except (redis.ConnectionError, redis.TimeoutError) as error:
         conn.disconnect()
         return replies, times, error
@@ -107,6 +116,7 @@ class Request:
         self.row = None
         self.rebuilt = False
         self.pending = None
+        self.json_read = False
 
     def bind(self, key):
         node = self.cluster.get_node_from_key(key)
@@ -126,8 +136,11 @@ class Request:
         # Send each batch once. After a transport error exchange disconnects the socket, so only
         # a new batch can reconnect, and its CLIENT ID must be recorded independently.
         started = time.time_ns()
-        replies, times, error = exchange(self.client, commands + [("CLIENT ID",), ("INFO", "replication")])
-        batch = dict(start_ns=started, received_ns=times, commands=[])
+        info = ("INFO", "server", "replication") if self.json_read else ("INFO", "replication")
+        batch = dict(start_ns=started, send_mono_ns=[], reply_mono_ns=[], commands=[])
+        replies, times, error = exchange(self.client, commands + [("CLIENT ID",), info],
+                                         monotonic=batch["reply_mono_ns"], send_mono_ns=batch["send_mono_ns"])
+        batch["received_ns"] = times
         self.row["batches"].append(batch)
         for i, cmd in enumerate(commands):
             batch["commands"].append(describe(cmd, replies[i] if i < len(replies) else error))
@@ -186,6 +199,8 @@ class OutageTrace:
         self.path = Path(topo.cfg.report_dir, f"outage-{time.time_ns()}.json")
         self.rows = []
         self.events = []
+        self.clock = {}
+        self._event_lock = threading.Lock()
         self.generation = {}
         self.dropped = 0
         with topo.connect_cluster() as client:
@@ -195,7 +210,25 @@ class OutageTrace:
         self.before = self.snapshot(keys)
 
     def event(self, name):
-        self.events.append([name, time.time_ns()])
+        # Publish the monotonic boundary and its wall-clock log together to active workers.
+        with self._event_lock:
+            self.clock[name] = time.monotonic_ns()
+            self.events.append([name, time.time_ns()])
+
+    def sent_during_outage(self, batch, *, allow_open=False):
+        """Bracket the socket send, not packing or receipt. Only live verification may precede recovery."""
+        with self._event_lock:
+            clock = self.clock.copy()
+            events = [name for name, _ in self.events]
+        if events != ["pause", "down", "resume", "recovered"]:
+            if not allow_open or events != ["pause", "down", "resume"]:
+                return False
+        if list(clock) != events or list(clock.values()) != sorted(clock.values()):
+            return False
+        sent, replies = batch["send_mono_ns"], batch["reply_mono_ns"]
+        return (len(sent) == 2 and len(replies) >= len(batch["commands"]) > 0
+                and clock["down"] <= sent[0] <= sent[1] <= replies[0]
+                and ("recovered" not in clock or sent[1] < clock["recovered"]))
 
     @contextmanager
     def request(self, cluster, worker):
@@ -238,7 +271,9 @@ class OutageTrace:
             with node.connect() as client:
                 client.execute_command("READONLY")
                 stats = client.info("stats")
-                state = {"port": node.port, "time_ns": time.time_ns(), "replication": compact(client.info("replication")),
+                state = {"port": node.port, "time_ns": time.time_ns(),
+                         "node_id": client.execute_command("CLUSTER", "MYID").decode(),
+                         "replication": compact(client.info("server", "replication")),
                          "evicted": stats["evicted_keys"], "expired": stats["expired_keys"], "keys": {}}
                 for key in sorted(keys):
                     rec = self.shadow.get(key)
@@ -263,12 +298,18 @@ class OutageTrace:
     def finish(self, label, interrupted=False):
         keys = set(self.generation)
         report = dict(redis_py=redis.__version__, protocol=2, seed=self.seed, checkpoint=label,
-                      events=self.events, before=self.before,
+                      events=self.events, clock=self.clock, before=self.before,
                       operations=sorted(self.rows, key=lambda row: row["seq"]), dropped=self.dropped)
         try:
             if not interrupted:
                 report["after"] = self.snapshot(keys)
         finally:
             self.path.write_text(json.dumps(report, default=repr, indent=2))
-        if not interrupted and (not self.rows or self.dropped):
+        if interrupted:
+            return
+        # A verified redirect is still a rejection. Require at least one complete workload batch.
+        complete = any(self.sent_during_outage(batch)
+                       and all(cmd["outcome"] in ("success", "inserted", "positive") for cmd in batch["commands"])
+                       for row in self.rows for batch in row["batches"])
+        if not complete or self.dropped:
             raise AssertionError(f"incomplete outage trace ({len(self.rows)} retained, {self.dropped} dropped)")

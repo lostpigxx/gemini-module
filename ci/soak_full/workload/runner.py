@@ -20,6 +20,7 @@ from ..topology import BaseTopology, MasterReplicaTopology
 from .bitmap_wl import step_bitmap, step_bitmap_read
 from .bloom_wl import step_bloom
 from .graph_wl import step_graph, step_graph_read
+from .json_redirect import VerifiedJSONRedirect, verify_redirect
 from .json_wl import step_json
 from .noise_wl import step_noise
 from .search_wl import CATS, WORDS, step_cluster_search_read, step_search_read, step_search_write
@@ -342,8 +343,16 @@ class WorkerPool:
             return step_noise(conn, self.cfg, self.shadow, rng, wid, self.cfg.workers)
         step = {"json": step_json, "bloom": step_bloom, "bitmap": step_bitmap, "graph": step_graph}[module]
         if self.outage_trace and module in ("json", "bloom"):
-            with self.outage_trace.request(conn, wid) as request:
-                return step(*args, trace=request)
+            try:
+                with self.outage_trace.request(conn, wid) as request:
+                    return step(*args, trace=request)
+            except redis.exceptions.MovedError as error:
+                if not self.allow_transient_disconnect or not request.json_read:
+                    raise
+                # The original rejection is already recorded. Check the pre-read model
+                # before this worker can issue another write to its key partition.
+                verify_redirect(request, error)
+                raise VerifiedJSONRedirect(str(error)) from error
         return step(*args)
 
     def _master_worker(self, wid: int, proto: int) -> None:
@@ -525,7 +534,7 @@ class WorkerPool:
                 self._record_fatal(f"cluster-worker-{wid}", ae)
                 break
             except Exception as exc:
-                if self._is_benign_error(exc):
+                if isinstance(exc, VerifiedJSONRedirect) or self._is_benign_error(exc):
                     self.latencies.record_error(type(exc).__name__)
                     _close_all()
                     time.sleep(0.1)

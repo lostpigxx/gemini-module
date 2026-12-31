@@ -470,6 +470,22 @@ RESP2、RESP3 下每对键的 `DUMP` 和全部 `CF.SCANDUMP` 分块逐字节相�
 
 JSON 必须能独立加载和恢复。保留现有 Search 联动回归，`ON JSON` 索引和 Search 的 AUX 兼容性仍属 unstable 范围。
 
+#### C2 JSON 只读重定向
+
+[直连查询复核](https://github.com/lostpigxx/gemini-module/pull/228#issuecomment-8241534393)中，九库仅暂停诊断在换主后将 `jidx:vol:85` 的 `JSON.GET` 发到已降为副本的 23266。槽 10306 重定向到新主 23696。恢复后双端的版本都是 21，原记录缺少完整文档的实际摘要。模型有过期时间，双端在故障前后均为 `PTTL=-1`，过期时间差异待另查。保留当次失败。该路径与 [Search 直连](#c2-故障期间的直连查询)分别处理。
+
+[取证规则](../ci/soak_full/workload/json_redirect.py)仅用于 `--trace-outage` 分片暂停期的独立只读抽查。保留单次请求的 `rejected` 和原异常。确认暂停、集群失效和恢复事件后，核对回复中的槽、地址、旧主进程和降级角色。在同一工作线程继续负载前，按故障前记录的本地端口分别直连两端，核对节点 ID、进程标识（`run_id`）、槽主、角色、复制历史和链路，逐端比较原模型的键名、版本和全文摘要。验证通过仅计一次 `VerifiedJSONRedirect` 错误并丢弃旧连接。[双端身份核验](../ci/soak_full/workload/redirect.py)和窗口检查共用一次请求的发送记录。角色或内容不符、读回缺失、取证失败仍报错。写前读取、写入、脚本和流水线不适用此规则。默认客户端和生产模块均未改变。
+
+[窗口判定](../ci/soak_full/outage_trace.py)使用同一单调时钟。节点暂停后首次观测到集群失效记为 `down`，恢复进程记为 `resume`，集群恢复且副本追平后才记 `recovered`。报告保留原墙钟事件和回复，并增加 `clock`、每批套接字发送前后的 `send_mono_ns` 和各条回复的 `reply_mono_ns`。至少一批业务命令必须满足 `down ≤ 发送开始 ≤ 发送完成 < recovered` 且全部回复有效。恢复后才收到回复可以计入。仅窗口外成功、跨界发送、超时缺失业务回复、只收到拒绝或缺少事件都不能作为覆盖证据。只读重定向只核验在窗口内完整发送且在进程恢复后收到的拒绝，不计成功。
+
+每轮使用独立报告目录，按以下命令复现。
+
+```sh
+python3 -m unittest ci.soak_full.test_json_redirect ci.soak_full.test_outage_window
+bash ci/run_full_soak.sh smoke --profile cluster-failover --seed 20261231 --keep-on-fail \
+  --trace-outage --phases P_cluster_outage,P_cluster_outage,P_cluster_outage,P_cluster_outage,P_cluster_outage
+```
+
 ## 生产验收
 
 ### 测试矩阵
@@ -643,6 +659,16 @@ bash ci/run_full_soak.sh smoke --profile cluster-failover --seed 20261229 --keep
 **2026-12-29 · C1 · [#216](https://github.com/lostpigxx/gemini-module/pull/216) 复审**　同一 Linux ARM64 构建下，在实际 Valkey 连接上分别注入批末 `INFO` 超时与 `CLIENT ID` 断连。修复后两次 `json:gold:0` 根写各执行一次，服务端和模型版本均从 1 更新到 2，后续批次换连接读回，摘要一致。本次只验证可选诊断路径。单库对照中的换主回退仍由 C2 跟进。
 
 **2026-12-31 · C2 · `codex/c2-search-rpc`**　基于 `8e28b13`，Linux ARM64 离线容器、2 CPU、3 GiB、Valkey 9.1.5、redis-py 6.1.0、RESP2，九库 Release 的 `sha256sum build/gemini_*.so | sha256sum` 为 `70eef0cea20a5c5321d479cb4a1f192f16b7bed035d41d1d63b54a9645fac2af`。[直连查询回归](../ci/soak_full/test_cluster_read.py)覆盖两条工作线程路径的回复丢失、过时路由、RPC 错误、断连、超时和跨节点游标。临时恢复一次客户端重试后，两条路径均在原端口观察到二次执行。九库 `smoke --profile cluster-failover --seed 20261229` 单独指定 `P_cluster_failover` 通过。在临时副本叠加 `4d07e82` 的迁槽修复后，同种子连续指定三次 `P_cluster_migrate_kill` 以及完整五阶段各通过一轮。保留[历史失败及归因限制](#c2-故障期间的直连查询)。未验 Q1 全矩阵、x86_64 和最终包，三库 Cluster 继续阻塞。
+
+**2026-12-31 · C2 · `codex/c2-json-moved`**　基于 `6414b20`，Linux ARM64 离线容器、2 CPU、3 GiB、Valkey 9.1.5、redis-py 6.1.0、RESP2、三主三从。模块源码和九库 Release 校验值同上。[专项回归](../ci/soak_full/test_json_redirect.py)固定旧路由并执行计划换主，事件标记由测试设置。旧版因槽 10306 的 `MovedError` 退出。修复后 5 项专项及其余 61 项工具测试通过。临时跳过文档验证后，副本摘要不符与新主版本回退两个反例均检出。
+
+在 `fe62145` 仅加载 JSON，以 `make_json_doc("jidx:vol:85", 21)` 初始化并确认副本追平。每次预热路由后调用 `outage_shard(1, event=trace.event)` 暂停和恢复主从，使用[测试中的单次工作线程](../ci/soak_full/test_json_redirect.py)分别在旧路由和新连接抽查。最终 3 轮均观测到集群失效。前两轮 24640 和 24957 交替接管，旧路由各记一次拒绝、零次重试，双端均为版本 21、摘要 `7eb4a96ee9f5a9664c2ae39e`。第三轮未换主，旧路由正常读取。三次新连接均成功。这组操作在恢复返回后才发送，只作路由观察，不计入故障窗口。
+
+九库 `cluster-failover` 种子 `20261231` 的默认五阶段混合负载通过一轮。同种子仅暂停诊断保留两次独立失败。开发版第三次恢复时，`hidx:vol:88` 的 `HSET` 返回 0（已有字段覆盖），写后位置 3224961，接管方只继承至 3224480，双端版本 7，模型 8，I4 失败。终版首次恢复后，`cms:vol:3` 写前的 `EXISTS` 收到槽 9355 的 `MOVED`（20839 → 21578），未发送增量，双端 `hot=383`，该轮失败。两次都未触发 [JSON 只读分类](#c2-json-只读重定向)。未验 Q1 全矩阵、x86_64、最终包及长稳。三库 Cluster 继续阻塞。
+
+**2026-12-31 · C2 · [#230 窗口复审](https://github.com/lostpigxx/gemini-module/pull/230#issuecomment-8242975294)**　基于 `fe62145` 与 `8ad5a46`，环境同上。九库种子 `20261231` 预热旧路由，故障期间不发送命令，只在恢复返回后让工作线程读取 `jidx:vol:85`。旧版 21223 → 29614 切主，恢复后 0.801 ms、123.689 ms 发起的读取分别被拒和成功，检查点仍通过。修复后 26942 → 20606 切主，首次读取在恢复后约 0.418 ms 发起，保留拒绝，工作线程报窗口外重定向，检查点报取证不完整。仅加载 JSON 的独立正例在 `down` 后约 0.060 ms 开始发送，距 `recovered` 还有 612.007 ms 时发完，故意推迟到恢复后 0.053 ms 才解析回复，版本 21 及摘要一致，窗口校验通过。
+
+93 项工具回归通过。临时放宽发送结束边界，跨界和端点两项测试均失败。临时副本结合 #226 的 `060ad79`，单次发送实现一致，43 项相关测试通过。另跑同种子 `--trace-outage --phases P_cluster_outage`，29 次操作共 37 批均满足窗口覆盖，但最终全量检查仍报原生 HASH I4 失败。`hidx:gold:16` 槽 7234 在旧主 29924 的 `HSET` 版本 20 返回 0，写后位置 3049740，新主 24635 只继承至 3049509，故障前后双端均为版本 19。缺逐笔同槽对照，保留失败，C2 继续阻塞。
 
 **2026-12-30 · C2 · `codex/c2-failover-regression`**　从 `823c405` 验证分片恢复后的 JSON、BF、CMS、Bitmap 和原生 HASH。[Linux ARM64 结果、摘要和未验证项](#c2-分片恢复回归)。固定回归及误确认反例已验证，真实故障仍复现回退，三库 Cluster 继续阻塞。
 
